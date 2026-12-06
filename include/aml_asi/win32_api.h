@@ -5,12 +5,28 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace aml_asi {
 
 constexpr const char* kWin32Kernel32LibraryName = "kernel32.dll";
 constexpr std::uint32_t kWin32CurrentProcessPseudoHandle = 0xffffffffU;
 constexpr std::uint32_t kWin32CurrentThreadPseudoHandle = 0xfffffffeU;
+
+// Supported Win32 memory constants for the restricted VirtualAlloc/VirtualFree subset.
+constexpr std::uint32_t kWin32MemCommit = 0x00001000U;
+constexpr std::uint32_t kWin32MemReserve = 0x00002000U;
+constexpr std::uint32_t kWin32MemRelease = 0x00008000U;
+constexpr std::uint32_t kWin32PageNoAccess = 0x00000001U;
+constexpr std::uint32_t kWin32PageReadOnly = 0x00000002U;
+constexpr std::uint32_t kWin32PageReadWrite = 0x00000004U;
+constexpr std::uint32_t kWin32PageExecuteRead = 0x00000020U;
+constexpr std::uint32_t kWin32PageExecuteReadWrite = 0x00000040U;
+
+constexpr std::uint32_t kWin32ErrorNotEnoughMemory = 8U;
+constexpr std::uint32_t kWin32ErrorInvalidParameter = 87U;
+constexpr std::uint32_t kWin32ErrorInvalidAddress = 487U;
+constexpr std::size_t kWin32MaximumVirtualAllocationSize = 64U * 1024U * 1024U;
 
 // Process-scoped identity and monotonic time source for the guest environment.
 // The tick counter begins when this context is constructed, not at Android boot.
@@ -45,6 +61,44 @@ private:
     std::uint32_t thread_id_;
 };
 
+// A bounded virtual address arena backed only by X86GuestMemory. It never
+// allocates or changes protection on native Android process memory.
+class Win32VirtualMemoryContext final {
+public:
+    Win32VirtualMemoryContext(X86GuestMemory* memory,
+                              Win32ThreadContext* thread_context,
+                              std::uint32_t arena_base = 0x50000000U,
+                              std::uint32_t arena_end = 0x60000000U) noexcept;
+
+    // Supports nullptr address hints, MEM_RESERVE | MEM_COMMIT, and the
+    // explicitly documented PAGE_* values. Returns zero on failure.
+    std::uint32_t Allocate(std::uint32_t requested_address,
+                           std::uint32_t size,
+                           std::uint32_t allocation_type,
+                           std::uint32_t protection) noexcept;
+
+    // Supports MEM_RELEASE only, and only for an allocation's exact base with
+    // dwSize == 0. Returns false and sets the guest last-error value on failure.
+    bool Release(std::uint32_t address,
+                 std::uint32_t size,
+                 std::uint32_t free_type) noexcept;
+
+    std::size_t GetAllocationCount() const noexcept;
+
+private:
+    struct Allocation {
+        std::uint32_t base = 0U;
+        std::size_t size = 0U;
+    };
+
+    X86GuestMemory* memory_;
+    Win32ThreadContext* thread_context_;
+    std::uint32_t arena_base_;
+    std::uint32_t arena_end_;
+    std::uint32_t next_candidate_;
+    std::vector<Allocation> allocations_;
+};
+
 enum class Win32ApiRegistrationStatus : std::uint8_t {
     Success = 0,
     InvalidArgument,
@@ -70,16 +124,18 @@ struct Win32ApiRegistrationResult {
 // - GetCurrentProcess() / GetCurrentThread() pseudo-handles
 // - GetTickCount()       monotonic milliseconds since guest context creation
 // - IsDebuggerPresent() host-configured guest debugger flag
+// - VirtualAlloc() / VirtualFree() on a bounded guest-only memory arena
 //
 // Call with fresh, empty thunk and dispatcher objects before building the
-// thunk table. Both contexts must outlive all handlers registered with them.
+// thunk table. All context objects must outlive their registered handlers.
 // On an unexpected registration failure, discard both tables and create new
 // ones rather than attempting to continue with a partially registered set.
 Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
     GuestApiThunkTable* thunk_table,
     GuestApiDispatcher* dispatcher,
     Win32ThreadContext* thread_context,
-    Win32ProcessContext* process_context);
+    Win32ProcessContext* process_context,
+    Win32VirtualMemoryContext* virtual_memory_context);
 
 const char* Win32ApiRegistrationStatusName(
     Win32ApiRegistrationStatus status) noexcept;

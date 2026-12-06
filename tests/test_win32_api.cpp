@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <iostream>
+#include <array>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -36,17 +38,19 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::GuestApiDispatcher dispatcher;
     aml_asi::Win32ThreadContext thread_context(0x12345678U, 0x55667788U);
+    aml_asi::X86GuestMemory memory;
     aml_asi::Win32ProcessContext process_context(0x11223344U, true);
+    aml_asi::Win32VirtualMemoryContext virtual_memory_context(
+        &memory, &thread_context);
 
     const auto registration = aml_asi::RegisterWin32Kernel32BaseApis(
-        &thunk_table, &dispatcher, &thread_context, &process_context);
+        &thunk_table, &dispatcher, &thread_context, &process_context,
+        &virtual_memory_context);
     CHECK(registration.status ==
           aml_asi::Win32ApiRegistrationStatus::Success);
-    CHECK(registration.registered_api_count == 10U);
-    CHECK(thunk_table.GetThunkCount() == 10U);
-    CHECK(dispatcher.GetHandlerCount() == 10U);
-
-    aml_asi::X86GuestMemory memory;
+    CHECK(registration.registered_api_count == 12U);
+    CHECK(thunk_table.GetThunkCount() == 12U);
+    CHECK(dispatcher.GetHandlerCount() == 12U);
     constexpr std::uint32_t kThunkBase = 0x71000000U;
     constexpr std::uint32_t kReturnAddress = 0x00401000U;
     constexpr std::uint32_t kStackBase = 0x72000000U;
@@ -68,12 +72,13 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
     const char* expected_names[] = {
         "GetLastError", "SetLastError", "lstrlenA", "lstrlenW",
         "GetCurrentProcessId", "GetCurrentThreadId", "GetCurrentProcess",
-        "GetCurrentThread", "GetTickCount", "IsDebuggerPresent"
+        "GetCurrentThread", "GetTickCount", "IsDebuggerPresent",
+        "VirtualAlloc", "VirtualFree"
     };
     const std::uint16_t expected_argument_bytes[] = {
-        0U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U
+        0U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 16U, 12U
     };
-    for (std::size_t index = 0U; index < 10U; ++index) {
+    for (std::size_t index = 0U; index < 12U; ++index) {
         aml_asi::GuestApiThunkInfo info{};
         CHECK(thunk_table.GetThunkInfo(index, &info));
         CHECK(info.by_ordinal == false);
@@ -212,18 +217,25 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
     aml_asi::GuestApiDispatcher dispatcher;
     aml_asi::Win32ThreadContext thread_context;
     aml_asi::Win32ProcessContext process_context;
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32VirtualMemoryContext virtual_memory_context(
+        &memory, &thread_context);
 
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
-              nullptr, &dispatcher, &thread_context, &process_context).status ==
+              nullptr, &dispatcher, &thread_context, &process_context,
+              &virtual_memory_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
-              &thunk_table, nullptr, &thread_context, &process_context).status ==
+              &thunk_table, nullptr, &thread_context, &process_context,
+              &virtual_memory_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
-              &thunk_table, &dispatcher, nullptr, &process_context).status ==
+              &thunk_table, &dispatcher, nullptr, &process_context,
+              &virtual_memory_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
-              &thunk_table, &dispatcher, &thread_context, nullptr).status ==
+              &thunk_table, &dispatcher, &thread_context, nullptr,
+              &virtual_memory_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
 
     CHECK(thunk_table.AddByName(
@@ -231,7 +243,8 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
               aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
           aml_asi::GuestApiThunkError::None);
     const auto result = aml_asi::RegisterWin32Kernel32BaseApis(
-        &thunk_table, &dispatcher, &thread_context, &process_context);
+        &thunk_table, &dispatcher, &thread_context, &process_context,
+        &virtual_memory_context);
     CHECK(result.status ==
           aml_asi::Win32ApiRegistrationStatus::TablesNotEmpty);
     CHECK(thunk_table.GetThunkCount() == 1U);
@@ -246,10 +259,11 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
 
 int main() {
     if (!TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
-        !TestRegistrationRejectsInvalidOrNonEmptyInputs()) {
+        !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
+        !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory()) {
         return 1;
     }
 
-    std::cout << "All Win32 base API tests passed (2 cases).\n";
+    std::cout << "All Win32 API tests passed (3 cases).\n";
     return 0;
 }
