@@ -524,6 +524,16 @@ bool TestMapperRejectsExportFunctionArrayOutsideImage() {
     return true;
 }
 
+
+bool TestMapperRejectsNullExportNameRva() {
+    auto file = MakePeWithExports();
+    WriteU32(&file, 0x550, 0);
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidExportName);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -553,11 +563,12 @@ int main() {
         TestMapperRejectsExportNameOrdinalOutsideFunctionTable() &&
         TestMapperRejectsExportNameOutsideMappedImage() &&
         TestMapperRejectsUnterminatedForwarderString() &&
-        TestMapperRejectsExportFunctionArrayOutsideImage();
+        TestMapperRejectsExportFunctionArrayOutsideImage() &&
+        TestMapperRejectsNullExportNameRva();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 parser/mapper tests passed (26 cases).\n";
+    std::cout << "All PE32 parser/mapper tests passed (27 cases).\n";
     return 0;
 }

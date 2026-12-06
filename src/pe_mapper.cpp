@@ -328,7 +328,7 @@ PeMapError ReadExports(PeMappedImage* image) {
         }
 
         std::string name;
-        if (!ReadImageString(image->bytes, name_rva, &name)) {
+        if (name_rva == 0 || !ReadImageString(image->bytes, name_rva, &name)) {
             return PeMapError::InvalidExportName;
         }
         image->exports[symbol_by_function[function_index]].names.push_back(std::move(name));
