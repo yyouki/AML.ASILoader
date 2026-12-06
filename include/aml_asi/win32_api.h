@@ -26,6 +26,8 @@ constexpr std::uint32_t kWin32PageExecuteReadWrite = 0x00000040U;
 
 constexpr std::uint32_t kWin32ErrorNotEnoughMemory = 8U;
 constexpr std::uint32_t kWin32ErrorInvalidParameter = 87U;
+constexpr std::uint32_t kWin32ErrorModuleNotFound = 126U;
+constexpr std::uint32_t kWin32ErrorProcedureNotFound = 127U;
 constexpr std::uint32_t kWin32ErrorInvalidAddress = 487U;
 constexpr std::size_t kWin32MaximumVirtualAllocationSize = 64U * 1024U * 1024U;
 
@@ -77,6 +79,34 @@ private:
 
 // A bounded virtual address arena backed only by X86GuestMemory. It never
 // allocates or changes protection on native Android process memory.
+// Provides a deliberately narrow module view for the guest API layer.
+// The only exposed module is the compatibility kernel32 thunk table.
+class Win32ModuleContext final {
+public:
+    Win32ModuleContext(GuestApiThunkTable* thunk_table,
+                       Win32ThreadContext* thread_context) noexcept;
+
+    bool IsBoundTo(const GuestApiThunkTable* thunk_table,
+                   const Win32ThreadContext* thread_context) const noexcept;
+
+    // Returns the guest thunk-table base as an opaque HMODULE for kernel32.dll.
+    // This is not a PE image base or a native module handle.
+    std::uint32_t GetModuleHandleA(const char* module_name) noexcept;
+
+    // Supports exported names and the Win32 low-word ordinal encoding.
+    bool ResolveProcedureAddress(std::uint32_t module_handle,
+                                 bool by_ordinal,
+                                 std::uint16_t ordinal,
+                                 const char* function_name,
+                                 std::uint32_t* out_guest_address) noexcept;
+
+    void SetLastError(std::uint32_t error) noexcept;
+
+private:
+    GuestApiThunkTable* thunk_table_;
+    Win32ThreadContext* thread_context_;
+};
+
 class Win32VirtualMemoryContext final {
 public:
     Win32VirtualMemoryContext(X86GuestMemory* memory,
@@ -154,6 +184,7 @@ struct Win32ApiRegistrationResult {
 // - GetCurrentProcess() / GetCurrentThread() pseudo-handles
 // - GetTickCount()       monotonic milliseconds since guest context creation
 // - IsDebuggerPresent() host-configured guest debugger flag
+// - GetModuleHandleA() / GetProcAddress() for the registered kernel32 thunk table
 // - VirtualAlloc() / VirtualFree() / VirtualProtect() / VirtualQuery()
  //   on a bounded guest-only memory arena
 //
@@ -166,7 +197,8 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
     GuestApiDispatcher* dispatcher,
     Win32ThreadContext* thread_context,
     Win32ProcessContext* process_context,
-    Win32VirtualMemoryContext* virtual_memory_context);
+    Win32VirtualMemoryContext* virtual_memory_context,
+    Win32ModuleContext* module_context);
 
 const char* Win32ApiRegistrationStatusName(
     Win32ApiRegistrationStatus status) noexcept;

@@ -11,6 +11,27 @@ constexpr std::uint16_t kNoArguments = 0U;
 constexpr std::uint16_t kOneArgument = sizeof(std::uint32_t);
 constexpr std::uint16_t kThreeArguments = 3U * sizeof(std::uint32_t);
 constexpr std::uint16_t kFourArguments = 4U * sizeof(std::uint32_t);
+constexpr std::uint16_t kTwoArguments = 2U * sizeof(std::uint32_t);
+
+bool EqualsAsciiCaseInsensitive(const char* left, const char* right) noexcept {
+    if (left == nullptr || right == nullptr) {
+        return false;
+    }
+    while (*left != '\0' && *right != '\0') {
+        const auto fold = [](unsigned char value) noexcept {
+            return (value >= 'A' && value <= 'Z')
+                       ? static_cast<unsigned char>(value - 'A' + 'a')
+                       : value;
+        };
+        if (fold(static_cast<unsigned char>(*left)) !=
+            fold(static_cast<unsigned char>(*right))) {
+            return false;
+        }
+        ++left;
+        ++right;
+    }
+    return *left == '\0' && *right == '\0';
+}
 
 bool DecodeWin32PageProtection(std::uint32_t protection,
                                GuestMemoryPermissions* out_permissions) noexcept {
@@ -237,6 +258,77 @@ bool HandleIsDebuggerPresent(const GuestApiCallContext&,
     return true;
 }
 
+
+bool HandleGetModuleHandleA(const GuestApiCallContext& context,
+                            std::uint32_t* out_return_value,
+                            void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    std::uint32_t module_name_address = 0U;
+    if (!context.ReadArgumentU32(0U, &module_name_address)) {
+        return false;
+    }
+
+    auto* modules = static_cast<Win32ModuleContext*>(user_data);
+    if (module_name_address == 0U) {
+        // The guest main executable is not represented by this compatibility module table.
+        *out_return_value = modules->GetModuleHandleA(nullptr);
+        return true;
+    }
+
+    std::string module_name;
+    if (context.ReadGuestAnsiString(module_name_address,
+                                    &module_name,
+                                    kMaximumGuestApiStringCodeUnits) !=
+        GuestApiStringReadError::None) {
+        modules->SetLastError(kWin32ErrorInvalidParameter);
+        *out_return_value = 0U;
+        return true;
+    }
+
+    *out_return_value = modules->GetModuleHandleA(module_name.c_str());
+    return true;
+}
+
+bool HandleGetProcAddress(const GuestApiCallContext& context,
+                          std::uint32_t* out_return_value,
+                          void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    std::uint32_t module_handle = 0U;
+    std::uint32_t procedure_identifier = 0U;
+    if (!context.ReadArgumentU32(0U, &module_handle) ||
+        !context.ReadArgumentU32(1U, &procedure_identifier)) {
+        return false;
+    }
+
+    auto* modules = static_cast<Win32ModuleContext*>(user_data);
+    *out_return_value = 0U;
+    if (procedure_identifier <= 0xffffU) {
+        modules->ResolveProcedureAddress(
+            module_handle, true,
+            static_cast<std::uint16_t>(procedure_identifier),
+            nullptr, out_return_value);
+        return true;
+    }
+
+    std::string function_name;
+    if (context.ReadGuestAnsiString(
+            procedure_identifier,
+            &function_name,
+            kMaximumGuestApiStringCodeUnits) != GuestApiStringReadError::None) {
+        modules->SetLastError(kWin32ErrorInvalidParameter);
+        return true;
+    }
+
+    modules->ResolveProcedureAddress(
+        module_handle, false, 0U, function_name.c_str(), out_return_value);
+    return true;
+}
 
 bool HandleVirtualAlloc(const GuestApiCallContext& context,
                         std::uint32_t* out_return_value,
@@ -474,6 +566,74 @@ std::uint32_t Win32ThreadContext::GetThreadId() const noexcept {
     return thread_id_;
 }
 
+Win32ModuleContext::Win32ModuleContext(
+    GuestApiThunkTable* thunk_table,
+    Win32ThreadContext* thread_context) noexcept
+    : thunk_table_(thunk_table),
+      thread_context_(thread_context) {}
+
+bool Win32ModuleContext::IsBoundTo(
+    const GuestApiThunkTable* thunk_table,
+    const Win32ThreadContext* thread_context) const noexcept {
+    return thunk_table_ == thunk_table && thread_context_ == thread_context &&
+           thunk_table_ != nullptr && thread_context_ != nullptr;
+}
+
+std::uint32_t Win32ModuleContext::GetModuleHandleA(
+    const char* module_name) noexcept {
+    if (thunk_table_ == nullptr || thread_context_ == nullptr ||
+        !thunk_table_->IsBuilt() ||
+        !EqualsAsciiCaseInsensitive(module_name, kWin32Kernel32LibraryName)) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorModuleNotFound);
+        }
+        return 0U;
+    }
+    // The thunk table is the guest-visible compatibility module handle.
+    return thunk_table_->GetGuestBase();
+}
+
+bool Win32ModuleContext::ResolveProcedureAddress(
+    std::uint32_t module_handle,
+    bool by_ordinal,
+    std::uint16_t ordinal,
+    const char* function_name,
+    std::uint32_t* out_guest_address) noexcept {
+    if (out_guest_address == nullptr) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
+        return false;
+    }
+    *out_guest_address = 0U;
+
+    if (thunk_table_ == nullptr || thread_context_ == nullptr ||
+        !thunk_table_->IsBuilt() ||
+        module_handle != thunk_table_->GetGuestBase()) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
+        }
+        return false;
+    }
+
+    const bool resolved = by_ordinal
+        ? thunk_table_->ResolveByOrdinal(
+              kWin32Kernel32LibraryName, ordinal, out_guest_address)
+        : thunk_table_->ResolveByName(
+              kWin32Kernel32LibraryName, function_name, out_guest_address);
+    if (!resolved) {
+        *out_guest_address = 0U;
+        thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
+        return false;
+    }
+    return true;
+}
+
+void Win32ModuleContext::SetLastError(std::uint32_t error) noexcept {
+    if (thread_context_ != nullptr) {
+        thread_context_->SetLastError(error);
+    }
+}
 
 Win32VirtualMemoryContext::Win32VirtualMemoryContext(
     X86GuestMemory* memory,
@@ -821,11 +981,13 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
     GuestApiDispatcher* dispatcher,
     Win32ThreadContext* thread_context,
     Win32ProcessContext* process_context,
-    Win32VirtualMemoryContext* virtual_memory_context) {
+    Win32VirtualMemoryContext* virtual_memory_context,
+    Win32ModuleContext* module_context) {
     Win32ApiRegistrationResult result{};
     if (thunk_table == nullptr || dispatcher == nullptr ||
         thread_context == nullptr || process_context == nullptr ||
-        virtual_memory_context == nullptr) {
+        virtual_memory_context == nullptr || module_context == nullptr ||
+        !module_context->IsBoundTo(thunk_table, thread_context)) {
         result.status = Win32ApiRegistrationStatus::InvalidArgument;
         return result;
     }
@@ -851,6 +1013,8 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         {"VirtualFree", kThreeArguments, &HandleVirtualFree, virtual_memory_context},
         {"VirtualProtect", kFourArguments, &HandleVirtualProtect, virtual_memory_context},
         {"VirtualQuery", kThreeArguments, &HandleVirtualQuery, virtual_memory_context},
+        {"GetModuleHandleA", kOneArgument, &HandleGetModuleHandleA, module_context},
+        {"GetProcAddress", kTwoArguments, &HandleGetProcAddress, module_context},
     };
 
     for (const ApiDefinition& api : apis) {
