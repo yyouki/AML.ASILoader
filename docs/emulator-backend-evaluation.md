@@ -13,19 +13,36 @@ The CPU core is only one component. The project still needs a PE loader lifecycl
 
 ## Candidates
 
-### Unicorn Engine 2 — closest CPU-core fit, GPLv2
+### Unicorn Engine 2.1.4 — best technical fit, GPLv2 integration gate
 
-Unicorn provides x86 16/32/64 execution modes and a C API. Its NDK build documentation explicitly lists both `armeabi-v7a` and `arm64-v8a`, which matches the host ABI requirement for this project.
+The current upstream release listing identifies **2.1.4** as the latest release reviewed for this checkpoint. Its upstream README lists x86 16/32/64 execution modes, confirms Android support, and identifies the project as GPLv2. The upstream NDK guide explicitly lists both `armeabi-v7a` and `arm64-v8a`, matching this repository's two host ABIs.
 
-The official Unicorn COPYING file is GNU GPL version 2. This repository currently has no top-level LICENSE file. A combined distributed plugin that links Unicorn must not be treated as license-neutral; the project owner must decide whether to adopt a compatible GPLv2 distribution model before bundling or distributing it.
+The engine is a C API and is a significantly cleaner CPU-core integration target than embedding a complete PC emulator. The exact candidate should be pinned to tag `2.1.4`, not a moving branch.
 
-**Assessment:** technically the closest fit for the current PE32/I386 guest target. Do not vendor or link it until the project's licensing choice is documented.
+**Licensing gate:** the upstream project is distributed under GPLv2. This repository currently has no top-level `LICENSE` file. Do not vendor, link, or ship Unicorn as part of the AML plugin until the repository owner chooses and documents a compatible project distribution license. The public C header having its own notice does not change the license stated for the Unicorn project as a whole.
+
+**Assessment:** technically preferred for the PE32/I386 guest on both Android ABIs, but blocked from production integration until the licensing decision is made.
 
 References:
 
-- https://github.com/unicorn-engine/unicorn
-- https://github.com/unicorn-engine/unicorn/blob/master/docs/COMPILE.md
-- https://github.com/unicorn-engine/unicorn/blob/master/COPYING
+- https://github.com/unicorn-engine/unicorn/tree/2.1.4
+- https://github.com/unicorn-engine/unicorn/blob/2.1.4/README.md
+- https://github.com/unicorn-engine/unicorn/blob/2.1.4/docs/COMPILE.md
+- https://github.com/unicorn-engine/unicorn/blob/2.1.4/COPYING
+- https://github.com/unicorn-engine/unicorn/blob/master/include/unicorn/unicorn.h
+
+### Proposed Unicorn adapter design (not implemented)
+
+The existing `X86ExecutionBackend` remains vendor-neutral. If Unicorn is approved, the adapter should:
+
+1. Open `UC_ARCH_X86` in `UC_MODE_32` and explicitly translate the project's 32-bit general registers, EIP, ESP, and EFLAGS to and from Unicorn registers.
+2. Create emulator-owned memory pages from `GetRegionInfo()` and `CopyRegionBytesForBackend()`. Copy writable guest data back only after a successful execution through `WriteRegionBytesFromBackend()`.
+3. Use `uc_mem_map` protections derived from the guest region permissions. Unicorn requires each mapped base address to be 4 KiB aligned and each mapping size to be a multiple of 4 KiB; the adapter must not assume the byte-granular guest regions already meet those constraints.
+4. Validate exact guest byte ranges and permissions during execution. Page rounding can expose padding bytes or cause two byte-granular regions to share one emulator page. Hooks and a precomputed page plan must reject out-of-region accesses and permission conflicts; silently widening guest permissions is not acceptable.
+5. Pass the existing stop sentinel and instruction budget to the execution API. Distinguish sentinel completion, instruction-limit exhaustion, invalid instructions, and memory faults.
+6. Add controlled x86-32 fixtures for register round-trips, stack/RET behavior, memory reads and writes, read-only violations, unmapped access, stop-address handling, and instruction limits. Run the same fixtures using Android ARMv7 and ARM64 builds.
+
+The snapshot and write-back methods added to `X86GuestMemory` are synchronization primitives for such a backend; they do not themselves provide CPU emulation. No emulator dependency or code is added by this documentation plan.
 
 ### FEXCore — MIT, but wrong guest/host architecture pair
 
@@ -97,11 +114,11 @@ References:
 ## Decision and next steps
 
 1. Keep the CPU backend interface independent of a vendor.
-2. Treat Unicorn Engine 2 as the most direct CPU-core API candidate only if the project accepts a GPLv2-compatible distribution model.
-3. Evaluate Bochs as an LGPL alternative, but budget for a deeper adaptation of its simulator and memory internals rather than a thin library adapter.
+2. Pin the leading technical candidate to Unicorn Engine 2.1.4, but do not integrate it until the repository owner documents a project license compatible with its GPLv2 distribution.
+3. If GPLv2 is not acceptable, prototype Bochs as an LGPL alternative and budget for a deeper adaptation of simulator, CPU, and memory internals.
 4. Do not use FEXCore as the shared implementation for both ABIs: its documented core target is x86-64 guest on AArch64 host, not PE32/I386 on ARMv7 and ARM64.
 5. Do not use Box86 as a drop-in PE DLL engine; it targets Linux x86 userspace and requires the relevant 32-bit Linux userspace.
-6. Keep the emulator dependency out of the plugin until the exact dependency version, build process, notices, and project license have been decided.
-7. Once a backend is selected, implement it behind the existing `X86ExecutionBackend` interface and test register round-trips, PE guest execution, section memory protection, stop-address handling, instruction budgets, and guest faults on both Android ABIs.
+6. Preserve exact guest byte-level permissions when adapting memory to an emulator with page-granular mappings; reject unsupported page layouts rather than widening access silently.
+7. Once a backend is approved, implement it behind the existing `X86ExecutionBackend` interface and test register round-trips, PE guest execution, section memory protection, stop-address handling, instruction budgets, and guest faults on both Android ABIs.
 
 A CPU backend alone does not make arbitrary PC ASIs compatible. Plugins that expect Windows APIs, fixed PC executable addresses, DirectX/RenderWare, TLS, or other loader behavior still need separate adapters.
