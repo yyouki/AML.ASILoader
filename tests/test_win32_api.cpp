@@ -423,6 +423,12 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     CHECK(old_protection == aml_asi::kWin32PageNoAccess);
     CHECK(memory.IsMapped(allocation_base, 8192U,
               aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+    std::uint8_t payload_after_protection[sizeof(payload)]{};
+    CHECK(memory.ReadBytes(allocation_base,
+                           payload_after_protection,
+                           sizeof(payload_after_protection)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(std::memcmp(payload, payload_after_protection, sizeof(payload)) == 0);
 
     // An old-protection pointer inside the changed pages is rejected before mutation.
     const std::uint32_t overlapping_output_args[] = {
