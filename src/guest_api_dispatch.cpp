@@ -394,6 +394,36 @@ void GuestApiDispatcher::Clear() noexcept {
     entries_.clear();
 }
 
+bool DispatchGuestApiSoftwareInterrupt(
+    std::uint8_t interrupt_vector,
+    std::uint32_t instruction_address,
+    std::uint32_t eip_after_instruction,
+    X86CpuState* cpu,
+    X86GuestMemory* memory,
+    void* user_data) noexcept {
+    auto* context = static_cast<GuestApiTrapHandlerContext*>(user_data);
+    if (context == nullptr) {
+        return false;
+    }
+
+    if (instruction_address > std::numeric_limits<std::uint32_t>::max() - 2U ||
+        eip_after_instruction != instruction_address + 2U) {
+        context->last_result = DispatchFailure(
+            GuestApiDispatchStatus::CpuEipMismatch, instruction_address);
+        return false;
+    }
+    if (context->dispatcher == nullptr || context->thunk_table == nullptr) {
+        context->last_result = DispatchFailure(
+            GuestApiDispatchStatus::InvalidArgument, instruction_address);
+        return false;
+    }
+
+    context->last_result = context->dispatcher->DispatchSoftwareInterrupt(
+        interrupt_vector, eip_after_instruction, cpu, memory,
+        context->thunk_table);
+    return context->last_result.status == GuestApiDispatchStatus::Dispatched;
+}
+
 const char* GuestApiDispatchStatusName(GuestApiDispatchStatus status) noexcept {
     switch (status) {
         case GuestApiDispatchStatus::Dispatched: return "API handler dispatched";

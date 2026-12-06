@@ -136,6 +136,27 @@ private:
     std::vector<Entry> entries_;
 };
 
+// Adapter state for connecting X86SoftwareInterruptHandler to GuestApiDispatcher.
+// Keep this context, dispatcher, and thunk table alive for the whole guest run.
+// last_result is overwritten on every callback; it preserves the dispatch reason
+// when the runtime backend stops with SoftwareInterruptUnhandled.
+struct GuestApiTrapHandlerContext {
+    const GuestApiDispatcher* dispatcher = nullptr;
+    const GuestApiThunkTable* thunk_table = nullptr;
+    GuestApiDispatchResult last_result{};
+};
+
+// Compatible with X86SoftwareInterruptHandler. Returns true only when a
+// registered guest API thunk was successfully dispatched. It validates that
+// the backend reported the address immediately after the two-byte INT imm8.
+bool DispatchGuestApiSoftwareInterrupt(
+    std::uint8_t interrupt_vector,
+    std::uint32_t instruction_address,
+    std::uint32_t eip_after_instruction,
+    X86CpuState* cpu,
+    X86GuestMemory* memory,
+    void* user_data) noexcept;
+
 const char* GuestApiDispatchStatusName(GuestApiDispatchStatus status) noexcept;
 const char* GuestApiDispatcherErrorName(GuestApiDispatcherError error) noexcept;
 

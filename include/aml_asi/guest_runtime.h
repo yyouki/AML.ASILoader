@@ -128,10 +128,21 @@ struct X86CpuState {
     std::uint32_t eflags = 0;
 };
 
+using X86SoftwareInterruptHandler = bool (*)(
+    std::uint8_t interrupt_vector,
+    std::uint32_t instruction_address,
+    std::uint32_t eip_after_instruction,
+    X86CpuState* cpu,
+    X86GuestMemory* memory,
+    void* user_data) noexcept;
+
 struct X86ExecutionOptions {
     // The backend must stop before fetching an instruction at this address.
     std::uint32_t stop_address = 0;
     std::uint64_t instruction_limit = 0;
+    // A handled software interrupt resumes from the CPU state after the callback.
+    X86SoftwareInterruptHandler software_interrupt_handler = nullptr;
+    void* software_interrupt_user_data = nullptr;
 };
 
 enum class X86ExecutionStatus : std::uint8_t {
@@ -142,16 +153,24 @@ enum class X86ExecutionStatus : std::uint8_t {
     InvalidState,
     BackendUnavailable,
     BackendError,
+    SoftwareInterruptUnhandled,
 };
 
 struct X86ExecutionResult {
     X86ExecutionStatus status = X86ExecutionStatus::BackendError;
     std::uint64_t instructions_executed = 0;
+    // For SoftwareInterruptUnhandled, this is the address of INT imm8.
     std::uint32_t fault_address = 0;
+    std::uint8_t interrupt_vector = 0;
 };
 
 // Implementations own the CPU emulator. They must enforce the instruction
 // budget, use X86GuestMemory for guest accesses, and stop at stop_address.
+// Before an INT imm8 callback, they must publish all guest registers and set
+// EIP just past the two-byte instruction. A true callback result resumes from
+// the updated X86CpuState; false returns SoftwareInterruptUnhandled without
+// executing native interrupt semantics. The INT instruction counts toward the
+// instruction budget.
 class X86ExecutionBackend {
 public:
     virtual ~X86ExecutionBackend() = default;
@@ -166,6 +185,8 @@ struct DllMainCallOptions {
     std::size_t stack_size = 64U * 1024U;
     std::uint32_t return_address = 0xffff0000U;
     std::uint64_t instruction_limit = 10'000'000U;
+    X86SoftwareInterruptHandler software_interrupt_handler = nullptr;
+    void* software_interrupt_user_data = nullptr;
 };
 
 enum class DllEntrySetupError : std::uint8_t {
@@ -194,6 +215,8 @@ struct DllEntryResult {
     X86ExecutionStatus execution_status = X86ExecutionStatus::BackendError;
     std::uint32_t return_value = 0;
     std::uint64_t instructions_executed = 0;
+    std::uint32_t fault_address = 0;
+    std::uint8_t interrupt_vector = 0;
 };
 
 // Executes the PE32 DLL entry point using the Windows x86 stdcall ABI:

@@ -704,6 +704,10 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     X86ExecutionOptions execution_options{};
     execution_options.stop_address = options.return_address;
     execution_options.instruction_limit = options.instruction_limit;
+    execution_options.software_interrupt_handler =
+        options.software_interrupt_handler;
+    execution_options.software_interrupt_user_data =
+        options.software_interrupt_user_data;
 
     X86ExecutionResult execution{};
     try {
@@ -722,6 +726,8 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     result.execution_status = execution.status;
     result.instructions_executed = execution.instructions_executed;
     result.return_value = cpu.eax;
+    result.fault_address = execution.fault_address;
+    result.interrupt_vector = execution.interrupt_vector;
 
     if (execution.instructions_executed > options.instruction_limit) {
         result.execution_status = X86ExecutionStatus::InstructionLimit;
@@ -774,6 +780,7 @@ const char* X86ExecutionStatusName(X86ExecutionStatus status) noexcept {
         case X86ExecutionStatus::InvalidState: return "invalid x86 CPU state";
         case X86ExecutionStatus::BackendUnavailable: return "x86 execution backend unavailable";
         case X86ExecutionStatus::BackendError: return "x86 execution backend error";
+        case X86ExecutionStatus::SoftwareInterruptUnhandled: return "unhandled guest software interrupt";
     }
     return "unknown x86 execution status";
 }
