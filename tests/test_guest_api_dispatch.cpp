@@ -356,14 +356,13 @@ bool TestDispatcherValidatesHandlerMetadataAndCapacity() {
     return true;
 }
 
-
-
 struct StringReaderState {
     std::uint32_t ansi_address = 0U;
     std::uint32_t utf16_address = 0U;
     std::uint32_t unterminated_address = 0U;
     std::uint32_t unmapped_boundary_address = 0U;
     std::uint32_t high_address = 0U;
+    std::uint32_t permission_denied_address = 0U;
     std::string ansi;
     std::u16string utf16;
     std::string unterminated;
@@ -371,6 +370,9 @@ struct StringReaderState {
     std::string overflow;
     std::u16string wide_overflow;
     std::string invalid_limit;
+    std::string permission_denied;
+    aml_asi::GuestApiStringReadError permission_denied_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
     aml_asi::GuestApiStringReadError ansi_error =
         aml_asi::GuestApiStringReadError::InvalidArgument;
     aml_asi::GuestApiStringReadError utf16_error =
@@ -414,6 +416,9 @@ bool StringReaderHandler(const aml_asi::GuestApiCallContext& context,
     state->invalid_limit_error = context.ReadGuestAnsiString(
         state->ansi_address, &state->invalid_limit,
         aml_asi::kMaximumGuestApiStringCodeUnits + 1U);
+    state->permission_denied = "stale";
+    state->permission_denied_error = context.ReadGuestAnsiString(
+        state->permission_denied_address, &state->permission_denied, 4U);
 
     *out_return_value = state->ansi_error == aml_asi::GuestApiStringReadError::None &&
                         state->utf16_error == aml_asi::GuestApiStringReadError::None
@@ -436,11 +441,13 @@ bool TestCallContextReadsBoundedAnsiAndUtf16GuestStrings() {
     constexpr std::uint32_t kUnterminatedBase = 0x78300000U;
     constexpr std::uint32_t kBoundaryBase = 0x78400000U;
     constexpr std::uint32_t kHighBase = 0xfffffffeU;
+    constexpr std::uint32_t kPermissionDeniedBase = 0x78500000U;
     const std::uint8_t ansi[] = {'o', 'k', 0U};
     const std::uint8_t utf16[] = {'A', 0U, 'B', 0U, 0U, 0U};
     const std::uint8_t unterminated[] = {'x', 'y', 'z'};
     const std::uint8_t boundary[] = {'x', 'y'};
     const std::uint8_t high_bytes[] = {'x', 'y'};
+    const std::uint8_t write_only[] = {'n', 0U};
 
     CHECK(thunks.Build(&memory, kThunkBase) == aml_asi::GuestApiThunkError::None);
     CHECK(MapReturnCode(&memory, kCodeBase));
@@ -455,6 +462,8 @@ bool TestCallContextReadsBoundedAnsiAndUtf16GuestStrings() {
         aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
     CHECK(memory.MapRegion(kHighBase, high_bytes, sizeof(high_bytes),
         aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kPermissionDeniedBase, write_only, sizeof(write_only),
+        aml_asi::kGuestMemoryWrite) == aml_asi::GuestMemoryError::None);
 
     StringReaderState state{};
     state.ansi_address = kAnsiBase;
@@ -462,6 +471,7 @@ bool TestCallContextReadsBoundedAnsiAndUtf16GuestStrings() {
     state.unterminated_address = kUnterminatedBase;
     state.unmapped_boundary_address = kBoundaryBase;
     state.high_address = kHighBase;
+    state.permission_denied_address = kPermissionDeniedBase;
 
     aml_asi::GuestApiDispatcher dispatcher;
     CHECK(dispatcher.AddHandlerByName("kernel32.dll", "ReadStrings",
@@ -490,11 +500,15 @@ bool TestCallContextReadsBoundedAnsiAndUtf16GuestStrings() {
     CHECK(state.wide_overflow.empty());
     CHECK(state.invalid_limit_error == aml_asi::GuestApiStringReadError::InvalidArgument);
     CHECK(state.invalid_limit.empty());
+    CHECK(state.permission_denied_error ==
+          aml_asi::GuestApiStringReadError::PermissionDenied);
+    CHECK(state.permission_denied.empty());
 
     CHECK(std::string(aml_asi::GuestApiStringReadErrorName(
         aml_asi::GuestApiStringReadError::Unterminated)) ==
         "guest string has no NUL terminator within the limit");
 
+    CHECK(memory.UnmapRegion(kPermissionDeniedBase) == aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kHighBase) == aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kBoundaryBase) == aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnterminatedBase) == aml_asi::GuestMemoryError::None);
