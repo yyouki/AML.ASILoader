@@ -8,11 +8,11 @@ The project goal is to run Windows PE32/x86 ASI binaries on GTA: San Andreas And
 
 The AML plugin scans the app-specific ASI/ directory and safely inspects PE32/x86 DLL candidates. The PE32 mapper copies image headers and sections into a bounded 32-bit guest buffer, applies supported HIGHLOW base relocations, and enumerates imports. Imports can be bound to guest thunk addresses supplied by a resolver callback.
 
-The backend-neutral x86 runtime maps PE headers as read-only guest memory and maps each PE section using its `IMAGE_SCN_MEM_READ`, `IMAGE_SCN_MEM_WRITE`, and `IMAGE_SCN_MEM_EXECUTE` flags. Partial mappings are rolled back if an invalid or overlapping section is encountered.
+The backend-neutral x86 runtime maps PE headers as read-only guest memory and maps each PE section using its `IMAGE_SCN_MEM_READ`, `IMAGE_SCN_MEM_WRITE`, and `IMAGE_SCN_MEM_EXECUTE` flags. Partial mappings are rolled back if an invalid or overlapping section is encountered. The guest-memory API exposes region metadata without leaking host pointers, and provides an instruction-fetch method that enforces execute permission and caps fetches at the x86 15-byte instruction maximum.
 
 The runtime also defines x86 CPU register state, an instruction-budgeted execution interface, and the Windows x86 stdcall call frame for `DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr)`. Host tests use a recording backend to verify the ABI and runtime boundaries; this is not an x86 emulator.
 
-The project still does not execute Windows machine code in production. No concrete x86 CPU backend, Win32 API implementation, or GTA SA PC API bridge is integrated. The AML plugin continues to inspect candidates only.
+The new memory-view methods are preparation for emulator adapters; they are not a CPU backend. The project still does not execute Windows machine code in production. No concrete x86 CPU backend, Win32 API implementation, or GTA SA PC API bridge is integrated. The AML plugin continues to inspect candidates only.
 
 See docs/architecture.md for the compatibility boundary and staged plan. See docs/emulator-backend-evaluation.md for the x86 engine review.
 
