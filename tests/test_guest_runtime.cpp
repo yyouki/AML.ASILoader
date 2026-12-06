@@ -153,6 +153,42 @@ bool TestGuestMemoryRegionMetadataIsExposedSafely() {
     return true;
 }
 
+bool TestBackendRegionSnapshotIsBoundedAndPointerFree() {
+    aml_asi::X86GuestMemory memory;
+    const std::uint8_t code[] = {0xb8U, 0x01U, 0x00U, 0x00U, 0x00U, 0xc3U};
+    CHECK(memory.MapRegion(0x3000U, code, sizeof(code),
+                           aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+
+    std::uint8_t snapshot[sizeof(code)]{};
+    CHECK(memory.GetRegionCount() == 1U);
+    CHECK(memory.CopyRegionBytesForBackend(0U, 0U, snapshot, sizeof(snapshot)));
+    CHECK(snapshot[0] == 0xb8U && snapshot[1] == 0x01U &&
+          snapshot[5] == 0xc3U);
+
+    // Copying for emulator setup does not grant the guest ordinary read access.
+    std::uint8_t guest_read = 0U;
+    CHECK(memory.ReadBytes(0x3000U, &guest_read, 1U) ==
+          aml_asi::GuestMemoryError::PermissionDenied);
+    std::uint8_t instruction[2]{};
+    std::size_t fetched = 0U;
+    CHECK(memory.FetchInstructionBytes(0x3000U, instruction,
+                                        sizeof(instruction), &fetched) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(fetched == 2U && instruction[0] == 0xb8U && instruction[1] == 0x01U);
+
+    // Partial snapshots are allowed, but invalid indices and ranges are rejected.
+    std::uint8_t partial[2]{};
+    CHECK(memory.CopyRegionBytesForBackend(0U, 2U, partial, sizeof(partial)));
+    CHECK(partial[0] == 0x00U && partial[1] == 0x00U);
+    CHECK(!memory.CopyRegionBytesForBackend(1U, 0U, snapshot, 1U));
+    CHECK(!memory.CopyRegionBytesForBackend(0U, sizeof(code), snapshot, 1U));
+    CHECK(!memory.CopyRegionBytesForBackend(0U, sizeof(code) - 1U, snapshot, 2U));
+    CHECK(!memory.CopyRegionBytesForBackend(0U, 0U, snapshot, 0U));
+    CHECK(!memory.CopyRegionBytesForBackend(0U, 0U, nullptr, 1U));
+    return true;
+}
+
 bool TestInstructionFetchEnforcesExecutePermission() {
     aml_asi::X86GuestMemory memory;
     const std::uint8_t first_code[] = {0xb8U, 0x78U};
@@ -281,6 +317,7 @@ int main() {
     const bool passed =
         TestGuestMemoryBoundariesAndPermissions() &&
         TestGuestMemoryRegionMetadataIsExposedSafely() &&
+        TestBackendRegionSnapshotIsBoundedAndPointerFree() &&
         TestInstructionFetchEnforcesExecutePermission() &&
         TestInstructionFetchStopsAtNonExecutableBoundary() &&
         TestDllMainUsesWindowsStdcallFrame() &&
@@ -291,6 +328,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (8 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (9 cases).\n";
     return 0;
 }

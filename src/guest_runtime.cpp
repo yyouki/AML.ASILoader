@@ -236,6 +236,24 @@ bool X86GuestMemory::GetRegionInfo(
     return true;
 }
 
+bool X86GuestMemory::CopyRegionBytesForBackend(
+    std::size_t index,
+    std::size_t offset,
+    std::uint8_t* destination,
+    std::size_t size) const noexcept {
+    if (destination == nullptr || size == 0 || index >= regions_.size()) {
+        return false;
+    }
+
+    const Region& region = regions_[index];
+    if (!HasBufferRange(region.bytes.size(), offset, size)) {
+        return false;
+    }
+
+    std::memcpy(destination, region.bytes.data() + offset, size);
+    return true;
+}
+
 bool X86GuestMemory::IsMapped(std::uint32_t address,
                               std::size_t size,
                               GuestMemoryPermissions permissions) const noexcept {

@@ -31,7 +31,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 7. HIGHLOW base relocations are applied when the guest base differs from the preferred base. Unsupported relocation types are rejected when relocation is needed.
 8. Import descriptors and name/ordinal thunks are enumerated. A caller-supplied resolver can write 32-bit guest thunk addresses into the IAT.
 9. The runtime can map the PE headers and sections into separate guest memory regions. Headers are read-only; section permissions are derived from PE memory characteristics. Overlapping or malformed regions fail, and any regions already mapped for the image are rolled back.
-10. The runtime layer defines the x86 register state and a backend interface with an explicit instruction budget and stop address. Guest memory exposes immutable region metadata and a bounded instruction-fetch API that enforces execute permission without exposing native pointers.
+10. The runtime layer defines the x86 register state and a backend interface with an explicit instruction budget and stop address. Guest memory exposes immutable region metadata, bounded instruction fetching that enforces execute permission, and a bounded region-copy API for initializing backend-owned emulator memory; no native host pointers are exposed.
 11. The DLL entry-point runner prepares the Windows x86 stdcall frame for DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr), requires an executable guest entry point, and accepts the DLL only when the backend returns to the sentinel with a nonzero EAX result and the expected post-stdcall stack pointer.
 12. No concrete CPU backend is implemented. The AML plugin does not invoke the guest runtime and still performs inspection only.
 
@@ -57,7 +57,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
 - Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
 - The image mapping helper derives read/write/execute access from PE section flags and rolls back all sections it mapped when a later mapping fails.
-- CPU adapters can enumerate mapped guest regions and fetch x86 instruction bytes through a permission-checked API. The interface does not expose native host pointers to guest storage.
+- CPU adapters can enumerate mapped guest regions, copy bounded region snapshots into emulator-owned buffers, and fetch x86 instruction bytes through a permission-checked API. Snapshot copying is a setup operation only; normal guest loads and stores must still enforce the region permissions. The interface never exposes native host pointers to guest storage.
 - The DllMain runner uses the Windows x86 stdcall layout. A backend must stop at the unmapped return sentinel, enforce the configured instruction budget, and report faults rather than continuing into arbitrary host memory.
 - The runtime layer does not decide how host API thunks are implemented. See [emulator backend evaluation](emulator-backend-evaluation.md) before selecting a CPU backend.
 
