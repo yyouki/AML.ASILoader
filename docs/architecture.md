@@ -53,12 +53,12 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - Android ABIs (armeabi-v7a, arm64-v8a) are host architectures. The first Windows guest target is PE32/I386 on both hosts.
 - PE32+ / x86-64 is rejected.
 - The current mapper intentionally does not implement delay imports, TLS callbacks, exception registration, activation contexts, or every Windows loader behavior.
-- Plugins that patch fixed PC addresses, expect the PC executable's memory layout, use Direct3D, or depend on unavailable Windows services need additional adapters and may remain incompatible.
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
 - Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
 - The image mapping helper derives read/write/execute access from PE section flags and rolls back all sections it mapped when a later mapping fails.
 - CPU adapters can enumerate mapped guest regions, copy bounded region snapshots into emulator-owned buffers, fetch x86 instruction bytes through a permission-checked API, and build a sorted 4 KiB page-map plan. Each page carries the union of intersecting guest permissions; pages with holes or mixed permission ranges require exact per-access validation using the guest-memory API. Backend write-back is restricted to the selected region and goes through the normal guest write-permission checks. These methods do not expose native host pointers to guest storage.
 - The DllMain runner uses the Windows x86 stdcall layout. A backend must stop at the unmapped return sentinel, enforce the configured instruction budget, and report faults rather than continuing into arbitrary host memory.
+- Imported names and ordinals can be matched by a bounded guest API registry. DLL module names use ASCII case-insensitive matching; imported function names are case-sensitive. Duplicate symbols cannot be rebound to a different address, and unknown imports fail resolution. The registry stores only 32-bit guest addresses: it neither implements Win32 functions nor stores/calls native host function pointers. Guest thunk code and API semantics remain future work.
 - The runtime layer does not decide how host API thunks are implemented. See [emulator backend evaluation](emulator-backend-evaluation.md) before selecting a CPU backend. The current leading technical candidate is Unicorn 2.1.4, but integration is gated on a documented project license compatible with its GPLv2 distribution.
 
 ## Reference SDK
