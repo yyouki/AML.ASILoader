@@ -30,6 +30,16 @@ std::uint32_t LoadU32(const std::uint8_t* input) {
            (static_cast<std::uint32_t>(input[3]) << 24U);
 }
 
+bool HandleOrdinalTestExport(const aml_asi::GuestApiCallContext&,
+                             std::uint32_t* out_return_value,
+                             void*) {
+    if (out_return_value == nullptr) {
+        return false;
+    }
+    *out_return_value = 0x5a5a1234U;
+    return true;
+}
+
 bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
                       std::uint32_t address) {
     const std::uint8_t return_instruction[] = {0xc3U};
@@ -49,15 +59,16 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
     aml_asi::Win32ProcessContext process_context(0x11223344U, true);
     aml_asi::Win32VirtualMemoryContext virtual_memory_context(
         &memory, &thread_context);
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
 
     const auto registration = aml_asi::RegisterWin32Kernel32BaseApis(
         &thunk_table, &dispatcher, &thread_context, &process_context,
-        &virtual_memory_context);
+        &virtual_memory_context, &module_context);
     CHECK(registration.status ==
           aml_asi::Win32ApiRegistrationStatus::Success);
-    CHECK(registration.registered_api_count == 14U);
-    CHECK(thunk_table.GetThunkCount() == 14U);
-    CHECK(dispatcher.GetHandlerCount() == 14U);
+    CHECK(registration.registered_api_count == 16U);
+    CHECK(thunk_table.GetThunkCount() == 16U);
+    CHECK(dispatcher.GetHandlerCount() == 16U);
     constexpr std::uint32_t kThunkBase = 0x71000000U;
     constexpr std::uint32_t kReturnAddress = 0x00401000U;
     constexpr std::uint32_t kStackBase = 0x72000000U;
@@ -80,12 +91,13 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
         "GetLastError", "SetLastError", "lstrlenA", "lstrlenW",
         "GetCurrentProcessId", "GetCurrentThreadId", "GetCurrentProcess",
         "GetCurrentThread", "GetTickCount", "IsDebuggerPresent",
-        "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery"
+        "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery",
+        "GetModuleHandleA", "GetProcAddress"
     };
     const std::uint16_t expected_argument_bytes[] = {
-        0U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 16U, 12U, 16U, 12U
+        0U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 16U, 12U, 16U, 12U, 4U, 8U
     };
-    for (std::size_t index = 0U; index < 14U; ++index) {
+    for (std::size_t index = 0U; index < 16U; ++index) {
         aml_asi::GuestApiThunkInfo info{};
         CHECK(thunk_table.GetThunkInfo(index, &info));
         CHECK(info.by_ordinal == false);
@@ -227,22 +239,35 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32VirtualMemoryContext virtual_memory_context(
         &memory, &thread_context);
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
 
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
               nullptr, &dispatcher, &thread_context, &process_context,
-              &virtual_memory_context).status ==
+              &virtual_memory_context, &module_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
               &thunk_table, nullptr, &thread_context, &process_context,
-              &virtual_memory_context).status ==
+              &virtual_memory_context, &module_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
               &thunk_table, &dispatcher, nullptr, &process_context,
-              &virtual_memory_context).status ==
+              &virtual_memory_context, &module_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
               &thunk_table, &dispatcher, &thread_context, nullptr,
-              &virtual_memory_context).status ==
+              &virtual_memory_context, &module_context).status ==
+          aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
+    CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
+              &thunk_table, &dispatcher, &thread_context, &process_context,
+              &virtual_memory_context, nullptr).status ==
+          aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
+
+    aml_asi::Win32ThreadContext other_thread_context;
+    aml_asi::Win32ModuleContext mismatched_module_context(
+        &thunk_table, &other_thread_context);
+    CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
+              &thunk_table, &dispatcher, &thread_context, &process_context,
+              &virtual_memory_context, &mismatched_module_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
 
     CHECK(thunk_table.AddByName(
@@ -251,7 +276,7 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
           aml_asi::GuestApiThunkError::None);
     const auto result = aml_asi::RegisterWin32Kernel32BaseApis(
         &thunk_table, &dispatcher, &thread_context, &process_context,
-        &virtual_memory_context);
+        &virtual_memory_context, &module_context);
     CHECK(result.status ==
           aml_asi::Win32ApiRegistrationStatus::TablesNotEmpty);
     CHECK(thunk_table.GetThunkCount() == 1U);
@@ -271,10 +296,11 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32VirtualMemoryContext virtual_memory_context(
         &memory, &thread_context);
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
 
     CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
               &thunk_table, &dispatcher, &thread_context, &process_context,
-              &virtual_memory_context).status ==
+              &virtual_memory_context, &module_context).status ==
           aml_asi::Win32ApiRegistrationStatus::Success);
 
     constexpr std::uint32_t kThunkBase = 0x71000000U;
@@ -613,16 +639,191 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     return true;
 }
 
+bool TestKernel32ModuleAndProcedureLookup() {
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::GuestApiDispatcher dispatcher;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ProcessContext process_context;
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32VirtualMemoryContext virtual_memory_context(
+        &memory, &thread_context);
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
+
+    const auto registration = aml_asi::RegisterWin32Kernel32BaseApis(
+        &thunk_table, &dispatcher, &thread_context, &process_context,
+        &virtual_memory_context, &module_context);
+    CHECK(registration.status == aml_asi::Win32ApiRegistrationStatus::Success);
+    CHECK(registration.registered_api_count == 16U);
+
+    CHECK(thunk_table.AddByOrdinal(
+              aml_asi::kWin32Kernel32LibraryName, 0x1234U,
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(dispatcher.AddHandlerByOrdinal(
+              aml_asi::kWin32Kernel32LibraryName, 0x1234U,
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U,
+              &HandleOrdinalTestExport) ==
+          aml_asi::GuestApiDispatcherError::None);
+
+    constexpr std::uint32_t kThunkBase = 0x71000000U;
+    constexpr std::uint32_t kReturnAddress = 0x00403000U;
+    constexpr std::uint32_t kStackBase = 0x72000000U;
+    constexpr std::uint32_t kModuleNameAddress = 0x73000000U;
+    constexpr std::uint32_t kGetLastErrorNameAddress = 0x73001000U;
+    constexpr std::uint32_t kLowercaseProcedureAddress = 0x73002000U;
+    constexpr std::uint32_t kUnknownModuleNameAddress = 0x73003000U;
+    constexpr std::uint32_t kInvalidAddress = 0x7ffff000U;
+
+    const std::uint8_t module_name[] = {
+        'K', 'E', 'R', 'N', 'E', 'L', '3', '2', '.', 'D', 'L', 'L', 0U
+    };
+    const std::uint8_t get_last_error_name[] = {
+        'G', 'e', 't', 'L', 'a', 's', 't', 'E', 'r', 'r', 'o', 'r', 0U
+    };
+    const std::uint8_t lowercase_procedure_name[] = {
+        'g', 'e', 't', 'l', 'a', 's', 't', 'e', 'r', 'r', 'o', 'r', 0U
+    };
+    const std::uint8_t unknown_module_name[] = {
+        'u', 's', 'e', 'r', '3', '2', '.', 'd', 'l', 'l', 0U
+    };
+
+    CHECK(thunk_table.Build(&memory, kThunkBase) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(MapReturnAddress(&memory, kReturnAddress));
+    std::array<std::uint8_t, 24U> stack_bytes{};
+    StoreU32(kReturnAddress, stack_bytes.data());
+    CHECK(memory.MapRegion(kStackBase, stack_bytes.data(), stack_bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kModuleNameAddress, module_name, sizeof(module_name),
+              aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kGetLastErrorNameAddress, get_last_error_name,
+              sizeof(get_last_error_name), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kLowercaseProcedureAddress,
+              lowercase_procedure_name, sizeof(lowercase_procedure_name),
+              aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kUnknownModuleNameAddress, unknown_module_name,
+              sizeof(unknown_module_name), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    aml_asi::X86CpuState cpu{};
+    cpu.esp = kStackBase;
+    const auto invoke = [&](std::size_t thunk_index,
+                            const std::uint32_t* arguments,
+                            std::size_t argument_count,
+                            std::uint32_t expected_result) {
+        aml_asi::GuestApiThunkInfo thunk{};
+        if (!thunk_table.GetThunkInfo(thunk_index, &thunk) ||
+            thunk.argument_bytes != argument_count * sizeof(std::uint32_t)) {
+            return false;
+        }
+        for (std::size_t index = 0U; index < argument_count; ++index) {
+            std::uint8_t encoded[sizeof(std::uint32_t)]{};
+            StoreU32(arguments[index], encoded);
+            if (memory.WriteBytes(
+                    kStackBase + sizeof(std::uint32_t) +
+                        static_cast<std::uint32_t>(index * sizeof(std::uint32_t)),
+                    encoded, sizeof(encoded)) != aml_asi::GuestMemoryError::None) {
+                return false;
+            }
+        }
+        cpu.eax = 0xffffffffU;
+        cpu.eip = thunk.guest_address + 2U;
+        const auto dispatch = dispatcher.DispatchSoftwareInterrupt(
+            aml_asi::kGuestApiTrapVector, cpu.eip, &cpu, &memory, &thunk_table);
+        return dispatch.status == aml_asi::GuestApiDispatchStatus::Dispatched &&
+               cpu.eax == expected_result && cpu.esp == kStackBase &&
+               cpu.eip == thunk.guest_address + 2U;
+    };
+
+    const std::uint32_t get_module_args[] = {kModuleNameAddress};
+    CHECK(invoke(14U, get_module_args, 1U, kThunkBase));
+    CHECK(thread_context.GetLastError() == 0U);
+
+    aml_asi::GuestApiThunkInfo get_last_error_thunk{};
+    CHECK(thunk_table.GetThunkInfo(0U, &get_last_error_thunk));
+    const std::uint32_t get_proc_args[] = {
+        kThunkBase, kGetLastErrorNameAddress
+    };
+    CHECK(invoke(15U, get_proc_args, 2U, get_last_error_thunk.guest_address));
+
+    const std::uint32_t wrong_case_args[] = {
+        kThunkBase, kLowercaseProcedureAddress
+    };
+    CHECK(invoke(15U, wrong_case_args, 2U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+
+    // Low-word values are treated as ordinal identifiers, not dereferenced as pointers.
+    aml_asi::GuestApiThunkInfo ordinal_thunk{};
+    CHECK(thunk_table.GetThunkInfo(16U, &ordinal_thunk));
+    const std::uint32_t ordinal_args[] = {kThunkBase, 0x1234U};
+    CHECK(invoke(15U, ordinal_args, 2U, ordinal_thunk.guest_address));
+    CHECK(invoke(16U, nullptr, 0U, 0x5a5a1234U));
+
+    const std::uint32_t unknown_ordinal_args[] = {kThunkBase, 0x1235U};
+    CHECK(invoke(15U, unknown_ordinal_args, 2U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+
+    const std::uint32_t invalid_handle_args[] = {
+        kThunkBase + 0x1000U, kGetLastErrorNameAddress
+    };
+    CHECK(invoke(15U, invalid_handle_args, 2U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+
+    const std::uint32_t unsupported_module_args[] = {
+        kUnknownModuleNameAddress
+    };
+    CHECK(invoke(14U, unsupported_module_args, 1U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorModuleNotFound);
+
+    const std::uint32_t invalid_name_args[] = {kInvalidAddress};
+    CHECK(invoke(14U, invalid_name_args, 1U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorInvalidParameter);
+
+    const std::uint32_t invalid_proc_name_args[] = {
+        kThunkBase, kInvalidAddress
+    };
+    CHECK(invoke(15U, invalid_proc_name_args, 2U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorInvalidParameter);
+
+    // NULL asks for the main executable, which is not yet represented as a module.
+    const std::uint32_t main_module_args[] = {0U};
+    CHECK(invoke(14U, main_module_args, 1U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorModuleNotFound);
+
+    CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kLowercaseProcedureAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kGetLastErrorNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kModuleNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kReturnAddress) == aml_asi::GuestMemoryError::None);
+    CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
 
 }  // namespace
 
 int main() {
     if (!TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
-        !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory()) {
+        !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
+        !TestKernel32ModuleAndProcedureLookup()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (3 cases).\n";
+    std::cout << "All Win32 API tests passed (4 cases).\n";
     return 0;
 }

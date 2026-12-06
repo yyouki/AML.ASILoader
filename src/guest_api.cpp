@@ -469,6 +469,34 @@ bool GuestApiThunkTable::ResolveTrap(std::uint32_t eip_after_trap,
     return GetThunkInfo(offset / kGuestApiThunkSize, out_info);
 }
 
+bool GuestApiThunkTable::ResolveByName(
+    const char* library_name,
+    const char* function_name,
+    std::uint32_t* out_guest_address) const noexcept {
+    if (!built_) {
+        if (out_guest_address != nullptr) {
+            *out_guest_address = 0U;
+        }
+        return false;
+    }
+    return registry_.Resolve(library_name, false, 0U, function_name,
+                             out_guest_address);
+}
+
+bool GuestApiThunkTable::ResolveByOrdinal(
+    const char* library_name,
+    std::uint16_t ordinal,
+    std::uint32_t* out_guest_address) const noexcept {
+    if (!built_) {
+        if (out_guest_address != nullptr) {
+            *out_guest_address = 0U;
+        }
+        return false;
+    }
+    return registry_.Resolve(library_name, true, ordinal, nullptr,
+                             out_guest_address);
+}
+
 std::size_t GuestApiThunkTable::GetThunkCount() const noexcept {
     return entries_.size();
 }
