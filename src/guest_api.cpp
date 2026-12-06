@@ -332,11 +332,9 @@ GuestApiThunkError GuestApiThunkTable::Build(X86GuestMemory* memory,
         return GuestApiThunkError::AddressOverflow;
     }
 
-    std::vector<std::uint8_t> code(mapped_size, 0x0bU);
-    for (std::size_t offset = 0U; offset < mapped_size; offset += 2U) {
-        // UD2 padding faults instead of falling through into another thunk.
-        code[offset] = 0x0fU;
-    }
+    // INT3 is the default guard byte; each stub receives an aligned UD2
+    // immediately after RET so accidental fall-through faults deterministically.
+    std::vector<std::uint8_t> code(mapped_size, 0xccU);
     GuestApiRegistry candidate_registry;
     for (std::size_t index = 0; index < entries_.size(); ++index) {
         const Entry& entry = entries_[index];
@@ -349,8 +347,12 @@ GuestApiThunkError GuestApiThunkTable::Build(X86GuestMemory* memory,
             code[offset + 3U] = static_cast<std::uint8_t>(entry.argument_bytes & 0xffU);
             code[offset + 4U] = static_cast<std::uint8_t>(
                 (entry.argument_bytes >> 8U) & 0xffU);
+            code[offset + 5U] = 0x0fU;  // UD2 guard after stdcall RET imm16.
+            code[offset + 6U] = 0x0bU;
         } else {
             code[offset + 2U] = 0xc3U;  // RET leaves cdecl cleanup to the caller.
+            code[offset + 3U] = 0x0fU;  // UD2 guard after cdecl RET.
+            code[offset + 4U] = 0x0bU;
         }
 
         const std::uint64_t address =

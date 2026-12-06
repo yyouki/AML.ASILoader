@@ -144,6 +144,7 @@ bool TestThunkTableBuildsCdeclAndStdcallStubs() {
     CHECK(bytes[3] == 0x0fU && bytes[4] == 0x0bU);
     CHECK(bytes[8] == 0xcdU && bytes[9] == aml_asi::kGuestApiTrapVector);
     CHECK(bytes[10] == 0xc2U && bytes[11] == 8U && bytes[12] == 0U);
+    CHECK(bytes[13] == 0x0fU && bytes[14] == 0x0bU);
 
     aml_asi::GuestApiThunkInfo info{};
     CHECK(table.ResolveTrap(kThunkBase + 2U, &info));
