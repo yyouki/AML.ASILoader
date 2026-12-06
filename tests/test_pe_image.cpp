@@ -1,5 +1,6 @@
 #include "aml_asi/pe_image.h"
 #include "aml_asi/pe_mapper.h"
+#include "aml_asi/guest_runtime.h"
 
 #include <cstdint>
 #include <iostream>
@@ -77,6 +78,7 @@ std::vector<std::uint8_t> MakeValidPe32() {
     WriteU32(&image, kSectionTable + 12, 0x1000);
     WriteU32(&image, kSectionTable + 16, 0x200);
     WriteU32(&image, kSectionTable + 20, 0x200);
+    WriteU32(&image, kSectionTable + 36, 0x60000020);  // Read + execute code.
 
     // .idata section.
     const std::size_t idata = kSectionTable + 40;
@@ -90,6 +92,7 @@ std::vector<std::uint8_t> MakeValidPe32() {
     WriteU32(&image, idata + 12, 0x2000);
     WriteU32(&image, idata + 16, 0x200);
     WriteU32(&image, idata + 20, 0x400);
+    WriteU32(&image, idata + 36, 0xc0000040);  // Read + write initialized data.
 
     // .reloc section.
     const std::size_t reloc = kSectionTable + 80;
@@ -103,6 +106,7 @@ std::vector<std::uint8_t> MakeValidPe32() {
     WriteU32(&image, reloc + 12, 0x3000);
     WriteU32(&image, reloc + 16, 0x200);
     WriteU32(&image, reloc + 20, 0x600);
+    WriteU32(&image, reloc + 36, 0x42000040);  // Read-only discardable data.
 
     // A relocatable absolute pointer in .text at RVA 0x1010.
     WriteU32(&image, 0x210, 0x00401234);
@@ -252,6 +256,55 @@ bool TestMapperCopiesImageAndEnumeratesImports() {
     return true;
 }
 
+bool TestGuestMemoryMapsPeSectionPermissions() {
+    const auto file = MakeValidPe32();
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::None);
+
+    aml_asi::X86GuestMemory memory;
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+
+    CHECK(memory.IsMapped(0x00400000U, 1U, aml_asi::kGuestMemoryRead));
+    CHECK(!memory.IsMapped(0x00400000U, 1U, aml_asi::kGuestMemoryExecute));
+
+    CHECK(memory.IsMapped(0x00401000U, 1U,
+                          aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
+    CHECK(!memory.IsMapped(0x00401000U, 1U, aml_asi::kGuestMemoryWrite));
+
+    CHECK(memory.IsMapped(0x00402000U, 1U,
+                          aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+    CHECK(!memory.IsMapped(0x00402000U, 1U, aml_asi::kGuestMemoryExecute));
+
+    CHECK(memory.IsMapped(0x00403000U, 1U, aml_asi::kGuestMemoryRead));
+    CHECK(!memory.IsMapped(0x00403000U, 1U, aml_asi::kGuestMemoryExecute));
+
+    const std::uint8_t byte = 0x90U;
+    CHECK(memory.WriteBytes(0x00401000U, &byte, 1U) ==
+          aml_asi::GuestMemoryError::PermissionDenied);
+    CHECK(memory.WriteBytes(0x00402000U, &byte, 1U) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+bool TestGuestMemoryMappingRollsBackOnOverlap() {
+    const auto file = MakeValidPe32();
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::None);
+
+    // Force .idata to overlap .text after static PE parsing.
+    WriteU32(&image.bytes, kSectionTable + 40U + 12U, 0x1000U);
+
+    aml_asi::X86GuestMemory memory;
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::Overlap);
+    CHECK(!memory.IsAddressMapped(0x00400000U, 1U));
+    CHECK(!memory.IsAddressMapped(0x00401000U, 1U));
+    return true;
+}
+
 bool TestMapperAppliesHighLowRelocation() {
     const auto file = MakeValidPe32();
     aml_asi::PeMappedImage image{};
@@ -359,6 +412,8 @@ int main() {
         TestNullInputIsRejected() &&
         TestTruncatedDataDirectoryIsRejected() &&
         TestMapperCopiesImageAndEnumeratesImports() &&
+        TestGuestMemoryMapsPeSectionPermissions() &&
+        TestGuestMemoryMappingRollsBackOnOverlap() &&
         TestMapperAppliesHighLowRelocation() &&
         TestMapperRequiresRelocationsForDifferentBase() &&
         TestMapperRejectsUnsupportedRelocationType() &&
@@ -371,6 +426,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 parser/mapper tests passed (19 cases).\n";
+    std::cout << "All PE32 parser/mapper tests passed (21 cases).\n";
     return 0;
 }

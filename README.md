@@ -8,7 +8,9 @@ The project goal is to run Windows PE32/x86 ASI binaries on GTA: San Andreas And
 
 The AML plugin scans the app-specific ASI/ directory and safely inspects PE32/x86 DLL candidates. The PE32 mapper copies image headers and sections into a bounded 32-bit guest buffer, applies supported HIGHLOW base relocations, and enumerates imports. Imports can be bound to guest thunk addresses supplied by a resolver callback.
 
-A backend-neutral x86 runtime layer now defines protected guest-memory regions, CPU register state, an instruction-budgeted execution interface, and the Windows x86 stdcall call frame for `DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr)`. Host tests use a recording backend to verify the ABI and runtime boundaries; this is not an x86 emulator.
+The backend-neutral x86 runtime maps PE headers as read-only guest memory and maps each PE section using its `IMAGE_SCN_MEM_READ`, `IMAGE_SCN_MEM_WRITE`, and `IMAGE_SCN_MEM_EXECUTE` flags. Partial mappings are rolled back if an invalid or overlapping section is encountered.
+
+The runtime also defines x86 CPU register state, an instruction-budgeted execution interface, and the Windows x86 stdcall call frame for `DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr)`. Host tests use a recording backend to verify the ABI and runtime boundaries; this is not an x86 emulator.
 
 The project still does not execute Windows machine code in production. No concrete x86 CPU backend, Win32 API implementation, or GTA SA PC API bridge is integrated. The AML plugin continues to inspect candidates only.
 
@@ -57,6 +59,7 @@ For host-side tests:
 - Guest image format: 32-bit x86 PE (IMAGE_FILE_MACHINE_I386, PE32).
 - Host plugin ABIs: Android armeabi-v7a and arm64-v8a.
 - Base relocation support: IMAGE_REL_BASED_ABSOLUTE and IMAGE_REL_BASED_HIGHLOW.
+- PE headers are read-only in guest memory; section read/write/execute permissions are derived from PE section characteristics.
 - Imports are enumerated and can be bound to 32-bit guest stubs; no Win32 API implementation is included yet.
 - The guest runtime is an execution contract only. It provides no CPU emulator or instruction decoder.
 - PE32+ / x86-64, delay imports, TLS callbacks, exception/unwind registration, activation contexts, and other advanced loader behaviors are not implemented.

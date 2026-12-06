@@ -30,9 +30,10 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 6. The PE mapper allocates a bounded byte vector representing guest memory, copies headers and raw section data to their RVAs, and zero-fills virtual tails.
 7. HIGHLOW base relocations are applied when the guest base differs from the preferred base. Unsupported relocation types are rejected when relocation is needed.
 8. Import descriptors and name/ordinal thunks are enumerated. A caller-supplied resolver can write 32-bit guest thunk addresses into the IAT.
-9. The runtime layer can map non-overlapping 32-bit guest-memory regions with read, write, and execute permissions. It defines the x86 register state and a backend interface with an explicit instruction budget and stop address.
-10. The DLL entry-point runner prepares the Windows x86 stdcall frame for DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr), requires an executable guest entry point, and accepts the DLL only when the backend returns to the sentinel with a nonzero EAX result and the expected post-stdcall stack pointer.
-11. No concrete CPU backend is implemented. The AML plugin does not invoke the guest runtime and still performs inspection only.
+9. The runtime can map the PE headers and sections into separate guest memory regions. Headers are read-only; section permissions are derived from PE memory characteristics. Overlapping or malformed regions fail, and any regions already mapped for the image are rolled back.
+10. The runtime layer defines the x86 register state and a backend interface with an explicit instruction budget and stop address.
+11. The DLL entry-point runner prepares the Windows x86 stdcall frame for DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr), requires an executable guest entry point, and accepts the DLL only when the backend returns to the sentinel with a nonzero EAX result and the expected post-stdcall stack pointer.
+12. No concrete CPU backend is implemented. The AML plugin does not invoke the guest runtime and still performs inspection only.
 
 ## Compatibility roadmap
 
@@ -41,7 +42,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 | M0 | AML plugin scaffold, pinned SDK, Android ABIs, CI | Host parser tests pass and Android libraries build |
 | M1 | PE32/x86 static parser | Valid and malformed PE fixtures are distinguished safely |
 | M2 | PE32 guest image mapper and import metadata | Tests verify mapping, HIGHLOW relocation, import enumeration, and guest-IAT binding |
-| M3a | Backend-neutral x86 runtime, guest memory permissions, DllMain call ABI | Host tests verify memory boundaries, stdcall frame, return sentinel, stack cleanup, and failure reporting |
+| M3a | Guest memory mapping and runtime contract | Host tests verify per-section permissions, overlap rollback, memory boundaries, stdcall frame, return sentinel, stack cleanup, and failure reporting |
 | M3b | Concrete x86 CPU backend | A controlled test DLL reaches and returns from its entry point under an instruction budget |
 | M4 | Minimal Win32 API layer | A test DLL can use a documented subset of kernel32 APIs |
 | M5 | GTA SA compatibility bridge | A deliberately small ASI test can call a documented game API adapter |
@@ -55,6 +56,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - Plugins that patch fixed PC addresses, expect the PC executable's memory layout, use Direct3D, or depend on unavailable Windows services need additional adapters and may remain incompatible.
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
 - Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
+- The image mapping helper derives read/write/execute access from PE section flags and rolls back all sections it mapped when a later mapping fails.
 - The DllMain runner uses the Windows x86 stdcall layout. A backend must stop at the unmapped return sentinel, enforce the configured instruction budget, and report faults rather than continuing into arbitrary host memory.
 - The runtime layer does not decide how host API thunks are implemented. See [emulator backend evaluation](emulator-backend-evaluation.md) before selecting a CPU backend.
 
