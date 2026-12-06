@@ -141,7 +141,7 @@ bool TestThunkTableBuildsCdeclAndStdcallStubs() {
           aml_asi::GuestMemoryError::None);
     CHECK(bytes[0] == 0xcdU && bytes[1] == aml_asi::kGuestApiTrapVector);
     CHECK(bytes[2] == 0xc3U);
-    CHECK(bytes[3] == 0x90U);
+    CHECK(bytes[3] == 0x0fU && bytes[4] == 0x0bU);
     CHECK(bytes[8] == 0xcdU && bytes[9] == aml_asi::kGuestApiTrapVector);
     CHECK(bytes[10] == 0xc2U && bytes[11] == 8U && bytes[12] == 0U);
 

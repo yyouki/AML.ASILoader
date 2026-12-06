@@ -332,7 +332,11 @@ GuestApiThunkError GuestApiThunkTable::Build(X86GuestMemory* memory,
         return GuestApiThunkError::AddressOverflow;
     }
 
-    std::vector<std::uint8_t> code(mapped_size, 0x90U);  // NOP-fill unused slot bytes.
+    std::vector<std::uint8_t> code(mapped_size, 0x0bU);
+    for (std::size_t offset = 0U; offset < mapped_size; offset += 2U) {
+        // UD2 padding faults instead of falling through into another thunk.
+        code[offset] = 0x0fU;
+    }
     GuestApiRegistry candidate_registry;
     for (std::size_t index = 0; index < entries_.size(); ++index) {
         const Entry& entry = entries_[index];
