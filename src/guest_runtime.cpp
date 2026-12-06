@@ -215,14 +215,27 @@ bool X86GuestMemory::IsMapped(std::uint32_t address,
 
     const std::uint64_t requested_end =
         static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
-    for (const Region& region : regions_) {
-        const std::uint64_t region_begin = region.base;
-        const std::uint64_t region_end = region_begin + region.bytes.size();
-        if (address >= region.base && requested_end <= region_end) {
-            return HasPermissions(region.permissions, permissions);
+    std::uint64_t cursor = address;
+    while (cursor < requested_end) {
+        bool found_region = false;
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            if (!HasPermissions(region.permissions, permissions)) {
+                return false;
+            }
+            cursor = std::min(requested_end, region_end);
+            found_region = true;
+            break;
+        }
+        if (!found_region) {
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
 bool X86GuestMemory::IsAddressMapped(std::uint32_t address,
@@ -233,14 +246,24 @@ bool X86GuestMemory::IsAddressMapped(std::uint32_t address,
 
     const std::uint64_t requested_end =
         static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
-    for (const Region& region : regions_) {
-        const std::uint64_t region_begin = region.base;
-        const std::uint64_t region_end = region_begin + region.bytes.size();
-        if (address >= region.base && requested_end <= region_end) {
-            return true;
+    std::uint64_t cursor = address;
+    while (cursor < requested_end) {
+        bool found_region = false;
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            cursor = std::min(requested_end, region_end);
+            found_region = true;
+            break;
+        }
+        if (!found_region) {
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
 GuestMemoryError X86GuestMemory::ReadBytes(std::uint32_t address,
@@ -252,23 +275,36 @@ GuestMemoryError X86GuestMemory::ReadBytes(std::uint32_t address,
     if (!HasValidRange(address, size)) {
         return GuestMemoryError::AddressOverflow;
     }
+    if (!IsMapped(address, size, kGuestMemoryRead)) {
+        return IsAddressMapped(address, size)
+                   ? GuestMemoryError::PermissionDenied
+                   : GuestMemoryError::Unmapped;
+    }
 
     const std::uint64_t requested_end =
         static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
-    for (const Region& region : regions_) {
-        const std::uint64_t region_begin = region.base;
-        const std::uint64_t region_end = region_begin + region.bytes.size();
-        if (address < region.base || requested_end > region_end) {
-            continue;
+    std::uint64_t cursor = address;
+    std::size_t destination_offset = 0;
+    while (cursor < requested_end) {
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            const std::size_t chunk_size =
+                static_cast<std::size_t>(std::min(requested_end, region_end) - cursor);
+            const std::size_t region_offset =
+                static_cast<std::size_t>(cursor - region_begin);
+            std::memcpy(destination + destination_offset,
+                        region.bytes.data() + region_offset,
+                        chunk_size);
+            cursor += chunk_size;
+            destination_offset += chunk_size;
+            break;
         }
-        if (!HasPermissions(region.permissions, kGuestMemoryRead)) {
-            return GuestMemoryError::PermissionDenied;
-        }
-        const std::size_t offset = static_cast<std::size_t>(address - region.base);
-        std::memcpy(destination, region.bytes.data() + offset, size);
-        return GuestMemoryError::None;
     }
-    return GuestMemoryError::Unmapped;
+    return GuestMemoryError::None;
 }
 
 GuestMemoryError X86GuestMemory::WriteBytes(std::uint32_t address,
@@ -280,23 +316,36 @@ GuestMemoryError X86GuestMemory::WriteBytes(std::uint32_t address,
     if (!HasValidRange(address, size)) {
         return GuestMemoryError::AddressOverflow;
     }
+    if (!IsMapped(address, size, kGuestMemoryWrite)) {
+        return IsAddressMapped(address, size)
+                   ? GuestMemoryError::PermissionDenied
+                   : GuestMemoryError::Unmapped;
+    }
 
     const std::uint64_t requested_end =
         static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
-    for (Region& region : regions_) {
-        const std::uint64_t region_begin = region.base;
-        const std::uint64_t region_end = region_begin + region.bytes.size();
-        if (address < region.base || requested_end > region_end) {
-            continue;
+    std::uint64_t cursor = address;
+    std::size_t source_offset = 0;
+    while (cursor < requested_end) {
+        for (Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            const std::size_t chunk_size =
+                static_cast<std::size_t>(std::min(requested_end, region_end) - cursor);
+            const std::size_t region_offset =
+                static_cast<std::size_t>(cursor - region_begin);
+            std::memcpy(region.bytes.data() + region_offset,
+                        source + source_offset,
+                        chunk_size);
+            cursor += chunk_size;
+            source_offset += chunk_size;
+            break;
         }
-        if (!HasPermissions(region.permissions, kGuestMemoryWrite)) {
-            return GuestMemoryError::PermissionDenied;
-        }
-        const std::size_t offset = static_cast<std::size_t>(address - region.base);
-        std::memcpy(region.bytes.data() + offset, source, size);
-        return GuestMemoryError::None;
     }
-    return GuestMemoryError::Unmapped;
+    return GuestMemoryError::None;
 }
 
 DllEntryResult RunPe32DllMain(const PeMappedImage& image,

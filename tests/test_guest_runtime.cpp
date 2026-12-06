@@ -86,25 +86,41 @@ aml_asi::PeMappedImage MakeMappedImage(aml_asi::X86GuestMemory* memory) {
 
 bool TestGuestMemoryBoundariesAndPermissions() {
     aml_asi::X86GuestMemory memory;
-    const std::uint8_t input[] = {1U, 2U, 3U, 4U};
-    CHECK(memory.MapRegion(0x1000U, input, sizeof(input),
+    const std::uint8_t first[] = {1U, 2U, 3U, 4U};
+    const std::uint8_t second[] = {5U, 6U, 7U, 8U};
+    CHECK(memory.MapRegion(0x1000U, first, sizeof(first),
                            aml_asi::kGuestMemoryRead) ==
           aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x1004U, second, sizeof(second),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
 
-    std::uint8_t output[4]{};
+    // A single guest access may cross two adjacent mapped regions.
+    std::uint8_t output[8]{};
     CHECK(memory.ReadBytes(0x1000U, output, sizeof(output)) ==
           aml_asi::GuestMemoryError::None);
-    CHECK(output[0] == 1U && output[3] == 4U);
-    CHECK(memory.WriteBytes(0x1000U, input, sizeof(input)) ==
+    CHECK(output[0] == 1U && output[3] == 4U &&
+          output[4] == 5U && output[7] == 8U);
+
+    const std::uint8_t replacement[] = {9U, 10U, 11U, 12U};
+    CHECK(memory.WriteBytes(0x1004U, replacement, sizeof(replacement)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.WriteBytes(0x1000U, replacement, sizeof(replacement)) ==
           aml_asi::GuestMemoryError::PermissionDenied);
-    CHECK(memory.ReadBytes(0x1004U, output, 1U) ==
+
+    // A failed cross-region write must not partially modify the read-only region.
+    CHECK(memory.ReadBytes(0x1000U, output, sizeof(output)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(output[0] == 1U && output[3] == 4U &&
+          output[4] == 9U && output[7] == 12U);
+    CHECK(memory.ReadBytes(0x1008U, output, 1U) ==
           aml_asi::GuestMemoryError::Unmapped);
     CHECK(memory.MapZeroed(0x1002U, 4U, aml_asi::kGuestMemoryRead) ==
           aml_asi::GuestMemoryError::Overlap);
     CHECK(memory.MapZeroed(0xfffffff0U, 32U, aml_asi::kGuestMemoryRead) ==
           aml_asi::GuestMemoryError::AddressOverflow);
-    CHECK(memory.IsMapped(0x1000U, 4U, aml_asi::kGuestMemoryRead));
-    CHECK(!memory.IsMapped(0x1000U, 4U, aml_asi::kGuestMemoryWrite));
+    CHECK(memory.IsMapped(0x1000U, 8U, aml_asi::kGuestMemoryRead));
+    CHECK(!memory.IsMapped(0x1000U, 8U, aml_asi::kGuestMemoryWrite));
     return true;
 }
 
