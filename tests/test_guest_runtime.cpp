@@ -153,6 +153,78 @@ bool TestGuestMemoryRegionMetadataIsExposedSafely() {
     return true;
 }
 
+bool TestPageMapPlanPreservesExactGuestAccessBoundaries() {
+    aml_asi::X86GuestMemory memory;
+
+    const std::uint8_t read_data[0x7fdU] = {};
+    const std::uint8_t read_tail[0x800U] = {};
+    const std::uint8_t mixed_left[0x800U] = {};
+    const std::uint8_t mixed_right[0x800U] = {};
+    const std::uint8_t same_left[0x800U] = {};
+    const std::uint8_t same_right[0x800U] = {};
+    const std::uint8_t high_address[0x10U] = {};
+
+    // Page 0x1000 is partially covered: its leading bytes must stay inaccessible.
+    CHECK(memory.MapRegion(0x1003U, read_data, sizeof(read_data),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x1800U, read_tail, sizeof(read_tail),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    // One page is fully covered by two regions with different permissions.
+    CHECK(memory.MapRegion(0x3000U, mixed_left, sizeof(mixed_left),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x3800U, mixed_right, sizeof(mixed_right),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+
+    // A full page split across adjacent regions with equal permissions is safe.
+    CHECK(memory.MapRegion(0x4000U, same_left, sizeof(same_left),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x4800U, same_right, sizeof(same_right),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    // The last valid guest page must not overflow the 32-bit address space.
+    CHECK(memory.MapRegion(0xfffffff0U, high_address, sizeof(high_address),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+
+    std::vector<aml_asi::GuestMemoryPagePlanEntry> pages;
+    CHECK(memory.BuildPageMapPlan(&pages) == aml_asi::GuestMemoryError::None);
+    CHECK(pages.size() == 4U);
+
+    CHECK(pages[0].base == 0x1000U);
+    CHECK(pages[0].permissions == aml_asi::kGuestMemoryRead);
+    CHECK(pages[0].requires_access_validation);
+
+    CHECK(pages[1].base == 0x3000U);
+    CHECK(pages[1].permissions ==
+          (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+    CHECK(pages[1].requires_access_validation);
+
+    CHECK(pages[2].base == 0x4000U);
+    CHECK(pages[2].permissions == aml_asi::kGuestMemoryRead);
+    CHECK(!pages[2].requires_access_validation);
+
+    CHECK(pages[3].base == 0xfffff000U);
+    CHECK(pages[3].permissions ==
+          (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
+    CHECK(pages[3].requires_access_validation);
+
+    CHECK(memory.BuildPageMapPlan(nullptr) ==
+          aml_asi::GuestMemoryError::InvalidArgument);
+
+    aml_asi::X86GuestMemory empty_memory;
+    pages.clear();
+    CHECK(empty_memory.BuildPageMapPlan(&pages) == aml_asi::GuestMemoryError::None);
+    CHECK(pages.empty());
+    return true;
+}
+
 bool TestBackendRegionSnapshotIsBoundedAndPointerFree() {
     aml_asi::X86GuestMemory memory;
     const std::uint8_t code[] = {0xb8U, 0x01U, 0x00U, 0x00U, 0x00U, 0xc3U};
@@ -360,6 +432,7 @@ int main() {
     const bool passed =
         TestGuestMemoryBoundariesAndPermissions() &&
         TestGuestMemoryRegionMetadataIsExposedSafely() &&
+        TestPageMapPlanPreservesExactGuestAccessBoundaries() &&
         TestBackendRegionSnapshotIsBoundedAndPointerFree() &&
         TestBackendWritebackHonorsGuestPermissionsAndBounds() &&
         TestInstructionFetchEnforcesExecutePermission() &&
@@ -372,6 +445,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (10 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (11 cases).\n";
     return 0;
 }
