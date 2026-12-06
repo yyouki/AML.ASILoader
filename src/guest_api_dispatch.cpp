@@ -48,7 +48,7 @@ bool MatchesNormalizedLibraryName(const std::string& normalized_name,
     std::size_t index = 0U;
     for (const unsigned char* cursor =
              reinterpret_cast<const unsigned char*>(library_name);
-         *cursor != '\\0'; ++cursor, ++index) {
+         *cursor != '\0'; ++cursor, ++index) {
         if (index >= normalized_name.size() ||
             normalized_name[index] != ToLowerAscii(*cursor)) {
             return false;
