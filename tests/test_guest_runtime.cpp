@@ -360,6 +360,70 @@ bool TestInstructionFetchStopsAtNonExecutableBoundary() {
     return true;
 }
 
+
+struct InterruptProbeState {
+    bool allow = true;
+    bool called = false;
+    std::uint8_t vector = 0U;
+    std::uint32_t instruction_address = 0U;
+    std::uint32_t eip_after_instruction = 0U;
+};
+
+bool ProbeSoftwareInterrupt(std::uint8_t vector,
+                            std::uint32_t instruction_address,
+                            std::uint32_t eip_after_instruction,
+                            aml_asi::X86CpuState* cpu,
+                            aml_asi::X86GuestMemory*,
+                            void* user_data) noexcept {
+    if (cpu == nullptr || user_data == nullptr) {
+        return false;
+    }
+    auto* state = static_cast<InterruptProbeState*>(user_data);
+    state->called = true;
+    state->vector = vector;
+    state->instruction_address = instruction_address;
+    state->eip_after_instruction = eip_after_instruction;
+    if (!state->allow) {
+        return false;
+    }
+    cpu->eax = 1U;
+    return true;
+}
+
+// Test double only: simulates a backend pausing at INT and calling the hook.
+class InterruptAwareRecordingBackend final : public aml_asi::X86ExecutionBackend {
+public:
+    explicit InterruptAwareRecordingBackend(std::uint32_t expected_stack_top)
+        : expected_stack_top_(expected_stack_top) {}
+
+    aml_asi::X86ExecutionResult Execute(
+        aml_asi::X86CpuState* cpu,
+        aml_asi::X86GuestMemory* memory,
+        const aml_asi::X86ExecutionOptions& options) override {
+        if (cpu == nullptr || memory == nullptr ||
+            options.software_interrupt_handler == nullptr) {
+            return {aml_asi::X86ExecutionStatus::InvalidState, 0U, 0U};
+        }
+
+        constexpr std::uint32_t kInstructionAddress = 0x00401020U;
+        constexpr std::uint8_t kVector = 0xf1U;
+        cpu->eip = kInstructionAddress + 2U;
+        if (!options.software_interrupt_handler(
+                kVector, kInstructionAddress, cpu->eip, cpu, memory,
+                options.software_interrupt_user_data)) {
+            return {aml_asi::X86ExecutionStatus::SoftwareInterruptUnhandled,
+                    1U, kInstructionAddress, kVector};
+        }
+
+        cpu->eip = options.stop_address;
+        cpu->esp = expected_stack_top_;
+        return {aml_asi::X86ExecutionStatus::StopAddressReached, 8U, 0U, 0U};
+    }
+
+private:
+    std::uint32_t expected_stack_top_;
+};
+
 bool TestDllMainUsesWindowsStdcallFrame() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
@@ -412,6 +476,51 @@ bool TestEntryPointMustBeExecutable() {
     return true;
 }
 
+
+bool TestDllMainForwardsSoftwareInterruptCallback() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
+    aml_asi::DllMainCallOptions options{};
+    InterruptProbeState probe{};
+    options.software_interrupt_handler = &ProbeSoftwareInterrupt;
+    options.software_interrupt_user_data = &probe;
+    InterruptAwareRecordingBackend backend(options.stack_base + options.stack_size);
+
+    const aml_asi::DllEntryResult result =
+        aml_asi::RunPe32DllMain(image, &memory, &backend, options);
+    CHECK(result.status == aml_asi::DllEntryStatus::Accepted);
+    CHECK(result.execution_status == aml_asi::X86ExecutionStatus::StopAddressReached);
+    CHECK(probe.called);
+    CHECK(probe.vector == 0xf1U);
+    CHECK(probe.instruction_address == 0x00401020U);
+    CHECK(probe.eip_after_instruction == 0x00401022U);
+    CHECK(result.instructions_executed == 8U);
+    CHECK(!memory.IsAddressMapped(options.stack_base, options.stack_size));
+    return true;
+}
+
+bool TestDllMainFailsWhenSoftwareInterruptIsRejected() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
+    aml_asi::DllMainCallOptions options{};
+    InterruptProbeState probe{};
+    probe.allow = false;
+    options.software_interrupt_handler = &ProbeSoftwareInterrupt;
+    options.software_interrupt_user_data = &probe;
+    InterruptAwareRecordingBackend backend(options.stack_base + options.stack_size);
+
+    const aml_asi::DllEntryResult result =
+        aml_asi::RunPe32DllMain(image, &memory, &backend, options);
+    CHECK(result.status == aml_asi::DllEntryStatus::ExecutionFailed);
+    CHECK(result.execution_status ==
+          aml_asi::X86ExecutionStatus::SoftwareInterruptUnhandled);
+    CHECK(std::string(aml_asi::X86ExecutionStatusName(result.execution_status)) ==
+          "unhandled guest software interrupt");
+    CHECK(probe.called && probe.vector == 0xf1U);
+    CHECK(!memory.IsAddressMapped(options.stack_base, options.stack_size));
+    return true;
+}
+
 bool TestBackendFailureDoesNotReportDllSuccess() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
@@ -440,11 +549,13 @@ int main() {
         TestDllMainUsesWindowsStdcallFrame() &&
         TestDllMainFalseReturnIsRejected() &&
         TestEntryPointMustBeExecutable() &&
+        TestDllMainForwardsSoftwareInterruptCallback() &&
+        TestDllMainFailsWhenSoftwareInterruptIsRejected() &&
         TestBackendFailureDoesNotReportDllSuccess();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (11 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (13 cases).\n";
     return 0;
 }

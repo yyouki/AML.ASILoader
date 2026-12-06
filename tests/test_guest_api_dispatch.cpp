@@ -356,6 +356,57 @@ bool TestDispatcherValidatesHandlerMetadataAndCapacity() {
     return true;
 }
 
+
+bool TestRuntimeCallbackBridgesGuestApiDispatcher() {
+    aml_asi::GuestApiThunkTable thunks;
+    CHECK(thunks.AddByName("KERNEL32.dll", "AddValues",
+        aml_asi::GuestApiCallingConvention::Stdcall, 8U) ==
+        aml_asi::GuestApiThunkError::None);
+
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kThunkBase = 0x77000000U;
+    constexpr std::uint32_t kCodeBase = 0x00440000U;
+    constexpr std::uint32_t kStackBase = 0x77010000U;
+    CHECK(thunks.Build(&memory, kThunkBase) == aml_asi::GuestApiThunkError::None);
+    CHECK(MapReturnCode(&memory, kCodeBase));
+    CHECK(MapCallStack(&memory, kStackBase, kCodeBase, 17U, 25U));
+
+    SumState state{17U, 25U, 0U};
+    aml_asi::GuestApiDispatcher dispatcher;
+    CHECK(dispatcher.AddHandlerByName("kernel32.dll", "AddValues",
+        aml_asi::GuestApiCallingConvention::Stdcall, 8U,
+        &SumHandler, &state) == aml_asi::GuestApiDispatcherError::None);
+
+    aml_asi::GuestApiTrapHandlerContext context{};
+    context.dispatcher = &dispatcher;
+    context.thunk_table = &thunks;
+
+    aml_asi::X86CpuState cpu{};
+    cpu.esp = kStackBase;
+    cpu.eip = kThunkBase + 2U;
+    CHECK(aml_asi::DispatchGuestApiSoftwareInterrupt(
+        aml_asi::kGuestApiTrapVector, kThunkBase, cpu.eip,
+        &cpu, &memory, &context));
+    CHECK(context.last_result.status == aml_asi::GuestApiDispatchStatus::Dispatched);
+    CHECK(context.last_result.return_value == 42U);
+    CHECK(cpu.eax == 42U && cpu.eip == kThunkBase + 2U && cpu.esp == kStackBase);
+    CHECK(state.calls == 1U);
+
+    CHECK(!aml_asi::DispatchGuestApiSoftwareInterrupt(
+        0x80U, kThunkBase, cpu.eip, &cpu, &memory, &context));
+    CHECK(context.last_result.status == aml_asi::GuestApiDispatchStatus::NotApiTrap);
+
+    CHECK(!aml_asi::DispatchGuestApiSoftwareInterrupt(
+        aml_asi::kGuestApiTrapVector, kThunkBase + 1U, cpu.eip,
+        &cpu, &memory, &context));
+    CHECK(context.last_result.status == aml_asi::GuestApiDispatchStatus::CpuEipMismatch);
+
+    CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kCodeBase) == aml_asi::GuestMemoryError::None);
+    CHECK(thunks.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
 bool TestCallContextBoundsGuestMemoryTransfers() {
     aml_asi::GuestApiThunkTable thunks;
     CHECK(thunks.AddByName("kernel32.dll", "BufferAccess",
@@ -416,11 +467,12 @@ int main() {
         TestDispatcherValidatesGuestStackAndReturnAddress() &&
         TestDispatcherReportsMissingFailedAndThrowingHandlers() &&
         TestDispatcherValidatesHandlerMetadataAndCapacity() &&
-        TestCallContextBoundsGuestMemoryTransfers();
+        TestCallContextBoundsGuestMemoryTransfers() &&
+        TestRuntimeCallbackBridgesGuestApiDispatcher();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All guest API dispatcher tests passed (6 cases).\n";
+    std::cout << "All guest API dispatcher tests passed (7 cases).\n";
     return 0;
 }
