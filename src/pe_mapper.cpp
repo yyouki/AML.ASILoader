@@ -308,6 +308,14 @@ PeMapError BindPe32Imports(PeMappedImage* image,
         return PeMapError::ImportResolutionFailed;
     }
 
+    struct PendingBinding {
+        std::uint32_t iat_rva = 0;
+        std::uint32_t guest_address = 0;
+    };
+
+    // Resolve and validate every import before modifying the guest IAT.
+    std::vector<PendingBinding> pending_bindings;
+    pending_bindings.reserve(image->imports.size());
     for (const PeImportSymbol& symbol : image->imports) {
         std::uint32_t guest_address = 0;
         const bool resolved = resolver(symbol.library_name.c_str(),
@@ -320,9 +328,13 @@ PeMapError BindPe32Imports(PeMappedImage* image,
             !HasRange(image->bytes.size(), symbol.iat_rva, 4U)) {
             return PeMapError::ImportResolutionFailed;
         }
-        WriteU32(image->bytes.data(), symbol.iat_rva, guest_address);
+        pending_bindings.push_back({symbol.iat_rva, guest_address});
     }
 
+    // Commit only after the complete import set has been resolved successfully.
+    for (const PendingBinding& binding : pending_bindings) {
+        WriteU32(image->bytes.data(), binding.iat_rva, binding.guest_address);
+    }
     return PeMapError::None;
 }
 
