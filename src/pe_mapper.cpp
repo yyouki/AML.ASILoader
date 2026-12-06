@@ -248,10 +248,9 @@ PeMapError ReadExports(PeMappedImage* image) {
     if (function_count > kMaximumExports || name_count > kMaximumExports) {
         return PeMapError::TooManyExports;
     }
-    if (name_count > function_count ||
-        (function_count != 0 &&
-         static_cast<std::uint64_t>(ordinal_base) + function_count - 1U >
-             std::numeric_limits<std::uint32_t>::max())) {
+    if (function_count != 0 &&
+        static_cast<std::uint64_t>(ordinal_base) + function_count - 1U >
+            std::numeric_limits<std::uint32_t>::max()) {
         return PeMapError::MalformedExportDirectory;
     }
 

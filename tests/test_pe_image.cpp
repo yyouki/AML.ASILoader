@@ -155,21 +155,25 @@ std::vector<std::uint8_t> MakePeWithExports() {
     WriteU32(&image, 0x50c, 0x21a0); // DLL name RVA.
     WriteU32(&image, 0x510, 10);     // Base ordinal.
     WriteU32(&image, 0x514, 3);      // NumberOfFunctions.
-    WriteU32(&image, 0x518, 2);      // NumberOfNames.
+    WriteU32(&image, 0x518, 4);      // NumberOfNames (aliases may exceed function count).
     WriteU32(&image, 0x51c, 0x2140); // AddressOfFunctions.
     WriteU32(&image, 0x520, 0x2150); // AddressOfNames.
-    WriteU32(&image, 0x524, 0x2158); // AddressOfNameOrdinals.
+    WriteU32(&image, 0x524, 0x2160); // AddressOfNameOrdinals.
 
     // EAT: one code RVA, one forwarder RVA, and one ordinal-only code RVA.
     WriteU32(&image, 0x540, 0x1000);
-    WriteU32(&image, 0x544, 0x2160);
+    WriteU32(&image, 0x544, 0x2180);
     WriteU32(&image, 0x548, 0x1010);
 
     // Two names refer to the first two EAT entries.
-    WriteU32(&image, 0x550, 0x2180);
-    WriteU32(&image, 0x554, 0x218d);
-    WriteU16(&image, 0x558, 0);
-    WriteU16(&image, 0x55a, 1);
+    WriteU32(&image, 0x550, 0x21a0);
+    WriteU32(&image, 0x554, 0x21ad);
+    WriteU32(&image, 0x558, 0x21bd);
+    WriteU32(&image, 0x55c, 0x21c9);
+    WriteU16(&image, 0x560, 0);
+    WriteU16(&image, 0x562, 1);
+    WriteU16(&image, 0x564, 0);
+    WriteU16(&image, 0x566, 0);
 
     const char forwarder[] = "KERNEL32.Sleep";
     for (std::size_t i = 0; i < sizeof(forwarder); ++i) {
@@ -177,15 +181,23 @@ std::vector<std::uint8_t> MakePeWithExports() {
     }
     const char first_name[] = "SampleExport";
     for (std::size_t i = 0; i < sizeof(first_name); ++i) {
-        image[0x580 + i] = static_cast<std::uint8_t>(first_name[i]);
+        image[0x5a0 + i] = static_cast<std::uint8_t>(first_name[i]);
     }
     const char second_name[] = "ForwardedExport";
     for (std::size_t i = 0; i < sizeof(second_name); ++i) {
-        image[0x58d + i] = static_cast<std::uint8_t>(second_name[i]);
+        image[0x5ad + i] = static_cast<std::uint8_t>(second_name[i]);
+    }
+    const char alias_name[] = "AliasExport";
+    for (std::size_t i = 0; i < sizeof(alias_name); ++i) {
+        image[0x5bd + i] = static_cast<std::uint8_t>(alias_name[i]);
+    }
+    const char legacy_name[] = "LegacyExport";
+    for (std::size_t i = 0; i < sizeof(legacy_name); ++i) {
+        image[0x5c9 + i] = static_cast<std::uint8_t>(legacy_name[i]);
     }
     const char module_name[] = "sample.dll";
     for (std::size_t i = 0; i < sizeof(module_name); ++i) {
-        image[0x5a0 + i] = static_cast<std::uint8_t>(module_name[i]);
+        image[0x5e0 + i] = static_cast<std::uint8_t>(module_name[i]);
     }
     return image;
 }
@@ -455,8 +467,10 @@ bool TestMapperEnumeratesNamedOrdinalAndForwardedExports() {
     CHECK(image.exports[0].ordinal == 10U);
     CHECK(image.exports[0].function_rva == 0x1000U);
     CHECK(!image.exports[0].forwarded);
-    CHECK(image.exports[0].names.size() == 1U);
+    CHECK(image.exports[0].names.size() == 3U);
     CHECK(image.exports[0].names[0] == "SampleExport");
+    CHECK(image.exports[0].names[1] == "AliasExport");
+    CHECK(image.exports[0].names[2] == "LegacyExport");
 
     CHECK(image.exports[1].ordinal == 11U);
     CHECK(image.exports[1].forwarded);
@@ -472,7 +486,7 @@ bool TestMapperEnumeratesNamedOrdinalAndForwardedExports() {
 
 bool TestMapperRejectsExportNameOrdinalOutsideFunctionTable() {
     auto file = MakePeWithExports();
-    WriteU16(&file, 0x55a, 3U);
+    WriteU16(&file, 0x562, 3U);
     aml_asi::PeMappedImage image{};
     CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
           aml_asi::PeMapError::InvalidExportOrdinal);
@@ -491,8 +505,8 @@ bool TestMapperRejectsExportNameOutsideMappedImage() {
 
 bool TestMapperRejectsUnterminatedForwarderString() {
     auto file = MakePeWithExports();
-    WriteU32(&file, 0x544, 0x21e0U);
-    for (std::size_t offset = 0x5e0; offset < 0x600; ++offset) {
+    WriteU32(&file, 0x544, 0x2180U);
+    for (std::size_t offset = 0x580; offset < 0x600; ++offset) {
         file[offset] = static_cast<std::uint8_t>('F');
     }
     aml_asi::PeMappedImage image{};
