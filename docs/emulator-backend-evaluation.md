@@ -42,7 +42,7 @@ The existing `X86ExecutionBackend` remains vendor-neutral. If Unicorn is approve
 5. Pass the existing stop sentinel and instruction budget to the execution API. Distinguish sentinel completion, instruction-limit exhaustion, invalid instructions, and memory faults.
 6. Add controlled x86-32 fixtures for register round-trips, stack/RET behavior, memory reads and writes, read-only violations, unmapped access, stop-address handling, and instruction limits. Run the same fixtures using Android ARMv7 and ARM64 builds.
 
-The snapshot and write-back methods added to `X86GuestMemory` are synchronization primitives for such a backend; they do not themselves provide CPU emulation. No emulator dependency or code is added by this documentation plan.
+The snapshot and write-back methods plus the page-map planner added to `X86GuestMemory` are synchronization and planning primitives for such a backend; they do not themselves provide CPU emulation. The backend must install precise memory-access validation for every page flagged by the plan. No emulator dependency or code is added by this documentation plan.
 
 ### FEXCore — MIT, but wrong guest/host architecture pair
 

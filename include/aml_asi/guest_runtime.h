@@ -30,6 +30,17 @@ struct GuestMemoryRegionInfo {
     GuestMemoryPermissions permissions = 0;
 };
 
+constexpr std::uint32_t kGuestMemoryPageSize = 4096U;
+
+struct GuestMemoryPagePlanEntry {
+    std::uint32_t base = 0;
+    GuestMemoryPermissions permissions = 0;
+
+    // True when this page contains holes or byte ranges with different permissions.
+    // Backends must validate each exact access against X86GuestMemory in that case.
+    bool requires_access_validation = false;
+};
+
 class X86GuestMemory final {
 public:
     GuestMemoryError MapRegion(std::uint32_t base,
@@ -47,6 +58,12 @@ public:
     std::size_t GetRegionCount() const noexcept;
     bool GetRegionInfo(std::size_t index,
                        GuestMemoryRegionInfo* out_info) const noexcept;
+
+    // Builds a sorted 4 KiB page map. Page permissions are the union of the
+    // guest regions intersecting each page; entries marked for access
+    // validation require exact per-access checks against guest memory.
+    GuestMemoryError BuildPageMapPlan(
+        std::vector<GuestMemoryPagePlanEntry>* out_pages) const;
 
     // Copies bytes into backend-owned storage; never exposes a host pointer.
     // This is for emulator initialization, not a guest memory read operation.
