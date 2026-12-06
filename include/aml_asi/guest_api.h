@@ -142,6 +142,15 @@ public:
     bool ResolveTrap(std::uint32_t eip_after_trap,
                      GuestApiThunkInfo* out_info) const noexcept;
 
+    // Resolve a symbol to its generated guest thunk address after Build().
+    // These functions never return native host function pointers.
+    bool ResolveByName(const char* library_name,
+                       const char* function_name,
+                       std::uint32_t* out_guest_address) const noexcept;
+    bool ResolveByOrdinal(const char* library_name,
+                          std::uint16_t ordinal,
+                          std::uint32_t* out_guest_address) const noexcept;
+
     bool GetThunkInfo(std::size_t index,
                       GuestApiThunkInfo* out_info) const noexcept;
 
