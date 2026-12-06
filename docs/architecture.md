@@ -59,7 +59,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - The image mapping helper derives read/write/execute access from PE section flags and rolls back all sections it mapped when a later mapping fails.
 - CPU adapters can enumerate mapped guest regions, copy bounded region snapshots into emulator-owned buffers, and fetch x86 instruction bytes through a permission-checked API. Backend write-back is restricted to the selected region and goes through the normal guest write-permission checks. These methods do not expose native host pointers to guest storage.
 - The DllMain runner uses the Windows x86 stdcall layout. A backend must stop at the unmapped return sentinel, enforce the configured instruction budget, and report faults rather than continuing into arbitrary host memory.
-- The runtime layer does not decide how host API thunks are implemented. See [emulator backend evaluation](emulator-backend-evaluation.md) before selecting a CPU backend.
+- The runtime layer does not decide how host API thunks are implemented. See [emulator backend evaluation](emulator-backend-evaluation.md) before selecting a CPU backend. The current leading technical candidate is Unicorn 2.1.4, but integration is gated on a documented project license compatible with its GPLv2 distribution.
 
 ## Reference SDK
 
