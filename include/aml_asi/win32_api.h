@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aml_asi/guest_api_dispatch.h"
+#include "aml_asi/guest_runtime.h"
 #include "aml_asi/pe_mapper.h"
 
 #include <chrono>

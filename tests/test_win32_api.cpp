@@ -733,6 +733,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
     aml_asi::PeMappedImage mapped_module{};
     mapped_module.guest_base = 0x10000000U;
     mapped_module.info.image_size = 0x4000U;
+    mapped_module.info.headers_size = 0x200U;
     mapped_module.info.export_directory = {0x2000U, 0x100U};
     mapped_module.bytes.resize(mapped_module.info.image_size, 0U);
     aml_asi::PeExportSymbol paint_export{};
@@ -780,6 +781,9 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
     CHECK(module_context.RegisterMappedModule("kernel32.dll", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
+    // Registry metadata is copied, so later caller mutation cannot alter lookups.
+    mapped_module.exports[0].function_rva = 0x1300U;
+
     auto thunk_overlap_module = mapped_module;
     thunk_overlap_module.guest_base = kThunkBase;
     CHECK(module_context.RegisterMappedModule("thunk-overlap.dll", thunk_overlap_module, &memory) ==
