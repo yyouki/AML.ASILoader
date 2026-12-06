@@ -189,6 +189,49 @@ bool TestBackendRegionSnapshotIsBoundedAndPointerFree() {
     return true;
 }
 
+bool TestBackendWritebackHonorsGuestPermissionsAndBounds() {
+    aml_asi::X86GuestMemory memory;
+    const std::uint8_t writable[] = {0x10U, 0x20U, 0x30U, 0x40U};
+    const std::uint8_t read_only_code[] = {0x90U, 0xc3U};
+    CHECK(memory.MapRegion(0x5000U, writable, sizeof(writable),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x6000U, read_only_code, sizeof(read_only_code),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+
+    const std::uint8_t replacement[] = {0xaaU, 0xbbU};
+    CHECK(memory.WriteRegionBytesFromBackend(0U, 1U, replacement,
+                                              sizeof(replacement)) ==
+          aml_asi::GuestMemoryError::None);
+
+    std::uint8_t current[sizeof(writable)]{};
+    CHECK(memory.ReadBytes(0x5000U, current, sizeof(current)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(current[0] == 0x10U && current[1] == 0xaaU &&
+          current[2] == 0xbbU && current[3] == 0x40U);
+
+    // Executable/read-only guest code cannot be overwritten by backend write-back.
+    CHECK(memory.WriteRegionBytesFromBackend(1U, 0U, replacement,
+                                              sizeof(replacement)) ==
+          aml_asi::GuestMemoryError::PermissionDenied);
+    std::uint8_t unchanged[sizeof(read_only_code)]{};
+    CHECK(memory.ReadBytes(0x6000U, unchanged, sizeof(unchanged)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(unchanged[0] == 0x90U && unchanged[1] == 0xc3U);
+
+    CHECK(memory.WriteRegionBytesFromBackend(2U, 0U, replacement, 1U) ==
+          aml_asi::GuestMemoryError::Unmapped);
+    CHECK(memory.WriteRegionBytesFromBackend(0U, sizeof(writable) - 1U,
+                                              replacement, sizeof(replacement)) ==
+          aml_asi::GuestMemoryError::AddressOverflow);
+    CHECK(memory.WriteRegionBytesFromBackend(0U, 0U, replacement, 0U) ==
+          aml_asi::GuestMemoryError::InvalidArgument);
+    CHECK(memory.WriteRegionBytesFromBackend(0U, 0U, nullptr, 1U) ==
+          aml_asi::GuestMemoryError::InvalidArgument);
+    return true;
+}
+
 bool TestInstructionFetchEnforcesExecutePermission() {
     aml_asi::X86GuestMemory memory;
     const std::uint8_t first_code[] = {0xb8U, 0x78U};
@@ -318,6 +361,7 @@ int main() {
         TestGuestMemoryBoundariesAndPermissions() &&
         TestGuestMemoryRegionMetadataIsExposedSafely() &&
         TestBackendRegionSnapshotIsBoundedAndPointerFree() &&
+        TestBackendWritebackHonorsGuestPermissionsAndBounds() &&
         TestInstructionFetchEnforcesExecutePermission() &&
         TestInstructionFetchStopsAtNonExecutableBoundary() &&
         TestDllMainUsesWindowsStdcallFrame() &&
@@ -328,6 +372,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (9 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (10 cases).\n";
     return 0;
 }

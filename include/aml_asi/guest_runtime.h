@@ -55,6 +55,13 @@ public:
                                    std::uint8_t* destination,
                                    std::size_t size) const noexcept;
 
+    // Writes emulator-side changes back only to a guest-writable region.
+    // The write is bounded to the selected region and permission checked.
+    GuestMemoryError WriteRegionBytesFromBackend(std::size_t index,
+                                                  std::size_t offset,
+                                                  const std::uint8_t* source,
+                                                  std::size_t size) noexcept;
+
     bool IsMapped(std::uint32_t address,
                   std::size_t size,
                   GuestMemoryPermissions permissions) const noexcept;

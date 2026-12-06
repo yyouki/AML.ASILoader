@@ -254,6 +254,32 @@ bool X86GuestMemory::CopyRegionBytesForBackend(
     return true;
 }
 
+GuestMemoryError X86GuestMemory::WriteRegionBytesFromBackend(
+    std::size_t index,
+    std::size_t offset,
+    const std::uint8_t* source,
+    std::size_t size) noexcept {
+    if (source == nullptr || size == 0) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (index >= regions_.size()) {
+        return GuestMemoryError::Unmapped;
+    }
+
+    const Region& region = regions_[index];
+    if (!HasBufferRange(region.bytes.size(), offset, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+
+    // Delegate to the normal guest write path so region permissions remain authoritative.
+    const std::uint64_t guest_address =
+        static_cast<std::uint64_t>(region.base) + offset;
+    if (guest_address > std::numeric_limits<std::uint32_t>::max()) {
+        return GuestMemoryError::AddressOverflow;
+    }
+    return WriteBytes(static_cast<std::uint32_t>(guest_address), source, size);
+}
+
 bool X86GuestMemory::IsMapped(std::uint32_t address,
                               std::size_t size,
                               GuestMemoryPermissions permissions) const noexcept {
