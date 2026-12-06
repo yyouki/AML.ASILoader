@@ -135,6 +135,11 @@ public:
                                  const char* function_name,
                                  std::uint32_t* out_guest_address) noexcept;
 
+    // Binds imports to registered modules and built kernel32 thunks. IAT writes
+    // commit only after all imports resolve and each target remains guest-mapped.
+    PeMapError BindImports(PeMappedImage* image,
+                           const X86GuestMemory* guest_memory) noexcept;
+
     void SetLastError(std::uint32_t error) noexcept;
 
 private:

@@ -935,16 +935,123 @@ bool TestKernel32ModuleAndProcedureLookup() {
 }
 
 
+
+bool TestModuleRegistryBindsImportsAtomically() {
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
+    aml_asi::X86GuestMemory memory;
+
+    CHECK(thunk_table.AddByName(
+              "kernel32.dll", "GetLastError",
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(thunk_table.Build(&memory, 0x71000000U) ==
+          aml_asi::GuestApiThunkError::None);
+
+    aml_asi::PeMappedImage dependency{};
+    dependency.guest_base = 0x10000000U;
+    dependency.info.machine = 0x014cU;
+    dependency.info.characteristics = 0x2000U;
+    dependency.info.image_size = 0x4000U;
+    dependency.info.headers_size = 0x200U;
+    dependency.info.export_directory = {0x2000U, 0x100U};
+    dependency.bytes.resize(dependency.info.image_size, 0U);
+
+    aml_asi::PeExportSymbol named_export{};
+    named_export.names.push_back("Paint");
+    named_export.ordinal = 5U;
+    named_export.function_rva = 0x1100U;
+    dependency.exports.push_back(named_export);
+
+    aml_asi::PeExportSymbol ordinal_export{};
+    ordinal_export.ordinal = 9U;
+    ordinal_export.function_rva = 0x1200U;
+    dependency.exports.push_back(ordinal_export);
+
+    CHECK(memory.MapRegion(dependency.guest_base, dependency.bytes.data(),
+              dependency.bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule(
+              "sample.dll", dependency, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+
+    aml_asi::GuestApiThunkInfo kernel_thunk{};
+    CHECK(thunk_table.GetThunkInfo(0U, &kernel_thunk));
+
+    aml_asi::PeMappedImage importing_image{};
+    importing_image.bytes.resize(0x1000U, 0U);
+
+    aml_asi::PeImportSymbol named_import{};
+    named_import.library_name = "SAMPLE.DLL";
+    named_import.function_name = "Paint";
+    named_import.iat_rva = 0x300U;
+    importing_image.imports.push_back(named_import);
+
+    aml_asi::PeImportSymbol ordinal_import{};
+    ordinal_import.library_name = "sample.dll";
+    ordinal_import.by_ordinal = true;
+    ordinal_import.ordinal = 9U;
+    ordinal_import.iat_rva = 0x304U;
+    importing_image.imports.push_back(ordinal_import);
+
+    aml_asi::PeImportSymbol kernel_import{};
+    kernel_import.library_name = "KERNEL32.DLL";
+    kernel_import.function_name = "GetLastError";
+    kernel_import.iat_rva = 0x308U;
+    importing_image.imports.push_back(kernel_import);
+
+    CHECK(module_context.BindImports(&importing_image, &memory) ==
+          aml_asi::PeMapError::None);
+    CHECK(LoadU32(importing_image.bytes.data() + 0x300U) ==
+          dependency.guest_base + 0x1100U);
+    CHECK(LoadU32(importing_image.bytes.data() + 0x304U) ==
+          dependency.guest_base + 0x1200U);
+    CHECK(LoadU32(importing_image.bytes.data() + 0x308U) ==
+          kernel_thunk.guest_address);
+
+    // A later unresolved import must not leave the earlier IAT slot modified.
+    aml_asi::PeMappedImage failed_image{};
+    failed_image.bytes.resize(0x1000U, 0U);
+    StoreU32(0xaabbccddU, failed_image.bytes.data() + 0x300U);
+    StoreU32(0x11223344U, failed_image.bytes.data() + 0x304U);
+    failed_image.imports.push_back(named_import);
+    aml_asi::PeImportSymbol missing_import{};
+    missing_import.library_name = "sample.dll";
+    missing_import.function_name = "Missing";
+    missing_import.iat_rva = 0x304U;
+    failed_image.imports.push_back(missing_import);
+
+    CHECK(module_context.BindImports(&failed_image, &memory) ==
+          aml_asi::PeMapError::ImportResolutionFailed);
+    CHECK(LoadU32(failed_image.bytes.data() + 0x300U) == 0xaabbccddU);
+    CHECK(LoadU32(failed_image.bytes.data() + 0x304U) == 0x11223344U);
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+
+    // Rebinding after dependency unmapping is refused rather than using a stale RVA.
+    CHECK(module_context.UnregisterMappedModule(dependency.guest_base));
+    CHECK(memory.UnmapRegion(dependency.guest_base) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.BindImports(&importing_image, &memory) ==
+          aml_asi::PeMapError::ImportResolutionFailed);
+
+    CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
 }  // namespace
 
 int main() {
     if (!TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
         !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
-        !TestKernel32ModuleAndProcedureLookup()) {
+        !TestKernel32ModuleAndProcedureLookup() ||
+        !TestModuleRegistryBindsImportsAtomically()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (4 cases).\n";
+    std::cout << "All Win32 API tests passed (5 cases).\n";
     return 0;
 }
