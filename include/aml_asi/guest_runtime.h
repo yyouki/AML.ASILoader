@@ -22,6 +22,7 @@ enum class GuestMemoryError : std::uint8_t {
     Overlap,
     Unmapped,
     PermissionDenied,
+    OutOfMemory,
 };
 
 struct GuestMemoryRegionInfo {
@@ -53,6 +54,16 @@ public:
                                GuestMemoryPermissions permissions);
 
     GuestMemoryError UnmapRegion(std::uint32_t base);
+
+    // Removes a fully mapped contiguous range, including regions split by ProtectRange.
+    GuestMemoryError UnmapRange(std::uint32_t base, std::size_t size);
+
+    // Changes permissions across a fully mapped range while preserving its bytes.
+    // The output receives the permissions covering the first byte before the change.
+    GuestMemoryError ProtectRange(std::uint32_t base,
+                                  std::size_t size,
+                                  GuestMemoryPermissions permissions,
+                                  GuestMemoryPermissions* out_previous_permissions);
 
     // Exposes region metadata, never a native pointer to guest memory.
     std::size_t GetRegionCount() const noexcept;

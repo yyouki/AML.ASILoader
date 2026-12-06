@@ -48,9 +48,9 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
         &virtual_memory_context);
     CHECK(registration.status ==
           aml_asi::Win32ApiRegistrationStatus::Success);
-    CHECK(registration.registered_api_count == 12U);
-    CHECK(thunk_table.GetThunkCount() == 12U);
-    CHECK(dispatcher.GetHandlerCount() == 12U);
+    CHECK(registration.registered_api_count == 13U);
+    CHECK(thunk_table.GetThunkCount() == 13U);
+    CHECK(dispatcher.GetHandlerCount() == 13U);
     constexpr std::uint32_t kThunkBase = 0x71000000U;
     constexpr std::uint32_t kReturnAddress = 0x00401000U;
     constexpr std::uint32_t kStackBase = 0x72000000U;
@@ -73,12 +73,12 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
         "GetLastError", "SetLastError", "lstrlenA", "lstrlenW",
         "GetCurrentProcessId", "GetCurrentThreadId", "GetCurrentProcess",
         "GetCurrentThread", "GetTickCount", "IsDebuggerPresent",
-        "VirtualAlloc", "VirtualFree"
+        "VirtualAlloc", "VirtualFree", "VirtualProtect"
     };
     const std::uint16_t expected_argument_bytes[] = {
-        0U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 16U, 12U
+        0U, 4U, 4U, 4U, 0U, 0U, 0U, 0U, 0U, 0U, 16U, 12U, 16U
     };
-    for (std::size_t index = 0U; index < 12U; ++index) {
+    for (std::size_t index = 0U; index < 13U; ++index) {
         aml_asi::GuestApiThunkInfo info{};
         CHECK(thunk_table.GetThunkInfo(index, &info));
         CHECK(info.by_ordinal == false);
@@ -285,7 +285,7 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     CHECK(memory.MapRegion(0x50000000U, &occupied, sizeof(occupied),
               aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
 
-    std::array<std::uint8_t, 20U> stack_bytes{};
+    std::array<std::uint8_t, 64U> stack_bytes{};
     StoreU32(kReturnAddress, stack_bytes.data());
     CHECK(memory.MapRegion(kStackBase, stack_bytes.data(), stack_bytes.size(),
               aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
@@ -364,10 +364,101 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
     CHECK(virtual_memory_context.GetAllocationCount() == 1U);
 
+    constexpr std::uint32_t kOldProtectionAddress = kStackBase + 32U;
+    const std::uint32_t protect_first_page_args[] = {
+        allocation_base + 32U, 16U, aml_asi::kWin32PageReadOnly,
+        kOldProtectionAddress
+    };
+    CHECK(invoke(12U, protect_first_page_args, 4U, 1U));
+    std::uint8_t old_protection_bytes[sizeof(std::uint32_t)]{};
+    CHECK(memory.ReadBytes(kOldProtectionAddress,
+                           old_protection_bytes,
+                           sizeof(old_protection_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    std::uint32_t old_protection =
+        static_cast<std::uint32_t>(old_protection_bytes[0]) |
+        (static_cast<std::uint32_t>(old_protection_bytes[1]) << 8U) |
+        (static_cast<std::uint32_t>(old_protection_bytes[2]) << 16U) |
+        (static_cast<std::uint32_t>(old_protection_bytes[3]) << 24U);
+    CHECK(old_protection == aml_asi::kWin32PageReadWrite);
+    CHECK(memory.IsMapped(allocation_base, 4096U, aml_asi::kGuestMemoryRead));
+    CHECK(!memory.IsMapped(allocation_base, 4096U, aml_asi::kGuestMemoryWrite));
+    CHECK(memory.IsMapped(allocation_base + 4096U, 4096U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+
+    // A byte range crossing a page boundary changes both pages and reports
+    // the protection of the first affected page.
+    const std::uint32_t protect_cross_page_args[] = {
+        allocation_base + 4090U, 20U, aml_asi::kWin32PageNoAccess,
+        kOldProtectionAddress
+    };
+    CHECK(invoke(12U, protect_cross_page_args, 4U, 1U));
+    CHECK(memory.ReadBytes(kOldProtectionAddress,
+                           old_protection_bytes,
+                           sizeof(old_protection_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    old_protection =
+        static_cast<std::uint32_t>(old_protection_bytes[0]) |
+        (static_cast<std::uint32_t>(old_protection_bytes[1]) << 8U) |
+        (static_cast<std::uint32_t>(old_protection_bytes[2]) << 16U) |
+        (static_cast<std::uint32_t>(old_protection_bytes[3]) << 24U);
+    CHECK(old_protection == aml_asi::kWin32PageReadOnly);
+    CHECK(!memory.IsMapped(allocation_base, 8192U, aml_asi::kGuestMemoryRead));
+    CHECK(memory.IsAddressMapped(allocation_base, 8192U));
+
+    const std::uint32_t restore_pages_args[] = {
+        allocation_base, 8192U, aml_asi::kWin32PageReadWrite,
+        kOldProtectionAddress
+    };
+    CHECK(invoke(12U, restore_pages_args, 4U, 1U));
+    CHECK(memory.ReadBytes(kOldProtectionAddress,
+                           old_protection_bytes,
+                           sizeof(old_protection_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    old_protection =
+        static_cast<std::uint32_t>(old_protection_bytes[0]) |
+        (static_cast<std::uint32_t>(old_protection_bytes[1]) << 8U) |
+        (static_cast<std::uint32_t>(old_protection_bytes[2]) << 16U) |
+        (static_cast<std::uint32_t>(old_protection_bytes[3]) << 24U);
+    CHECK(old_protection == aml_asi::kWin32PageNoAccess);
+    CHECK(memory.IsMapped(allocation_base, 8192U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+
+    // An old-protection pointer inside the changed pages is rejected before mutation.
+    const std::uint32_t overlapping_output_args[] = {
+        allocation_base, 4096U, aml_asi::kWin32PageReadOnly,
+        allocation_base + 16U
+    };
+    CHECK(invoke(12U, overlapping_output_args, 4U, 0U));
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
+    CHECK(memory.IsMapped(allocation_base, 4096U, aml_asi::kGuestMemoryWrite));
+
+    const std::uint32_t outside_allocation_args[] = {
+        allocation_base + 8192U, 1U, aml_asi::kWin32PageReadOnly,
+        kOldProtectionAddress
+    };
+    CHECK(invoke(12U, outside_allocation_args, 4U, 0U));
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+
+    const std::uint32_t invalid_protection_args[] = {
+        allocation_base, 4096U, 0x80U, kOldProtectionAddress
+    };
+    CHECK(invoke(12U, invalid_protection_args, 4U, 0U));
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
+
+    const std::uint32_t invalid_output_args[] = {
+        allocation_base, 4096U, aml_asi::kWin32PageReadOnly, 0x7ffff000U
+    };
+    CHECK(invoke(12U, invalid_output_args, 4U, 0U));
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
+    CHECK(memory.IsMapped(allocation_base, 8192U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+
     const std::uint32_t free_args[] = {allocation_base, 0U, aml_asi::kWin32MemRelease};
     CHECK(invoke(11U, free_args, 3U, 1U));
     CHECK(virtual_memory_context.GetAllocationCount() == 0U);
     CHECK(!memory.IsAddressMapped(allocation_base, 1U));
+    CHECK(!memory.IsAddressMapped(allocation_base + 4096U, 1U));
 
     const std::uint32_t executable_args[] = {
         0U, 4096U, aml_asi::kWin32MemReserve | aml_asi::kWin32MemCommit, aml_asi::kWin32PageExecuteRead

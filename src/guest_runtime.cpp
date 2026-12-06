@@ -218,6 +218,135 @@ GuestMemoryError X86GuestMemory::UnmapRegion(std::uint32_t base) {
     return GuestMemoryError::None;
 }
 
+GuestMemoryError X86GuestMemory::UnmapRange(std::uint32_t base,
+                                             std::size_t size) {
+    if (base == 0U || size == 0U) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(base, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+    if (!IsAddressMapped(base, size)) {
+        return GuestMemoryError::Unmapped;
+    }
+
+    const std::uint64_t range_end =
+        static_cast<std::uint64_t>(base) + size;
+    for (const Region& region : regions_) {
+        const std::uint64_t region_begin = region.base;
+        const std::uint64_t region_end = region_begin + region.bytes.size();
+        if (region_begin < range_end && base < region_end &&
+            (region_begin < base || region_end > range_end)) {
+            return GuestMemoryError::InvalidArgument;
+        }
+    }
+
+    regions_.erase(
+        std::remove_if(
+            regions_.begin(), regions_.end(),
+            [base, range_end](const Region& region) {
+                const std::uint64_t region_begin = region.base;
+                const std::uint64_t region_end =
+                    region_begin + region.bytes.size();
+                return region_begin >= base && region_end <= range_end;
+            }),
+        regions_.end());
+    return GuestMemoryError::None;
+}
+
+GuestMemoryError X86GuestMemory::ProtectRange(
+    std::uint32_t base,
+    std::size_t size,
+    GuestMemoryPermissions permissions,
+    GuestMemoryPermissions* out_previous_permissions) {
+    if (base == 0U || size == 0U || out_previous_permissions == nullptr ||
+        (permissions & static_cast<GuestMemoryPermissions>(~kKnownPermissions)) != 0U) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(base, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+    if (!IsAddressMapped(base, size)) {
+        return GuestMemoryError::Unmapped;
+    }
+
+    const std::uint64_t range_begin = base;
+    const std::uint64_t range_end = range_begin + size;
+    GuestMemoryPermissions previous_permissions = 0U;
+    bool found_first_region = false;
+    for (const Region& region : regions_) {
+        const std::uint64_t region_begin = region.base;
+        const std::uint64_t region_end = region_begin + region.bytes.size();
+        if (range_begin >= region_begin && range_begin < region_end) {
+            previous_permissions = region.permissions;
+            found_first_region = true;
+            break;
+        }
+    }
+    if (!found_first_region) {
+        return GuestMemoryError::Unmapped;
+    }
+
+    // Construct a complete replacement before swapping so allocation failure is atomic.
+    std::vector<Region> updated_regions;
+    try {
+        updated_regions.reserve(regions_.size() + 2U);
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (region_begin >= range_end || range_begin >= region_end) {
+                updated_regions.push_back(region);
+                continue;
+            }
+
+            const std::uint64_t overlap_begin =
+                std::max(region_begin, range_begin);
+            const std::uint64_t overlap_end =
+                std::min(region_end, range_end);
+
+            if (region_begin < overlap_begin) {
+                Region left{};
+                left.base = region.base;
+                left.permissions = region.permissions;
+                const std::size_t left_size =
+                    static_cast<std::size_t>(overlap_begin - region_begin);
+                left.bytes.assign(region.bytes.begin(),
+                                  region.bytes.begin() + left_size);
+                updated_regions.push_back(std::move(left));
+            }
+
+            Region protected_region{};
+            protected_region.base = static_cast<std::uint32_t>(overlap_begin);
+            protected_region.permissions = permissions;
+            const std::size_t overlap_offset =
+                static_cast<std::size_t>(overlap_begin - region_begin);
+            const std::size_t overlap_size =
+                static_cast<std::size_t>(overlap_end - overlap_begin);
+            protected_region.bytes.assign(
+                region.bytes.begin() + overlap_offset,
+                region.bytes.begin() + overlap_offset + overlap_size);
+            updated_regions.push_back(std::move(protected_region));
+
+            if (overlap_end < region_end) {
+                Region right{};
+                right.base = static_cast<std::uint32_t>(overlap_end);
+                right.permissions = region.permissions;
+                const std::size_t right_offset =
+                    static_cast<std::size_t>(overlap_end - region_begin);
+                right.bytes.assign(region.bytes.begin() + right_offset,
+                                   region.bytes.end());
+                updated_regions.push_back(std::move(right));
+            }
+        }
+    } catch (...) {
+        return GuestMemoryError::OutOfMemory;
+    }
+
+    regions_.swap(updated_regions);
+    *out_previous_permissions = previous_permissions;
+    return GuestMemoryError::None;
+}
+
 std::size_t X86GuestMemory::GetRegionCount() const noexcept {
     return regions_.size();
 }
@@ -752,6 +881,7 @@ const char* GuestMemoryErrorName(GuestMemoryError error) noexcept {
         case GuestMemoryError::Overlap: return "guest-memory region overlaps an existing region";
         case GuestMemoryError::Unmapped: return "guest-memory range is not mapped";
         case GuestMemoryError::PermissionDenied: return "guest-memory access permission denied";
+        case GuestMemoryError::OutOfMemory: return "guest-memory operation ran out of memory";
     }
     return "unknown guest-memory error";
 }
