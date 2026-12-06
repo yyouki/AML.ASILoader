@@ -357,6 +357,155 @@ bool TestDispatcherValidatesHandlerMetadataAndCapacity() {
 }
 
 
+
+struct StringReaderState {
+    std::uint32_t ansi_address = 0U;
+    std::uint32_t utf16_address = 0U;
+    std::uint32_t unterminated_address = 0U;
+    std::uint32_t unmapped_boundary_address = 0U;
+    std::uint32_t high_address = 0U;
+    std::string ansi;
+    std::u16string utf16;
+    std::string unterminated;
+    std::string boundary;
+    std::string overflow;
+    std::u16string wide_overflow;
+    std::string invalid_limit;
+    aml_asi::GuestApiStringReadError ansi_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+    aml_asi::GuestApiStringReadError utf16_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+    aml_asi::GuestApiStringReadError unterminated_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+    aml_asi::GuestApiStringReadError boundary_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+    aml_asi::GuestApiStringReadError overflow_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+    aml_asi::GuestApiStringReadError wide_overflow_error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+    aml_asi::GuestApiStringReadError invalid_limit_error =
+        aml_asi::GuestApiStringReadError::None;
+};
+
+bool StringReaderHandler(const aml_asi::GuestApiCallContext& context,
+                         std::uint32_t* out_return_value,
+                         void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+    auto* state = static_cast<StringReaderState*>(user_data);
+    state->ansi_error = context.ReadGuestAnsiString(
+        state->ansi_address, &state->ansi, 3U);
+    state->utf16_error = context.ReadGuestUtf16String(
+        state->utf16_address, &state->utf16, 4U);
+    state->unterminated = "stale";
+    state->unterminated_error = context.ReadGuestAnsiString(
+        state->unterminated_address, &state->unterminated, 3U);
+    state->boundary = "stale";
+    state->boundary_error = context.ReadGuestAnsiString(
+        state->unmapped_boundary_address, &state->boundary, 4U);
+    state->overflow = "stale";
+    state->overflow_error = context.ReadGuestAnsiString(
+        state->high_address, &state->overflow, 4U);
+    state->wide_overflow = u"stale";
+    state->wide_overflow_error = context.ReadGuestUtf16String(
+        state->high_address, &state->wide_overflow, 4U);
+    state->invalid_limit = "stale";
+    state->invalid_limit_error = context.ReadGuestAnsiString(
+        state->ansi_address, &state->invalid_limit,
+        aml_asi::kMaximumGuestApiStringCodeUnits + 1U);
+
+    *out_return_value = state->ansi_error == aml_asi::GuestApiStringReadError::None &&
+                        state->utf16_error == aml_asi::GuestApiStringReadError::None
+                            ? 1U : 0U;
+    return true;
+}
+
+bool TestCallContextReadsBoundedAnsiAndUtf16GuestStrings() {
+    aml_asi::GuestApiThunkTable thunks;
+    CHECK(thunks.AddByName("kernel32.dll", "ReadStrings",
+        aml_asi::GuestApiCallingConvention::Cdecl) ==
+        aml_asi::GuestApiThunkError::None);
+
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kThunkBase = 0x78000000U;
+    constexpr std::uint32_t kCodeBase = 0x00450000U;
+    constexpr std::uint32_t kStackBase = 0x78010000U;
+    constexpr std::uint32_t kAnsiBase = 0x78100000U;
+    constexpr std::uint32_t kUtf16Base = 0x78200000U;
+    constexpr std::uint32_t kUnterminatedBase = 0x78300000U;
+    constexpr std::uint32_t kBoundaryBase = 0x78400000U;
+    constexpr std::uint32_t kHighBase = 0xfffffffeU;
+    const std::uint8_t ansi[] = {'o', 'k', 0U};
+    const std::uint8_t utf16[] = {'A', 0U, 'B', 0U, 0U, 0U};
+    const std::uint8_t unterminated[] = {'x', 'y', 'z'};
+    const std::uint8_t boundary[] = {'x', 'y'};
+    const std::uint8_t high_bytes[] = {'x', 'y'};
+
+    CHECK(thunks.Build(&memory, kThunkBase) == aml_asi::GuestApiThunkError::None);
+    CHECK(MapReturnCode(&memory, kCodeBase));
+    CHECK(MapCallStack(&memory, kStackBase, kCodeBase));
+    CHECK(memory.MapRegion(kAnsiBase, ansi, sizeof(ansi),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kUtf16Base, utf16, sizeof(utf16),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kUnterminatedBase, unterminated, sizeof(unterminated),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kBoundaryBase, boundary, sizeof(boundary),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kHighBase, high_bytes, sizeof(high_bytes),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+
+    StringReaderState state{};
+    state.ansi_address = kAnsiBase;
+    state.utf16_address = kUtf16Base;
+    state.unterminated_address = kUnterminatedBase;
+    state.unmapped_boundary_address = kBoundaryBase;
+    state.high_address = kHighBase;
+
+    aml_asi::GuestApiDispatcher dispatcher;
+    CHECK(dispatcher.AddHandlerByName("kernel32.dll", "ReadStrings",
+        aml_asi::GuestApiCallingConvention::Cdecl, 0U,
+        &StringReaderHandler, &state) == aml_asi::GuestApiDispatcherError::None);
+
+    aml_asi::X86CpuState cpu{};
+    cpu.esp = kStackBase;
+    cpu.eip = kThunkBase + 2U;
+    const auto result = dispatcher.DispatchSoftwareInterrupt(
+        aml_asi::kGuestApiTrapVector, cpu.eip, &cpu, &memory, &thunks);
+    CHECK(result.status == aml_asi::GuestApiDispatchStatus::Dispatched);
+    CHECK(result.return_value == 1U && cpu.eax == 1U);
+
+    CHECK(state.ansi_error == aml_asi::GuestApiStringReadError::None);
+    CHECK(state.ansi == "ok");
+    CHECK(state.utf16_error == aml_asi::GuestApiStringReadError::None);
+    CHECK(state.utf16 == u"AB");
+    CHECK(state.unterminated_error == aml_asi::GuestApiStringReadError::Unterminated);
+    CHECK(state.unterminated.empty());
+    CHECK(state.boundary_error == aml_asi::GuestApiStringReadError::Unmapped);
+    CHECK(state.boundary.empty());
+    CHECK(state.overflow_error == aml_asi::GuestApiStringReadError::AddressOverflow);
+    CHECK(state.overflow.empty());
+    CHECK(state.wide_overflow_error == aml_asi::GuestApiStringReadError::AddressOverflow);
+    CHECK(state.wide_overflow.empty());
+    CHECK(state.invalid_limit_error == aml_asi::GuestApiStringReadError::InvalidArgument);
+    CHECK(state.invalid_limit.empty());
+
+    CHECK(std::string(aml_asi::GuestApiStringReadErrorName(
+        aml_asi::GuestApiStringReadError::Unterminated)) ==
+        "guest string has no NUL terminator within the limit");
+
+    CHECK(memory.UnmapRegion(kHighBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kBoundaryBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kUnterminatedBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kUtf16Base) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kAnsiBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kCodeBase) == aml_asi::GuestMemoryError::None);
+    CHECK(thunks.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
 bool TestRuntimeCallbackBridgesGuestApiDispatcher() {
     aml_asi::GuestApiThunkTable thunks;
     CHECK(thunks.AddByName("KERNEL32.dll", "AddValues",
@@ -468,11 +617,12 @@ int main() {
         TestDispatcherReportsMissingFailedAndThrowingHandlers() &&
         TestDispatcherValidatesHandlerMetadataAndCapacity() &&
         TestCallContextBoundsGuestMemoryTransfers() &&
-        TestRuntimeCallbackBridgesGuestApiDispatcher();
+        TestRuntimeCallbackBridgesGuestApiDispatcher() &&
+        TestCallContextReadsBoundedAnsiAndUtf16GuestStrings();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All guest API dispatcher tests passed (7 cases).\n";
+    std::cout << "All guest API dispatcher tests passed (8 cases).\n";
     return 0;
 }

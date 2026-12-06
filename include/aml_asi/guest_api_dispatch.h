@@ -12,6 +12,17 @@ namespace aml_asi {
 
 // Guest API handlers may copy at most this many bytes per context operation.
 constexpr std::size_t kMaximumGuestApiMemoryTransfer = 1024U * 1024U;
+// Maximum guest string code units to inspect, including the NUL terminator.
+constexpr std::size_t kMaximumGuestApiStringCodeUnits = 32U * 1024U;
+
+enum class GuestApiStringReadError : std::uint8_t {
+    None = 0,
+    InvalidArgument,
+    AddressOverflow,
+    Unmapped,
+    PermissionDenied,
+    Unterminated,
+};
 
 enum class GuestApiDispatchStatus : std::uint8_t {
     Dispatched = 0,
@@ -54,6 +65,20 @@ public:
     GuestMemoryError WriteGuestMemory(std::uint32_t address,
                                       const std::uint8_t* source,
                                       std::size_t size) const noexcept;
+
+    // Copies a NUL-terminated ANSI byte string without code-page conversion.
+    // maximum_code_units includes the required terminator and is strictly bounded.
+    GuestApiStringReadError ReadGuestAnsiString(
+        std::uint32_t address,
+        std::string* out_string,
+        std::size_t maximum_code_units) const;
+
+    // Copies a NUL-terminated UTF-16LE string as raw UTF-16 code units.
+    // maximum_code_units includes the required terminator and is strictly bounded.
+    GuestApiStringReadError ReadGuestUtf16String(
+        std::uint32_t address,
+        std::u16string* out_string,
+        std::size_t maximum_code_units) const;
 
 private:
     friend class GuestApiDispatcher;
@@ -157,6 +182,7 @@ bool DispatchGuestApiSoftwareInterrupt(
     X86GuestMemory* memory,
     void* user_data) noexcept;
 
+const char* GuestApiStringReadErrorName(GuestApiStringReadError error) noexcept;
 const char* GuestApiDispatchStatusName(GuestApiDispatchStatus status) noexcept;
 const char* GuestApiDispatcherErrorName(GuestApiDispatcherError error) noexcept;
 
