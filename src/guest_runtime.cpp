@@ -726,6 +726,8 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     result.execution_status = execution.status;
     result.instructions_executed = execution.instructions_executed;
     result.return_value = cpu.eax;
+    result.fault_address = execution.fault_address;
+    result.interrupt_vector = execution.interrupt_vector;
 
     if (execution.instructions_executed > options.instruction_limit) {
         result.execution_status = X86ExecutionStatus::InstructionLimit;

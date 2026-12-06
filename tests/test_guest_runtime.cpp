@@ -360,7 +360,6 @@ bool TestInstructionFetchStopsAtNonExecutableBoundary() {
     return true;
 }
 
-
 struct InterruptProbeState {
     bool allow = true;
     bool called = false;
@@ -476,7 +475,6 @@ bool TestEntryPointMustBeExecutable() {
     return true;
 }
 
-
 bool TestDllMainForwardsSoftwareInterruptCallback() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
@@ -514,6 +512,8 @@ bool TestDllMainFailsWhenSoftwareInterruptIsRejected() {
     CHECK(result.status == aml_asi::DllEntryStatus::ExecutionFailed);
     CHECK(result.execution_status ==
           aml_asi::X86ExecutionStatus::SoftwareInterruptUnhandled);
+    CHECK(result.fault_address == 0x00401020U);
+    CHECK(result.interrupt_vector == 0xf1U);
     CHECK(std::string(aml_asi::X86ExecutionStatusName(result.execution_status)) ==
           "unhandled guest software interrupt");
     CHECK(probe.called && probe.vector == 0xf1U);

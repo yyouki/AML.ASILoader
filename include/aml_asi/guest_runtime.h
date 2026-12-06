@@ -215,6 +215,8 @@ struct DllEntryResult {
     X86ExecutionStatus execution_status = X86ExecutionStatus::BackendError;
     std::uint32_t return_value = 0;
     std::uint64_t instructions_executed = 0;
+    std::uint32_t fault_address = 0;
+    std::uint8_t interrupt_vector = 0;
 };
 
 // Executes the PE32 DLL entry point using the Windows x86 stdcall ABI:
