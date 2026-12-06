@@ -30,6 +30,16 @@ std::uint32_t LoadU32(const std::uint8_t* input) {
            (static_cast<std::uint32_t>(input[3]) << 24U);
 }
 
+bool HandleOrdinalTestExport(const aml_asi::GuestApiCallContext&,
+                             std::uint32_t* out_return_value,
+                             void*) {
+    if (out_return_value == nullptr) {
+        return false;
+    }
+    *out_return_value = 0x5a5a1234U;
+    return true;
+}
+
 bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
                       std::uint32_t address) {
     const std::uint8_t return_instruction[] = {0xc3U};
@@ -633,6 +643,16 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(registration.status == aml_asi::Win32ApiRegistrationStatus::Success);
     CHECK(registration.registered_api_count == 16U);
 
+    CHECK(thunk_table.AddByOrdinal(
+              aml_asi::kWin32Kernel32LibraryName, 0x1234U,
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(dispatcher.AddHandlerByOrdinal(
+              aml_asi::kWin32Kernel32LibraryName, 0x1234U,
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U,
+              &HandleOrdinalTestExport) ==
+          aml_asi::GuestApiDispatcherError::None);
+
     constexpr std::uint32_t kThunkBase = 0x71000000U;
     constexpr std::uint32_t kReturnAddress = 0x00403000U;
     constexpr std::uint32_t kStackBase = 0x72000000U;
@@ -724,8 +744,14 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::kWin32ErrorProcedureNotFound);
 
     // Low-word values are treated as ordinal identifiers, not dereferenced as pointers.
+    aml_asi::GuestApiThunkInfo ordinal_thunk{};
+    CHECK(thunk_table.GetThunkInfo(16U, &ordinal_thunk));
     const std::uint32_t ordinal_args[] = {kThunkBase, 0x1234U};
-    CHECK(invoke(15U, ordinal_args, 2U, 0U));
+    CHECK(invoke(15U, ordinal_args, 2U, ordinal_thunk.guest_address));
+    CHECK(invoke(16U, nullptr, 0U, 0x5a5a1234U));
+
+    const std::uint32_t unknown_ordinal_args[] = {kThunkBase, 0x1235U};
+    CHECK(invoke(15U, unknown_ordinal_args, 2U, 0U));
     CHECK(thread_context.GetLastError() ==
           aml_asi::kWin32ErrorProcedureNotFound);
 
@@ -786,6 +812,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (3 cases).\n";
+    std::cout << "All Win32 API tests passed (4 cases).\n";
     return 0;
 }

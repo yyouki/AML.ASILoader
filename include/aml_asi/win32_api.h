@@ -186,7 +186,7 @@ struct Win32ApiRegistrationResult {
 // - IsDebuggerPresent() host-configured guest debugger flag
 // - GetModuleHandleA() / GetProcAddress() for the registered kernel32 thunk table
 // - VirtualAlloc() / VirtualFree() / VirtualProtect() / VirtualQuery()
- //   on a bounded guest-only memory arena
+//   on a bounded guest-only memory arena
 //
 // Call with fresh, empty thunk and dispatcher objects before building the
 // thunk table. All context objects must outlive their registered handlers.
