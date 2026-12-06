@@ -731,7 +731,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
     // This image models a PE DLL already mapped by the host into guest memory.
     aml_asi::PeMappedImage mapped_module{};
-    mapped_module.guest_base = 0x00400000U;
+    mapped_module.guest_base = 0x10000000U;
     mapped_module.info.image_size = 0x4000U;
     mapped_module.info.export_directory = {0x2000U, 0x100U};
     mapped_module.bytes.resize(mapped_module.info.image_size, 0U);
@@ -754,22 +754,36 @@ bool TestKernel32ModuleAndProcedureLookup() {
     ordinal_only_export.function_rva = 0x1200U;
     mapped_module.exports.push_back(ordinal_only_export);
 
-    CHECK(module_context.RegisterMappedModule("sample.dll", mapped_module) ==
+    // Registration requires a real guest mapping, including every export target.
+    CHECK(module_context.RegisterMappedModule("unmapped.dll", mapped_module, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
+    CHECK(memory.MapRegion(mapped_module.guest_base, mapped_module.bytes.data(),
+              mapped_module.bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule("sample.dll", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
     CHECK(module_context.GetMappedModuleCount() == 1U);
     CHECK(module_context.GetModuleHandleA("SAMPLE.DLL") == mapped_module.guest_base);
-    CHECK(module_context.RegisterMappedModule("SAMPLE.DLL", mapped_module) ==
+    CHECK(module_context.RegisterMappedModule("SAMPLE.DLL", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
 
     auto overlapping_module = mapped_module;
-    overlapping_module.guest_base = 0x00401000U;
-    CHECK(module_context.RegisterMappedModule("overlap.dll", overlapping_module) ==
+    overlapping_module.guest_base = 0x10001000U;
+    CHECK(module_context.RegisterMappedModule("overlap.dll", overlapping_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::AddressConflict);
 
     auto overflowing_module = mapped_module;
     overflowing_module.guest_base = 0xfffff000U;
-    CHECK(module_context.RegisterMappedModule("overflow.dll", overflowing_module) ==
+    CHECK(module_context.RegisterMappedModule("overflow.dll", overflowing_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
+
+    CHECK(module_context.RegisterMappedModule("kernel32.dll", mapped_module, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
+    auto thunk_overlap_module = mapped_module;
+    thunk_overlap_module.guest_base = kThunkBase;
+    CHECK(module_context.RegisterMappedModule("thunk-overlap.dll", thunk_overlap_module, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::AddressConflict);
 
     aml_asi::X86CpuState cpu{};
     cpu.esp = kStackBase;
@@ -897,6 +911,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(memory.UnmapRegion(kPaintExportNameAddress) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kSampleModuleNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(mapped_module.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==
           aml_asi::GuestMemoryError::None);

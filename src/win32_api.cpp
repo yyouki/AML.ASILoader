@@ -620,8 +620,10 @@ bool Win32ModuleContext::IsBoundTo(
 
 Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     const char* module_name,
-    const PeMappedImage& image) noexcept {
-    if (thread_context_ == nullptr || !IsValidModuleName(module_name)) {
+    const PeMappedImage& image,
+    const X86GuestMemory* guest_memory) noexcept {
+    if (thread_context_ == nullptr || guest_memory == nullptr ||
+        !IsValidModuleName(module_name)) {
         return Win32ModuleRegistrationStatus::InvalidArgument;
     }
     if (EqualsAsciiCaseInsensitive(module_name, kWin32Kernel32LibraryName)) {
@@ -629,6 +631,8 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     }
 
     if (image.guest_base == 0U || image.info.image_size == 0U ||
+        image.info.headers_size == 0U ||
+        image.info.headers_size > image.info.image_size ||
         image.bytes.empty() ||
         image.bytes.size() != static_cast<std::size_t>(image.info.image_size) ||
         image.bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -637,7 +641,8 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
 
     const std::uint64_t image_begin = image.guest_base;
     const std::uint64_t image_end = image_begin + image.info.image_size;
-    if (image_end > 0x100000000ULL) {
+    if (image_end > 0x100000000ULL ||
+        !guest_memory->IsAddressMapped(image.guest_base, image.info.headers_size)) {
         return Win32ModuleRegistrationStatus::InvalidImage;
     }
 
@@ -687,6 +692,8 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
 
         for (const PeExportSymbol& symbol : image.exports) {
             if (symbol.function_rva >= image.info.image_size ||
+                !guest_memory->IsAddressMapped(
+                    image.guest_base + symbol.function_rva, 1U) ||
                 !ordinals.insert(symbol.ordinal).second) {
                 return Win32ModuleRegistrationStatus::InvalidImage;
             }

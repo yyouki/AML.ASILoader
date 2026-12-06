@@ -108,11 +108,13 @@ public:
                    const Win32ThreadContext* thread_context) const noexcept;
 
     // Registers a PE image that the host has already mapped into guest memory.
+    // Header bytes and every export RVA are checked against this guest memory.
     // The context copies export metadata; the caller must unregister before
     // unmapping the image. This method never maps or executes guest memory.
     Win32ModuleRegistrationStatus RegisterMappedModule(
         const char* module_name,
-        const PeMappedImage& image) noexcept;
+        const PeMappedImage& image,
+        const X86GuestMemory* guest_memory) noexcept;
 
     // Removes registry metadata only; it does not unmap guest memory.
     bool UnregisterMappedModule(std::uint32_t module_handle) noexcept;
