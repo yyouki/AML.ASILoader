@@ -29,7 +29,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 5. The PE parser validates DOS/PE signatures, I386 machine type, PE32 optional-header format, DLL characteristics, data-directory bounds, section-table bounds, image/header sizes, and section ranges.
 6. The PE mapper allocates a bounded byte vector representing guest memory, copies headers and raw section data to their RVAs, and zero-fills virtual tails.
 7. HIGHLOW base relocations are applied when the guest base differs from the preferred base. Unsupported relocation types are rejected when relocation is needed.
-8. Import descriptors and name/ordinal thunks are enumerated. A caller-supplied resolver can write 32-bit guest thunk addresses into the IAT.
+8. Import descriptors and name/ordinal thunks are enumerated. A caller-supplied resolver can write 32-bit guest thunk addresses into the IAT. The PE export directory is also parsed into bounded name/ordinal records; ordinal-only exports and forwarded-export strings are retained as metadata, but forwarding is not resolved.
 9. The runtime can map the PE headers and sections into separate guest memory regions. Headers are read-only; section permissions are derived from PE memory characteristics. Overlapping or malformed regions fail, and any regions already mapped for the image are rolled back.
 10. The runtime layer defines the x86 register state and a backend interface with an explicit instruction budget, stop address, and optional software-interrupt callback. Guest memory exposes immutable region metadata, bounded instruction fetching that enforces execute permission, bounded region snapshots for initializing backend-owned emulator memory, bounded write-back that requires guest write permission, and a sorted 4 KiB page-map plan that flags partial-coverage or mixed-permission pages for exact access validation; no native host pointers are exposed.
 11. The DLL entry-point runner prepares the Windows x86 stdcall frame for DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr), forwards the optional software-interrupt callback to the backend, and propagates an unhandled interrupt's address and vector. It requires an executable guest entry point and accepts the DLL only when the backend returns to the sentinel with a nonzero EAX result and the expected post-stdcall stack pointer.
@@ -48,7 +48,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 |---|---|---|
 | M0 | AML plugin scaffold, pinned SDK, Android ABIs, CI | Host parser tests pass and Android libraries build |
 | M1 | PE32/x86 static parser | Valid and malformed PE fixtures are distinguished safely |
-| M2 | PE32 guest image mapper and import metadata | Tests verify mapping, HIGHLOW relocation, import enumeration, and guest-IAT binding |
+| M2 | PE32 guest image mapper, import metadata, and export enumeration | Tests verify mapping, HIGHLOW relocation, import binding, and safe named/ordinal/forwarder export parsing |
 | M3a | Guest memory mapping and runtime contract | Host tests verify per-section permissions, overlap rollback, memory boundaries, stdcall frame, return sentinel, stack cleanup, and failure reporting |
 | M3b | Concrete x86 CPU backend | A controlled test DLL reaches and returns from its entry point under an instruction budget |
 | M4 | Minimal Win32 API layer | A test DLL can use a documented subset of kernel32 APIs |
@@ -59,7 +59,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 
 - Android ABIs (armeabi-v7a, arm64-v8a) are host architectures. The first Windows guest target is PE32/I386 on both hosts.
 - PE32+ / x86-64 is rejected.
-- The current mapper intentionally does not implement delay imports, TLS callbacks, exception registration, activation contexts, or every Windows loader behavior.
+- The current mapper parses export names, ordinals, and forwarder strings but does not resolve forwarded exports or dynamically load modules. It intentionally does not implement delay imports, TLS callbacks, exception registration, activation contexts, or every Windows loader behavior.
 - Plugins that patch fixed PC addresses, expect the PC executable's memory layout, use Direct3D, or depend on unavailable Windows services need additional adapters and may remain incompatible.
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
 - Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
