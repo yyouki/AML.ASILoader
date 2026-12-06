@@ -732,6 +732,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
     // This image models a PE DLL already mapped by the host into guest memory.
     aml_asi::PeMappedImage mapped_module{};
     mapped_module.guest_base = 0x10000000U;
+    mapped_module.info.machine = 0x014cU;
+    mapped_module.info.characteristics = 0x2000U;
     mapped_module.info.image_size = 0x4000U;
     mapped_module.info.headers_size = 0x200U;
     mapped_module.info.export_directory = {0x2000U, 0x100U};

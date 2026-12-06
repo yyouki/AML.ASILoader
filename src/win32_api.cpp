@@ -630,7 +630,14 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
         return Win32ModuleRegistrationStatus::DuplicateName;
     }
 
-    if (image.guest_base == 0U || image.info.image_size == 0U ||
+    constexpr std::uint16_t kPeMachineI386 = 0x014cU;
+    constexpr std::uint16_t kPeImageFileDll = 0x2000U;
+    if (image.guest_base == 0U ||
+        image.guest_base == kWin32CurrentProcessPseudoHandle ||
+        image.guest_base == kWin32CurrentThreadPseudoHandle ||
+        image.info.machine != kPeMachineI386 ||
+        (image.info.characteristics & kPeImageFileDll) == 0U ||
+        image.info.image_size == 0U ||
         image.info.headers_size == 0U ||
         image.info.headers_size > image.info.image_size ||
         image.bytes.empty() ||
