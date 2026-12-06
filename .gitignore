@@ -1,0 +1,8 @@
+/external/
+/obj/
+/libs/
+/build/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

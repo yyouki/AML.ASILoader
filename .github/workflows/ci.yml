@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "work/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host parser tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  android-build:
+    name: Android AML plugin (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [armeabi-v7a, arm64-v8a]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK
+        run: sdkmanager "ndk;27.2.12479018"
+      - name: Bootstrap pinned AML SDK
+        run: ./scripts/bootstrap-aml-sdk.sh
+      - name: Build plugin
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          "$ANDROID_NDK_HOME/ndk-build" \
+            NDK_PROJECT_PATH="$GITHUB_WORKSPACE" \
+            APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/Android.mk" \
+            NDK_APPLICATION_MK="$GITHUB_WORKSPACE/Application.mk" \
+            APP_ABI="${{ matrix.abi }}" V=1
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: aml-asi-loader-${{ matrix.abi }}
+          path: libs/${{ matrix.abi }}/*.so
+          if-no-files-found: error

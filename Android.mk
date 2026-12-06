@@ -1,0 +1,26 @@
+LOCAL_PATH := $(call my-dir)
+
+# AML headers and logger are fetched at a pinned upstream revision.
+AML_SDK_ROOT ?= $(LOCAL_PATH)/external/AndroidModLoader/template_of_mod
+
+include $(CLEAR_VARS)
+LOCAL_CPP_EXTENSION := .cpp .cc
+
+ifeq ($(TARGET_ARCH_ABI), armeabi-v7a)
+    LOCAL_MODULE := aml_asi_loader
+else ifeq ($(TARGET_ARCH_ABI), arm64-v8a)
+    LOCAL_MODULE := aml_asi_loader64
+else
+    $(error Unsupported Android ABI: $(TARGET_ARCH_ABI))
+endif
+
+LOCAL_SRC_FILES := \
+    src/aml_plugin.cpp \
+    src/pe_image.cpp \
+    external/AndroidModLoader/template_of_mod/mod/logger.cpp
+
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/include $(AML_SDK_ROOT)
+LOCAL_CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -Werror=return-type -fvisibility=hidden
+LOCAL_CPP_FEATURES += exceptions rtti
+LOCAL_LDLIBS += -llog
+include $(BUILD_SHARED_LIBRARY)
