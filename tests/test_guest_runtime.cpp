@@ -124,6 +124,91 @@ bool TestGuestMemoryBoundariesAndPermissions() {
     return true;
 }
 
+bool TestGuestMemoryRegionMetadataIsExposedSafely() {
+    aml_asi::X86GuestMemory memory;
+    const std::uint8_t code[] = {0x90U, 0xc3U};
+    CHECK(memory.MapRegion(0x1000U, code, sizeof(code),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapZeroed(0x2000U, 0x1000U,
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+
+    CHECK(memory.GetRegionCount() == 2U);
+    aml_asi::GuestMemoryRegionInfo first{};
+    aml_asi::GuestMemoryRegionInfo second{};
+    CHECK(memory.GetRegionInfo(0U, &first));
+    CHECK(memory.GetRegionInfo(1U, &second));
+    CHECK(first.base == 0x1000U);
+    CHECK(first.size == sizeof(code));
+    CHECK(first.permissions ==
+          (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
+    CHECK(second.base == 0x2000U);
+    CHECK(second.size == 0x1000U);
+    CHECK(second.permissions ==
+          (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+
+    CHECK(!memory.GetRegionInfo(2U, &first));
+    CHECK(!memory.GetRegionInfo(0U, nullptr));
+    return true;
+}
+
+bool TestInstructionFetchEnforcesExecutePermission() {
+    aml_asi::X86GuestMemory memory;
+    const std::uint8_t first_code[] = {0xb8U, 0x78U};
+    const std::uint8_t second_code[] = {0x56U, 0x34U, 0x12U};
+    const std::uint8_t data[] = {0x90U, 0xc3U};
+
+    CHECK(memory.MapRegion(0x1000U, first_code, sizeof(first_code),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x1002U, second_code, sizeof(second_code),
+                           aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x2000U, data, sizeof(data),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    std::uint8_t instruction[15]{};
+    std::size_t fetched = 0;
+    CHECK(memory.FetchInstructionBytes(0x1000U, instruction, 5U, &fetched) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(fetched == 5U);
+    CHECK(instruction[0] == 0xb8U && instruction[1] == 0x78U &&
+          instruction[2] == 0x56U && instruction[3] == 0x34U &&
+          instruction[4] == 0x12U);
+
+    CHECK(memory.FetchInstructionBytes(0x2000U, instruction, 2U, &fetched) ==
+          aml_asi::GuestMemoryError::PermissionDenied);
+    CHECK(fetched == 0U);
+    CHECK(memory.FetchInstructionBytes(0x3000U, instruction, 2U, &fetched) ==
+          aml_asi::GuestMemoryError::Unmapped);
+    CHECK(fetched == 0U);
+    CHECK(memory.FetchInstructionBytes(0x1000U, instruction, 16U, &fetched) ==
+          aml_asi::GuestMemoryError::InvalidArgument);
+    return true;
+}
+
+bool TestInstructionFetchStopsAtNonExecutableBoundary() {
+    aml_asi::X86GuestMemory memory;
+    const std::uint8_t code[] = {0x90U, 0xc3U};
+    const std::uint8_t data[] = {0xccU, 0xccU};
+    CHECK(memory.MapRegion(0x4000U, code, sizeof(code),
+                           aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(0x4002U, data, sizeof(data),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    std::uint8_t instruction[4]{};
+    std::size_t fetched = 0;
+    CHECK(memory.FetchInstructionBytes(0x4000U, instruction, sizeof(instruction), &fetched) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(fetched == 2U);
+    CHECK(instruction[0] == 0x90U && instruction[1] == 0xc3U);
+    return true;
+}
+
 bool TestDllMainUsesWindowsStdcallFrame() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
@@ -195,6 +280,9 @@ bool TestBackendFailureDoesNotReportDllSuccess() {
 int main() {
     const bool passed =
         TestGuestMemoryBoundariesAndPermissions() &&
+        TestGuestMemoryRegionMetadataIsExposedSafely() &&
+        TestInstructionFetchEnforcesExecutePermission() &&
+        TestInstructionFetchStopsAtNonExecutableBoundary() &&
         TestDllMainUsesWindowsStdcallFrame() &&
         TestDllMainFalseReturnIsRejected() &&
         TestEntryPointMustBeExecutable() &&
@@ -203,6 +291,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (5 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (8 cases).\n";
     return 0;
 }

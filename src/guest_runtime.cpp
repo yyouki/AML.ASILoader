@@ -218,6 +218,24 @@ GuestMemoryError X86GuestMemory::UnmapRegion(std::uint32_t base) {
     return GuestMemoryError::None;
 }
 
+std::size_t X86GuestMemory::GetRegionCount() const noexcept {
+    return regions_.size();
+}
+
+bool X86GuestMemory::GetRegionInfo(
+    std::size_t index,
+    GuestMemoryRegionInfo* out_info) const noexcept {
+    if (out_info == nullptr || index >= regions_.size()) {
+        return false;
+    }
+
+    const Region& region = regions_[index];
+    out_info->base = region.base;
+    out_info->size = region.bytes.size();
+    out_info->permissions = region.permissions;
+    return true;
+}
+
 bool X86GuestMemory::IsMapped(std::uint32_t address,
                               std::size_t size,
                               GuestMemoryPermissions permissions) const noexcept {
@@ -317,6 +335,70 @@ GuestMemoryError X86GuestMemory::ReadBytes(std::uint32_t address,
             break;
         }
     }
+    return GuestMemoryError::None;
+}
+
+GuestMemoryError X86GuestMemory::FetchInstructionBytes(
+    std::uint32_t address,
+    std::uint8_t* destination,
+    std::size_t maximum_size,
+    std::size_t* out_size) const noexcept {
+    constexpr std::size_t kMaximumX86InstructionLength = 15U;
+
+    if (out_size != nullptr) {
+        *out_size = 0;
+    }
+    if (destination == nullptr || out_size == nullptr ||
+        maximum_size == 0 ||
+        maximum_size > kMaximumX86InstructionLength) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(address, maximum_size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + maximum_size;
+    std::uint64_t cursor = address;
+
+    while (cursor < requested_end) {
+        const Region* matching_region = nullptr;
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor >= region_begin && cursor < region_end) {
+                matching_region = &region;
+                break;
+            }
+        }
+
+        if (matching_region == nullptr ||
+            !HasPermissions(matching_region->permissions, kGuestMemoryExecute)) {
+            if (*out_size != 0) {
+                // Return the executable prefix; the decoder can request more
+                // bytes only if the current instruction actually needs them.
+                return GuestMemoryError::None;
+            }
+            return matching_region == nullptr
+                       ? GuestMemoryError::Unmapped
+                       : GuestMemoryError::PermissionDenied;
+        }
+
+        const std::uint64_t region_end =
+            static_cast<std::uint64_t>(matching_region->base) +
+            matching_region->bytes.size();
+        const std::size_t chunk_size =
+            static_cast<std::size_t>(std::min(requested_end, region_end) - cursor);
+        const std::size_t region_offset =
+            static_cast<std::size_t>(cursor - matching_region->base);
+
+        std::memcpy(destination + *out_size,
+                    matching_region->bytes.data() + region_offset,
+                    chunk_size);
+        cursor += chunk_size;
+        *out_size += chunk_size;
+    }
+
     return GuestMemoryError::None;
 }
 

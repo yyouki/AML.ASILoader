@@ -24,6 +24,12 @@ enum class GuestMemoryError : std::uint8_t {
     PermissionDenied,
 };
 
+struct GuestMemoryRegionInfo {
+    std::uint32_t base = 0;
+    std::size_t size = 0;
+    GuestMemoryPermissions permissions = 0;
+};
+
 class X86GuestMemory final {
 public:
     GuestMemoryError MapRegion(std::uint32_t base,
@@ -37,6 +43,11 @@ public:
 
     GuestMemoryError UnmapRegion(std::uint32_t base);
 
+    // Exposes region metadata, never a native pointer to guest memory.
+    std::size_t GetRegionCount() const noexcept;
+    bool GetRegionInfo(std::size_t index,
+                       GuestMemoryRegionInfo* out_info) const noexcept;
+
     bool IsMapped(std::uint32_t address,
                   std::size_t size,
                   GuestMemoryPermissions permissions) const noexcept;
@@ -46,6 +57,13 @@ public:
     GuestMemoryError ReadBytes(std::uint32_t address,
                                std::uint8_t* destination,
                                std::size_t size) const noexcept;
+
+    // Fetches up to 15 instruction bytes, enforcing execute permission.
+    // A short successful result means the next byte is not executable/mapped.
+    GuestMemoryError FetchInstructionBytes(std::uint32_t address,
+                                           std::uint8_t* destination,
+                                           std::size_t maximum_size,
+                                           std::size_t* out_size) const noexcept;
     GuestMemoryError WriteBytes(std::uint32_t address,
                                 const std::uint8_t* source,
                                 std::size_t size) noexcept;
