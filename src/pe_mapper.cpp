@@ -1,0 +1,346 @@
+#include "aml_asi/pe_mapper.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+namespace aml_asi {
+namespace {
+
+constexpr std::uint16_t kRelocationAbsolute = 0;
+constexpr std::uint16_t kRelocationHighLow = 3;
+constexpr std::uint32_t kOrdinalFlag32 = 0x80000000U;
+constexpr std::size_t kSectionHeaderSize = 40;
+constexpr std::size_t kImportDescriptorSize = 20;
+constexpr std::size_t kRelocationBlockHeaderSize = 8;
+constexpr std::size_t kMaximumImports = 8192;
+constexpr std::size_t kMaximumThunksPerLibrary = 4096;
+constexpr std::size_t kMaximumStringLength = 4096;
+
+bool HasRange(std::size_t total, std::size_t offset, std::size_t length) noexcept {
+    return offset <= total && length <= total - offset;
+}
+
+std::uint16_t ReadU16(const std::uint8_t* data, std::size_t offset) noexcept {
+    return static_cast<std::uint16_t>(data[offset]) |
+           static_cast<std::uint16_t>(static_cast<std::uint16_t>(data[offset + 1]) << 8U);
+}
+
+std::uint32_t ReadU32(const std::uint8_t* data, std::size_t offset) noexcept {
+    return static_cast<std::uint32_t>(data[offset]) |
+           (static_cast<std::uint32_t>(data[offset + 1]) << 8U) |
+           (static_cast<std::uint32_t>(data[offset + 2]) << 16U) |
+           (static_cast<std::uint32_t>(data[offset + 3]) << 24U);
+}
+
+void WriteU32(std::uint8_t* data, std::size_t offset, std::uint32_t value) noexcept {
+    data[offset] = static_cast<std::uint8_t>(value & 0xffU);
+    data[offset + 1] = static_cast<std::uint8_t>((value >> 8U) & 0xffU);
+    data[offset + 2] = static_cast<std::uint8_t>((value >> 16U) & 0xffU);
+    data[offset + 3] = static_cast<std::uint8_t>((value >> 24U) & 0xffU);
+}
+
+bool ReadImageString(const std::vector<std::uint8_t>& image,
+                     std::uint32_t rva,
+                     std::string* out_string) {
+    if (out_string == nullptr || rva >= image.size()) {
+        return false;
+    }
+
+    const std::size_t maximum =
+        std::min(kMaximumStringLength, image.size() - static_cast<std::size_t>(rva));
+    const auto begin = image.begin() + rva;
+    const auto end = begin + maximum;
+    const auto terminator = std::find(begin, end, static_cast<std::uint8_t>(0));
+    if (terminator == end) {
+        return false;
+    }
+
+    out_string->assign(reinterpret_cast<const char*>(&image[rva]),
+                       static_cast<std::size_t>(terminator - begin));
+    return !out_string->empty();
+}
+
+PeMapError ApplyRelocations(PeMappedImage* image) {
+    const PeDataDirectory directory = image->info.relocation_directory;
+    const std::int64_t delta =
+        static_cast<std::int64_t>(image->guest_base) -
+        static_cast<std::int64_t>(image->info.image_base);
+
+    if (directory.rva == 0 || directory.size == 0) {
+        return delta == 0 ? PeMapError::None : PeMapError::MissingRelocationTable;
+    }
+
+    std::size_t cursor = directory.rva;
+    std::size_t remaining = directory.size;
+    while (remaining != 0) {
+        if (remaining < kRelocationBlockHeaderSize ||
+            !HasRange(image->bytes.size(), cursor, kRelocationBlockHeaderSize)) {
+            return PeMapError::MalformedRelocationBlock;
+        }
+
+        const std::uint32_t page_rva = ReadU32(image->bytes.data(), cursor);
+        const std::uint32_t block_size = ReadU32(image->bytes.data(), cursor + 4);
+        if (block_size < kRelocationBlockHeaderSize ||
+            block_size > remaining ||
+            ((block_size - kRelocationBlockHeaderSize) % 2U) != 0 ||
+            page_rva >= image->bytes.size()) {
+            return PeMapError::MalformedRelocationBlock;
+        }
+
+        const std::size_t entry_count =
+            (block_size - kRelocationBlockHeaderSize) / sizeof(std::uint16_t);
+        for (std::size_t index = 0; index < entry_count; ++index) {
+            const std::uint16_t entry =
+                ReadU16(image->bytes.data(), cursor + kRelocationBlockHeaderSize + index * 2U);
+            const std::uint16_t type = static_cast<std::uint16_t>(entry >> 12U);
+            const std::uint32_t offset = entry & 0x0fffU;
+
+            if (type == kRelocationAbsolute || delta == 0) {
+                continue;
+            }
+            if (type != kRelocationHighLow) {
+                return PeMapError::UnsupportedRelocationType;
+            }
+
+            const std::uint64_t target_rva =
+                static_cast<std::uint64_t>(page_rva) + offset;
+            if (target_rva > std::numeric_limits<std::uint32_t>::max() ||
+                !HasRange(image->bytes.size(), static_cast<std::size_t>(target_rva), 4U)) {
+                return PeMapError::MalformedRelocationBlock;
+            }
+
+            const std::uint32_t old_value =
+                ReadU32(image->bytes.data(), static_cast<std::size_t>(target_rva));
+            const std::int64_t relocated_value =
+                static_cast<std::int64_t>(old_value) + delta;
+            if (relocated_value < 0 ||
+                relocated_value > std::numeric_limits<std::uint32_t>::max()) {
+                return PeMapError::RelocationValueOverflow;
+            }
+            WriteU32(image->bytes.data(), static_cast<std::size_t>(target_rva),
+                     static_cast<std::uint32_t>(relocated_value));
+        }
+
+        cursor += block_size;
+        remaining -= block_size;
+    }
+
+    return PeMapError::None;
+}
+
+PeMapError ReadImports(PeMappedImage* image) {
+    const PeDataDirectory directory = image->info.import_directory;
+    if (directory.rva == 0 || directory.size == 0) {
+        return PeMapError::None;
+    }
+    if (directory.size < kImportDescriptorSize) {
+        return PeMapError::MalformedImportDirectory;
+    }
+
+    const std::size_t directory_end =
+        static_cast<std::size_t>(directory.rva) + directory.size;
+    std::size_t descriptor_offset = directory.rva;
+    bool found_terminator = false;
+
+    while (descriptor_offset + kImportDescriptorSize <= directory_end) {
+        const std::uint32_t original_first_thunk =
+            ReadU32(image->bytes.data(), descriptor_offset);
+        const std::uint32_t timestamp = ReadU32(image->bytes.data(), descriptor_offset + 4U);
+        const std::uint32_t forwarder_chain =
+            ReadU32(image->bytes.data(), descriptor_offset + 8U);
+        const std::uint32_t name_rva =
+            ReadU32(image->bytes.data(), descriptor_offset + 12U);
+        const std::uint32_t first_thunk =
+            ReadU32(image->bytes.data(), descriptor_offset + 16U);
+
+        if (original_first_thunk == 0 && timestamp == 0 && forwarder_chain == 0 &&
+            name_rva == 0 && first_thunk == 0) {
+            found_terminator = true;
+            break;
+        }
+        if (name_rva == 0 || first_thunk == 0) {
+            return PeMapError::MalformedImportDirectory;
+        }
+
+        std::string library_name;
+        if (!ReadImageString(image->bytes, name_rva, &library_name)) {
+            return PeMapError::InvalidImportName;
+        }
+
+        const std::uint32_t lookup_rva =
+            original_first_thunk != 0 ? original_first_thunk : first_thunk;
+        bool thunk_terminated = false;
+        for (std::size_t thunk_index = 0;
+             thunk_index < kMaximumThunksPerLibrary;
+             ++thunk_index) {
+            const std::uint64_t lookup_slot =
+                static_cast<std::uint64_t>(lookup_rva) + thunk_index * 4U;
+            const std::uint64_t iat_slot =
+                static_cast<std::uint64_t>(first_thunk) + thunk_index * 4U;
+            if (lookup_slot > std::numeric_limits<std::uint32_t>::max() ||
+                iat_slot > std::numeric_limits<std::uint32_t>::max() ||
+                !HasRange(image->bytes.size(), static_cast<std::size_t>(lookup_slot), 4U) ||
+                !HasRange(image->bytes.size(), static_cast<std::size_t>(iat_slot), 4U)) {
+                return PeMapError::MalformedImportDirectory;
+            }
+
+            const std::uint32_t thunk =
+                ReadU32(image->bytes.data(), static_cast<std::size_t>(lookup_slot));
+            if (thunk == 0) {
+                thunk_terminated = true;
+                break;
+            }
+            if (image->imports.size() >= kMaximumImports) {
+                return PeMapError::TooManyImports;
+            }
+
+            PeImportSymbol symbol{};
+            symbol.library_name = library_name;
+            symbol.iat_rva = static_cast<std::uint32_t>(iat_slot);
+            symbol.by_ordinal = (thunk & kOrdinalFlag32) != 0;
+            if (symbol.by_ordinal) {
+                symbol.ordinal = static_cast<std::uint16_t>(thunk & 0xffffU);
+            } else {
+                if (thunk > std::numeric_limits<std::uint32_t>::max() - 2U ||
+                    !HasRange(image->bytes.size(), thunk, 2U)) {
+                    return PeMapError::MalformedImportDirectory;
+                }
+                if (!ReadImageString(image->bytes, thunk + 2U, &symbol.function_name)) {
+                    return PeMapError::InvalidImportName;
+                }
+            }
+            image->imports.push_back(std::move(symbol));
+        }
+
+        if (!thunk_terminated) {
+            return PeMapError::TooManyImports;
+        }
+        descriptor_offset += kImportDescriptorSize;
+    }
+
+    return found_terminator ? PeMapError::None : PeMapError::MalformedImportDirectory;
+}
+
+}  // namespace
+
+PeMapError MapPe32Image(const std::uint8_t* file_data,
+                        std::size_t file_size,
+                        std::uint32_t guest_base,
+                        PeMappedImage* out_image,
+                        PeParseError* out_parse_error) {
+    if (out_parse_error != nullptr) {
+        *out_parse_error = PeParseError::None;
+    }
+    if (out_image == nullptr || file_data == nullptr || guest_base == 0) {
+        return PeMapError::InvalidArgument;
+    }
+    out_image->bytes.clear();
+    out_image->imports.clear();
+    out_image->info = PeImageInfo{};
+    out_image->guest_base = 0;
+    out_image->entry_point = 0;
+
+    PeImageInfo info{};
+    const PeParseError parse_error = ParsePe32X86(file_data, file_size, &info);
+    if (out_parse_error != nullptr) {
+        *out_parse_error = parse_error;
+    }
+    if (parse_error != PeParseError::None) {
+        return PeMapError::PeParseFailed;
+    }
+
+    const std::uint64_t guest_end =
+        static_cast<std::uint64_t>(guest_base) + info.image_size;
+    if (guest_end > 0x100000000ULL) {
+        return PeMapError::GuestAddressOverflow;
+    }
+
+    out_image->bytes.assign(info.image_size, 0);
+    out_image->info = info;
+    out_image->guest_base = guest_base;
+
+    // Headers and all section contents live in the guest image buffer.
+    std::copy(file_data, file_data + info.headers_size, out_image->bytes.begin());
+    for (std::uint16_t index = 0; index < info.section_count; ++index) {
+        const std::size_t section_offset =
+            static_cast<std::size_t>(info.section_table_offset) +
+            static_cast<std::size_t>(index) * kSectionHeaderSize;
+        const std::uint32_t raw_size = ReadU32(file_data, section_offset + 16U);
+        const std::uint32_t raw_offset = ReadU32(file_data, section_offset + 20U);
+        const std::uint32_t virtual_address = ReadU32(file_data, section_offset + 12U);
+        if (raw_size == 0) {
+            continue;
+        }
+
+        std::copy(file_data + raw_offset,
+                  file_data + raw_offset + raw_size,
+                  out_image->bytes.begin() + virtual_address);
+    }
+
+    const PeMapError relocation_error = ApplyRelocations(out_image);
+    if (relocation_error != PeMapError::None) {
+        out_image->bytes.clear();
+        return relocation_error;
+    }
+
+    const PeMapError import_error = ReadImports(out_image);
+    if (import_error != PeMapError::None) {
+        out_image->bytes.clear();
+        out_image->imports.clear();
+        return import_error;
+    }
+
+    if (info.entry_point_rva != 0) {
+        out_image->entry_point = guest_base + info.entry_point_rva;
+    }
+    return PeMapError::None;
+}
+
+PeMapError BindPe32Imports(PeMappedImage* image,
+                           PeImportResolver resolver,
+                           void* user_data) {
+    if (image == nullptr || image->bytes.empty()) {
+        return PeMapError::InvalidArgument;
+    }
+    if (!image->imports.empty() && resolver == nullptr) {
+        return PeMapError::ImportResolutionFailed;
+    }
+
+    for (const PeImportSymbol& symbol : image->imports) {
+        std::uint32_t guest_address = 0;
+        const bool resolved = resolver(symbol.library_name.c_str(),
+                                       symbol.by_ordinal,
+                                       symbol.ordinal,
+                                       symbol.function_name.c_str(),
+                                       &guest_address,
+                                       user_data);
+        if (!resolved || guest_address == 0 ||
+            !HasRange(image->bytes.size(), symbol.iat_rva, 4U)) {
+            return PeMapError::ImportResolutionFailed;
+        }
+        WriteU32(image->bytes.data(), symbol.iat_rva, guest_address);
+    }
+
+    return PeMapError::None;
+}
+
+const char* PeMapErrorName(PeMapError error) noexcept {
+    switch (error) {
+        case PeMapError::None: return "success";
+        case PeMapError::InvalidArgument: return "invalid mapper argument";
+        case PeMapError::PeParseFailed: return "PE parser rejected the input";
+        case PeMapError::GuestAddressOverflow: return "guest image exceeds the 32-bit address space";
+        case PeMapError::MissingRelocationTable: return "image requires relocation but has no relocation table";
+        case PeMapError::MalformedRelocationBlock: return "malformed base relocation block";
+        case PeMapError::UnsupportedRelocationType: return "unsupported base relocation type";
+        case PeMapError::RelocationValueOverflow: return "relocated 32-bit value overflow";
+        case PeMapError::MalformedImportDirectory: return "malformed import directory";
+        case PeMapError::InvalidImportName: return "invalid or unterminated import name";
+        case PeMapError::TooManyImports: return "import table exceeds the safety limit";
+        case PeMapError::ImportResolutionFailed: return "one or more imports could not be resolved";
+    }
+    return "unknown PE mapper error";
+}
+
+}  // namespace aml_asi

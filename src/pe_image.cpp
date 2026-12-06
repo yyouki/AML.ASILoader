@@ -1,5 +1,6 @@
 #include "aml_asi/pe_image.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace aml_asi {
@@ -15,6 +16,9 @@ constexpr std::size_t kDosHeaderMinimum = 64;
 constexpr std::size_t kCoffHeaderSize = 20;
 constexpr std::size_t kPe32MinimumOptionalHeader = 96;
 constexpr std::size_t kSectionHeaderSize = 40;
+constexpr std::size_t kDataDirectoryOffset = 96;
+constexpr std::size_t kImportDirectoryIndex = 1;
+constexpr std::size_t kRelocationDirectoryIndex = 5;
 
 bool HasRange(std::size_t total, std::size_t offset, std::size_t length) noexcept {
     return offset <= total && length <= total - offset;
@@ -30,6 +34,15 @@ std::uint32_t ReadU32(const std::uint8_t* data, std::size_t offset) noexcept {
            (static_cast<std::uint32_t>(data[offset + 1]) << 8U) |
            (static_cast<std::uint32_t>(data[offset + 2]) << 16U) |
            (static_cast<std::uint32_t>(data[offset + 3]) << 24U);
+}
+
+bool IsValidDirectory(const PeDataDirectory& directory, std::uint32_t image_size) noexcept {
+    if (directory.rva == 0 && directory.size == 0) {
+        return true;
+    }
+    return directory.rva != 0 && directory.size != 0 &&
+           directory.rva < image_size &&
+           directory.size <= image_size - directory.rva;
 }
 
 }  // namespace
@@ -50,11 +63,7 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
         return PeParseError::InvalidDosSignature;
     }
 
-    const std::uint32_t pe_offset_u32 = ReadU32(data, 0x3c);
-    if (pe_offset_u32 > std::numeric_limits<std::size_t>::max()) {
-        return PeParseError::InvalidPeOffset;
-    }
-    const std::size_t pe_offset = static_cast<std::size_t>(pe_offset_u32);
+    const std::size_t pe_offset = static_cast<std::size_t>(ReadU32(data, 0x3c));
     if (pe_offset < kDosHeaderMinimum || !HasRange(size, pe_offset, 4)) {
         return PeParseError::InvalidPeOffset;
     }
@@ -92,8 +101,12 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
     }
 
     const std::uint32_t entry_point = ReadU32(data, optional_offset + 16);
+    const std::uint32_t image_base = ReadU32(data, optional_offset + 28);
+    const std::uint32_t section_alignment = ReadU32(data, optional_offset + 32);
+    const std::uint32_t file_alignment = ReadU32(data, optional_offset + 36);
     const std::uint32_t image_size = ReadU32(data, optional_offset + 56);
     const std::uint32_t headers_size = ReadU32(data, optional_offset + 60);
+    const std::uint32_t directory_count = ReadU32(data, optional_offset + 92);
 
     if (image_size == 0 || image_size > kMaxImageSize) {
         return PeParseError::InvalidImageSize;
@@ -103,6 +116,34 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
     }
     if (entry_point != 0 && entry_point >= image_size) {
         return PeParseError::InvalidEntryPoint;
+    }
+    if (section_alignment == 0 || file_alignment == 0 ||
+        (section_alignment & (section_alignment - 1U)) != 0 ||
+        (file_alignment & (file_alignment - 1U)) != 0) {
+        return PeParseError::InvalidImageSize;
+    }
+
+    const std::size_t available_directories =
+        (static_cast<std::size_t>(optional_header_size) - kDataDirectoryOffset) / 8U;
+    if (directory_count > available_directories) {
+        return PeParseError::TruncatedDataDirectories;
+    }
+
+    PeDataDirectory import_directory{};
+    PeDataDirectory relocation_directory{};
+    if (directory_count > kImportDirectoryIndex) {
+        const std::size_t offset =
+            optional_offset + kDataDirectoryOffset + kImportDirectoryIndex * 8U;
+        import_directory = {ReadU32(data, offset), ReadU32(data, offset + 4)};
+    }
+    if (directory_count > kRelocationDirectoryIndex) {
+        const std::size_t offset =
+            optional_offset + kDataDirectoryOffset + kRelocationDirectoryIndex * 8U;
+        relocation_directory = {ReadU32(data, offset), ReadU32(data, offset + 4)};
+    }
+    if (!IsValidDirectory(import_directory, image_size) ||
+        !IsValidDirectory(relocation_directory, image_size)) {
+        return PeParseError::InvalidDataDirectory;
     }
 
     const std::size_t section_table_offset = optional_offset + optional_header_size;
@@ -120,16 +161,22 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
         const std::uint32_t virtual_address = ReadU32(data, section_offset + 12);
         const std::uint32_t raw_size = ReadU32(data, section_offset + 16);
         const std::uint32_t raw_offset = ReadU32(data, section_offset + 20);
+        const std::uint32_t mapped_size = std::max(virtual_size, raw_size);
 
         if (raw_size != 0 &&
             (raw_offset < headers_size || !HasRange(size, raw_offset, raw_size))) {
             return PeParseError::InvalidSectionRange;
         }
-        if (virtual_size != 0) {
-            if (virtual_address >= image_size || virtual_size > image_size - virtual_address) {
-                return PeParseError::InvalidSectionRange;
-            }
+        if (mapped_size != 0 &&
+            (virtual_address >= image_size || mapped_size > image_size - virtual_address)) {
+            return PeParseError::InvalidSectionRange;
         }
+    }
+
+    // The preferred base and image extent must fit in the 32-bit guest space.
+    if (image_base == 0 ||
+        static_cast<std::uint64_t>(image_base) + image_size > 0x100000000ULL) {
+        return PeParseError::InvalidImageSize;
     }
 
     out_info->machine = machine;
@@ -137,8 +184,14 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
     out_info->characteristics = characteristics;
     out_info->timestamp = timestamp;
     out_info->entry_point_rva = entry_point;
+    out_info->image_base = image_base;
+    out_info->section_alignment = section_alignment;
+    out_info->file_alignment = file_alignment;
     out_info->image_size = image_size;
     out_info->headers_size = headers_size;
+    out_info->section_table_offset = static_cast<std::uint32_t>(section_table_offset);
+    out_info->import_directory = import_directory;
+    out_info->relocation_directory = relocation_directory;
     return PeParseError::None;
 }
 
@@ -161,6 +214,8 @@ const char* PeParseErrorName(PeParseError error) noexcept {
         case PeParseError::InvalidEntryPoint: return "entry point is outside image";
         case PeParseError::TruncatedSectionTable: return "truncated section table";
         case PeParseError::InvalidSectionRange: return "section range is outside file or image";
+        case PeParseError::TruncatedDataDirectories: return "data directory table exceeds optional header";
+        case PeParseError::InvalidDataDirectory: return "invalid import or relocation directory range";
     }
     return "unknown PE parse error";
 }
