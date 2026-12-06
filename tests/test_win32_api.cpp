@@ -255,6 +255,157 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
     return true;
 }
 
+
+bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::GuestApiDispatcher dispatcher;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ProcessContext process_context;
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32VirtualMemoryContext virtual_memory_context(
+        &memory, &thread_context);
+
+    CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
+              &thunk_table, &dispatcher, &thread_context, &process_context,
+              &virtual_memory_context).status ==
+          aml_asi::Win32ApiRegistrationStatus::Success);
+
+    constexpr std::uint32_t kThunkBase = 0x71000000U;
+    constexpr std::uint32_t kReturnAddress = 0x00402000U;
+    constexpr std::uint32_t kStackBase = 0x72000000U;
+    const std::uint8_t return_code[] = {0xc3U};
+    CHECK(thunk_table.Build(&memory, kThunkBase) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(memory.MapRegion(kReturnAddress, return_code, sizeof(return_code),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+
+    // Occupy the first 64 KiB slot to verify the guest allocator skips collisions.
+    const std::uint8_t occupied = 0xaaU;
+    CHECK(memory.MapRegion(0x50000000U, &occupied, sizeof(occupied),
+              aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+
+    std::array<std::uint8_t, 20U> stack_bytes{};
+    StoreU32(kReturnAddress, stack_bytes.data());
+    CHECK(memory.MapRegion(kStackBase, stack_bytes.data(), stack_bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+
+    aml_asi::X86CpuState cpu{};
+    cpu.esp = kStackBase;
+
+    const auto invoke = [&](std::size_t thunk_index,
+                            const std::uint32_t* arguments,
+                            std::size_t argument_count,
+                            std::uint32_t expected_result,
+                            std::uint32_t* actual_result = nullptr) {
+        aml_asi::GuestApiThunkInfo info{};
+        if (!thunk_table.GetThunkInfo(thunk_index, &info) ||
+            info.argument_bytes != argument_count * sizeof(std::uint32_t)) {
+            return false;
+        }
+
+        for (std::size_t index = 0U; index < argument_count; ++index) {
+            std::uint8_t encoded[sizeof(std::uint32_t)]{};
+            StoreU32(arguments[index], encoded);
+            const std::uint32_t argument_address =
+                kStackBase + static_cast<std::uint32_t>(
+                    sizeof(std::uint32_t) + index * sizeof(std::uint32_t));
+            if (memory.WriteBytes(argument_address, encoded, sizeof(encoded)) !=
+                aml_asi::GuestMemoryError::None) {
+                return false;
+            }
+        }
+
+        cpu.eax = 0xffffffffU;
+        cpu.eip = info.guest_address + 2U;
+        const auto dispatch = dispatcher.DispatchSoftwareInterrupt(
+            aml_asi::kGuestApiTrapVector, cpu.eip, &cpu, &memory, &thunk_table);
+        if (actual_result != nullptr) {
+            *actual_result = cpu.eax;
+        }
+
+        // 0xffffffff is a test-only sentinel meaning the result is checked separately.
+        return dispatch.status == aml_asi::GuestApiDispatchStatus::Dispatched &&
+               (expected_result == 0xffffffffU || cpu.eax == expected_result) &&
+               cpu.esp == kStackBase;
+    };
+
+    const std::uint32_t allocate_args[] = {
+        0U, 5000U, kWin32MemReserve | kWin32MemCommit, kWin32PageReadWrite
+    };
+    std::uint32_t allocation_base = 0U;
+    CHECK(invoke(10U, allocate_args, 4U, 0xffffffffU, &allocation_base));
+    CHECK(allocation_base == 0x50010000U);
+    CHECK(virtual_memory_context.GetAllocationCount() == 1U);
+    CHECK(memory.IsMapped(allocation_base, 8192U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+    CHECK(!memory.IsMapped(allocation_base, 8192U, aml_asi::kGuestMemoryExecute));
+
+    std::uint8_t zero_bytes[8]{};
+    CHECK(memory.ReadBytes(allocation_base, zero_bytes, sizeof(zero_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    for (std::uint8_t byte : zero_bytes) {
+        CHECK(byte == 0U);
+    }
+
+    const std::uint8_t payload[] = {1U, 2U, 3U, 4U};
+    CHECK(memory.WriteBytes(allocation_base, payload, sizeof(payload)) ==
+          aml_asi::GuestMemoryError::None);
+    std::uint8_t copied[sizeof(payload)]{};
+    CHECK(memory.ReadBytes(allocation_base, copied, sizeof(copied)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(std::memcmp(payload, copied, sizeof(payload)) == 0);
+
+    const std::uint32_t invalid_free_args[] = {
+        allocation_base, 4096U, kWin32MemRelease
+    };
+    CHECK(invoke(11U, invalid_free_args, 3U, 0U));
+    CHECK(thread_context.GetLastError() == kWin32ErrorInvalidParameter);
+    CHECK(virtual_memory_context.GetAllocationCount() == 1U);
+
+    const std::uint32_t free_args[] = {allocation_base, 0U, kWin32MemRelease};
+    CHECK(invoke(11U, free_args, 3U, 1U));
+    CHECK(virtual_memory_context.GetAllocationCount() == 0U);
+    CHECK(!memory.IsAddressMapped(allocation_base, 1U));
+
+    const std::uint32_t executable_args[] = {
+        0U, 4096U, kWin32MemReserve | kWin32MemCommit, kWin32PageExecuteRead
+    };
+    std::uint32_t executable_base = 0U;
+    CHECK(invoke(10U, executable_args, 4U, 0xffffffffU, &executable_base));
+    CHECK(executable_base != 0U && (executable_base % 65536U) == 0U);
+    CHECK(memory.IsMapped(executable_base, 4096U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
+    CHECK(!memory.IsMapped(executable_base, 4096U, aml_asi::kGuestMemoryWrite));
+    const std::uint32_t executable_free[] = {
+        executable_base, 0U, kWin32MemRelease
+    };
+    CHECK(invoke(11U, executable_free, 3U, 1U));
+
+    const std::uint32_t bad_size_args[] = {
+        0U, 0U, kWin32MemReserve | kWin32MemCommit, kWin32PageReadWrite
+    };
+    std::uint32_t failed_result = 0xffffffffU;
+    CHECK(invoke(10U, bad_size_args, 4U, 0U, &failed_result));
+    CHECK(thread_context.GetLastError() == kWin32ErrorInvalidParameter);
+    CHECK(failed_result == 0U);
+
+    const std::uint32_t reserve_only_args[] = {
+        0U, 4096U, kWin32MemReserve, kWin32PageReadWrite
+    };
+    CHECK(invoke(10U, reserve_only_args, 4U, 0U, &failed_result));
+    CHECK(thread_context.GetLastError() == kWin32ErrorInvalidParameter);
+    CHECK(failed_result == 0U);
+
+    CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kReturnAddress) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(0x50000000U) == aml_asi::GuestMemoryError::None);
+    CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
+
 }  // namespace
 
 int main() {
