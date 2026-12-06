@@ -12,7 +12,18 @@ A backend-neutral x86 runtime layer now defines protected guest-memory regions, 
 
 The project still does not execute Windows machine code in production. No concrete x86 CPU backend, Win32 API implementation, or GTA SA PC API bridge is integrated. The AML plugin continues to inspect candidates only.
 
-See docs/architecture.md for the compatibility boundary and staged plan.
+See docs/architecture.md for the compatibility boundary and staged plan. See docs/emulator-backend-evaluation.md for the x86 engine review.
+
+## Plugin filenames
+
+The Android plugin shared-library filenames are fixed:
+
+| Android ABI | Output filename |
+|---|---|
+| `armeabi-v7a` (32-bit ARM) | `libAsiLoader.so` |
+| `arm64-v8a` (64-bit ARM) | `libAsiLoader64.so` |
+
+These are native Android ARM shared libraries. They are not Windows `.asi` files and do not change the guest architecture: the compatibility target remains PE32/x86 on both Android ABIs.
 
 ## Intended Android location
 
@@ -32,6 +43,8 @@ Requirements:
 
     ./scripts/bootstrap-aml-sdk.sh
     ./scripts/build-android.sh
+
+The build script verifies that both expected output filenames are present.
 
 For host-side tests:
 
