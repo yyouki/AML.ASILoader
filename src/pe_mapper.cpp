@@ -15,6 +15,8 @@ constexpr std::size_t kSectionHeaderSize = 40;
 constexpr std::size_t kImportDescriptorSize = 20;
 constexpr std::size_t kRelocationBlockHeaderSize = 8;
 constexpr std::size_t kMaximumImports = 8192;
+constexpr std::size_t kMaximumExports = 16384;
+constexpr std::size_t kExportDirectorySize = 40;
 constexpr std::size_t kMaximumThunksPerLibrary = 4096;
 constexpr std::size_t kMaximumStringLength = 4096;
 
@@ -223,6 +225,119 @@ PeMapError ReadImports(PeMappedImage* image) {
     return found_terminator ? PeMapError::None : PeMapError::MalformedImportDirectory;
 }
 
+
+PeMapError ReadExports(PeMappedImage* image) {
+    const PeDataDirectory directory = image->info.export_directory;
+    if (directory.rva == 0 && directory.size == 0) {
+        return PeMapError::None;
+    }
+    if (directory.size < kExportDirectorySize ||
+        !HasRange(image->bytes.size(), directory.rva, directory.size)) {
+        return PeMapError::MalformedExportDirectory;
+    }
+
+    const std::size_t directory_begin = directory.rva;
+    const std::size_t directory_end = directory_begin + directory.size;
+    const std::uint32_t ordinal_base = ReadU32(image->bytes.data(), directory_begin + 16U);
+    const std::uint32_t function_count = ReadU32(image->bytes.data(), directory_begin + 20U);
+    const std::uint32_t name_count = ReadU32(image->bytes.data(), directory_begin + 24U);
+    const std::uint32_t functions_rva = ReadU32(image->bytes.data(), directory_begin + 28U);
+    const std::uint32_t names_rva = ReadU32(image->bytes.data(), directory_begin + 32U);
+    const std::uint32_t ordinals_rva = ReadU32(image->bytes.data(), directory_begin + 36U);
+
+    if (function_count > kMaximumExports || name_count > kMaximumExports) {
+        return PeMapError::TooManyExports;
+    }
+    if (name_count > function_count ||
+        (function_count != 0 &&
+         static_cast<std::uint64_t>(ordinal_base) + function_count - 1U >
+             std::numeric_limits<std::uint32_t>::max())) {
+        return PeMapError::MalformedExportDirectory;
+    }
+
+    const auto has_array = [&image](std::uint32_t rva,
+                                    std::uint32_t count,
+                                    std::size_t element_size) {
+        if (count == 0) {
+            return true;
+        }
+        if (rva == 0 || count > std::numeric_limits<std::size_t>::max() / element_size) {
+            return false;
+        }
+        return HasRange(image->bytes.size(), rva,
+                        static_cast<std::size_t>(count) * element_size);
+    };
+
+    if (!has_array(functions_rva, function_count, sizeof(std::uint32_t)) ||
+        !has_array(names_rva, name_count, sizeof(std::uint32_t)) ||
+        !has_array(ordinals_rva, name_count, sizeof(std::uint16_t))) {
+        return PeMapError::MalformedExportDirectory;
+    }
+
+    const std::size_t missing_symbol = std::numeric_limits<std::size_t>::max();
+    std::vector<std::size_t> symbol_by_function(function_count, missing_symbol);
+    image->exports.reserve(function_count);
+
+    for (std::uint32_t index = 0; index < function_count; ++index) {
+        const std::uint32_t function_rva =
+            ReadU32(image->bytes.data(),
+                    static_cast<std::size_t>(functions_rva) +
+                        static_cast<std::size_t>(index) * sizeof(std::uint32_t));
+        if (function_rva == 0) {
+            continue;
+        }
+        if (function_rva >= image->bytes.size()) {
+            return PeMapError::MalformedExportDirectory;
+        }
+
+        PeExportSymbol symbol{};
+        symbol.ordinal = ordinal_base + index;
+        symbol.function_rva = function_rva;
+
+        if (function_rva >= directory_begin && function_rva < directory_end) {
+            const std::size_t maximum =
+                std::min(kMaximumStringLength, directory_end - function_rva);
+            const auto begin = image->bytes.begin() + function_rva;
+            const auto end = begin + maximum;
+            const auto terminator =
+                std::find(begin, end, static_cast<std::uint8_t>(0));
+            if (terminator == end || terminator == begin) {
+                return PeMapError::InvalidExportName;
+            }
+            symbol.forwarder.assign(
+                reinterpret_cast<const char*>(&image->bytes[function_rva]),
+                static_cast<std::size_t>(terminator - begin));
+            symbol.forwarded = true;
+        }
+
+        symbol_by_function[index] = image->exports.size();
+        image->exports.push_back(std::move(symbol));
+    }
+
+    for (std::uint32_t index = 0; index < name_count; ++index) {
+        const std::uint32_t name_rva =
+            ReadU32(image->bytes.data(),
+                    static_cast<std::size_t>(names_rva) +
+                        static_cast<std::size_t>(index) * sizeof(std::uint32_t));
+        const std::uint16_t function_index =
+            ReadU16(image->bytes.data(),
+                    static_cast<std::size_t>(ordinals_rva) +
+                        static_cast<std::size_t>(index) * sizeof(std::uint16_t));
+        if (function_index >= function_count ||
+            symbol_by_function[function_index] == missing_symbol) {
+            return PeMapError::InvalidExportOrdinal;
+        }
+
+        std::string name;
+        if (!ReadImageString(image->bytes, name_rva, &name)) {
+            return PeMapError::InvalidExportName;
+        }
+        image->exports[symbol_by_function[function_index]].names.push_back(std::move(name));
+    }
+
+    return PeMapError::None;
+}
+
 }  // namespace
 
 PeMapError MapPe32Image(const std::uint8_t* file_data,
@@ -238,6 +353,7 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
     }
     out_image->bytes.clear();
     out_image->imports.clear();
+    out_image->exports.clear();
     out_image->info = PeImageInfo{};
     out_image->guest_base = 0;
     out_image->entry_point = 0;
@@ -285,10 +401,18 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
         return relocation_error;
     }
 
+    const PeMapError export_error = ReadExports(out_image);
+    if (export_error != PeMapError::None) {
+        out_image->bytes.clear();
+        out_image->exports.clear();
+        return export_error;
+    }
+
     const PeMapError import_error = ReadImports(out_image);
     if (import_error != PeMapError::None) {
         out_image->bytes.clear();
         out_image->imports.clear();
+        out_image->exports.clear();
         return import_error;
     }
 
@@ -352,6 +476,10 @@ const char* PeMapErrorName(PeMapError error) noexcept {
         case PeMapError::InvalidImportName: return "invalid or unterminated import name";
         case PeMapError::TooManyImports: return "import table exceeds the safety limit";
         case PeMapError::ImportResolutionFailed: return "one or more imports could not be resolved";
+        case PeMapError::MalformedExportDirectory: return "malformed PE export directory";
+        case PeMapError::InvalidExportName: return "invalid or unterminated PE export name/forwarder";
+        case PeMapError::InvalidExportOrdinal: return "export name refers to an invalid ordinal slot";
+        case PeMapError::TooManyExports: return "export table exceeds the safety limit";
     }
     return "unknown PE mapper error";
 }

@@ -145,6 +145,51 @@ std::vector<std::uint8_t> MakeValidPe32() {
     return image;
 }
 
+
+std::vector<std::uint8_t> MakePeWithExports() {
+    auto image = MakeValidPe32();
+
+    // IMAGE_EXPORT_DIRECTORY at RVA 0x2100 (file offset 0x500).
+    WriteU32(&image, kOptionalHeader + 96, 0x2100);
+    WriteU32(&image, kOptionalHeader + 100, 0x100);
+    WriteU32(&image, 0x50c, 0x21a0); // DLL name RVA.
+    WriteU32(&image, 0x510, 10);     // Base ordinal.
+    WriteU32(&image, 0x514, 3);      // NumberOfFunctions.
+    WriteU32(&image, 0x518, 2);      // NumberOfNames.
+    WriteU32(&image, 0x51c, 0x2140); // AddressOfFunctions.
+    WriteU32(&image, 0x520, 0x2150); // AddressOfNames.
+    WriteU32(&image, 0x524, 0x2158); // AddressOfNameOrdinals.
+
+    // EAT: one code RVA, one forwarder RVA, and one ordinal-only code RVA.
+    WriteU32(&image, 0x540, 0x1000);
+    WriteU32(&image, 0x544, 0x2160);
+    WriteU32(&image, 0x548, 0x1010);
+
+    // Two names refer to the first two EAT entries.
+    WriteU32(&image, 0x550, 0x2180);
+    WriteU32(&image, 0x554, 0x218d);
+    WriteU16(&image, 0x558, 0);
+    WriteU16(&image, 0x55a, 1);
+
+    const char forwarder[] = "KERNEL32.Sleep";
+    for (std::size_t i = 0; i < sizeof(forwarder); ++i) {
+        image[0x560 + i] = static_cast<std::uint8_t>(forwarder[i]);
+    }
+    const char first_name[] = "SampleExport";
+    for (std::size_t i = 0; i < sizeof(first_name); ++i) {
+        image[0x580 + i] = static_cast<std::uint8_t>(first_name[i]);
+    }
+    const char second_name[] = "ForwardedExport";
+    for (std::size_t i = 0; i < sizeof(second_name); ++i) {
+        image[0x58d + i] = static_cast<std::uint8_t>(second_name[i]);
+    }
+    const char module_name[] = "sample.dll";
+    for (std::size_t i = 0; i < sizeof(module_name); ++i) {
+        image[0x5a0 + i] = static_cast<std::uint8_t>(module_name[i]);
+    }
+    return image;
+}
+
 bool TestValidPe32IsAccepted() {
     const auto image = MakeValidPe32();
     aml_asi::PeImageInfo info{};
@@ -155,6 +200,7 @@ bool TestValidPe32IsAccepted() {
     CHECK(info.entry_point_rva == 0x1000);
     CHECK(info.image_base == 0x00400000);
     CHECK(info.image_size == 0x4000);
+    CHECK(info.export_directory.rva == 0);
     CHECK(info.import_directory.rva == 0x2000);
     CHECK(info.relocation_directory.rva == 0x3000);
     return true;
@@ -397,6 +443,73 @@ bool TestMalformedImportDescriptorIsRejected() {
     return true;
 }
 
+
+bool TestMapperEnumeratesNamedOrdinalAndForwardedExports() {
+    const auto file = MakePeWithExports();
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::None);
+    CHECK(image.info.export_directory.rva == 0x2100U);
+    CHECK(image.exports.size() == 3U);
+
+    CHECK(image.exports[0].ordinal == 10U);
+    CHECK(image.exports[0].function_rva == 0x1000U);
+    CHECK(!image.exports[0].forwarded);
+    CHECK(image.exports[0].names.size() == 1U);
+    CHECK(image.exports[0].names[0] == "SampleExport");
+
+    CHECK(image.exports[1].ordinal == 11U);
+    CHECK(image.exports[1].forwarded);
+    CHECK(image.exports[1].forwarder == "KERNEL32.Sleep");
+    CHECK(image.exports[1].names.size() == 1U);
+    CHECK(image.exports[1].names[0] == "ForwardedExport");
+
+    CHECK(image.exports[2].ordinal == 12U);
+    CHECK(image.exports[2].function_rva == 0x1010U);
+    CHECK(image.exports[2].names.empty());
+    return true;
+}
+
+bool TestMapperRejectsExportNameOrdinalOutsideFunctionTable() {
+    auto file = MakePeWithExports();
+    WriteU16(&file, 0x55a, 3U);
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidExportOrdinal);
+    CHECK(image.exports.empty());
+    return true;
+}
+
+bool TestMapperRejectsExportNameOutsideMappedImage() {
+    auto file = MakePeWithExports();
+    WriteU32(&file, 0x550, 0x4000U);
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidExportName);
+    return true;
+}
+
+bool TestMapperRejectsUnterminatedForwarderString() {
+    auto file = MakePeWithExports();
+    WriteU32(&file, 0x544, 0x21e0U);
+    for (std::size_t offset = 0x5e0; offset < 0x600; ++offset) {
+        file[offset] = static_cast<std::uint8_t>('F');
+    }
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidExportName);
+    return true;
+}
+
+bool TestMapperRejectsExportFunctionArrayOutsideImage() {
+    auto file = MakePeWithExports();
+    WriteU32(&file, 0x51c, 0x3ff8U);
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::MalformedExportDirectory);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -421,11 +534,16 @@ int main() {
         TestMapperRejectsGuestAddressOverflow() &&
         TestImportBindingWritesGuestAddress() &&
         TestImportBindingFailsWhenUnresolved() &&
-        TestMalformedImportDescriptorIsRejected();
+        TestMalformedImportDescriptorIsRejected() &&
+        TestMapperEnumeratesNamedOrdinalAndForwardedExports() &&
+        TestMapperRejectsExportNameOrdinalOutsideFunctionTable() &&
+        TestMapperRejectsExportNameOutsideMappedImage() &&
+        TestMapperRejectsUnterminatedForwarderString() &&
+        TestMapperRejectsExportFunctionArrayOutsideImage();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 parser/mapper tests passed (21 cases).\n";
+    std::cout << "All PE32 parser/mapper tests passed (26 cases).\n";
     return 0;
 }

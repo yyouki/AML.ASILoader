@@ -44,6 +44,7 @@ struct PeImageInfo {
     std::uint32_t image_size = 0;
     std::uint32_t headers_size = 0;
     std::uint32_t section_table_offset = 0;
+    PeDataDirectory export_directory{};
     PeDataDirectory import_directory{};
     PeDataDirectory relocation_directory{};
 };

@@ -21,6 +21,10 @@ enum class PeMapError : std::uint8_t {
     InvalidImportName,
     TooManyImports,
     ImportResolutionFailed,
+    MalformedExportDirectory,
+    InvalidExportName,
+    InvalidExportOrdinal,
+    TooManyExports,
 };
 
 struct PeImportSymbol {
@@ -31,11 +35,22 @@ struct PeImportSymbol {
     bool by_ordinal = false;
 };
 
+// Export metadata only; forwarded exports are recorded but not resolved.
+// Multiple names may refer to one ordinal. An empty names vector is ordinal-only.
+struct PeExportSymbol {
+    std::vector<std::string> names;
+    std::uint32_t ordinal = 0;
+    std::uint32_t function_rva = 0;
+    std::string forwarder;
+    bool forwarded = false;
+};
+
 // This buffer represents a 32-bit guest address space. It is not executable
 // host memory and must never be cast to a host function pointer.
 struct PeMappedImage {
     std::vector<std::uint8_t> bytes;
     std::vector<PeImportSymbol> imports;
+    std::vector<PeExportSymbol> exports;
     PeImageInfo info{};
     std::uint32_t guest_base = 0;
     std::uint32_t entry_point = 0;

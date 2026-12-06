@@ -17,6 +17,7 @@ constexpr std::size_t kCoffHeaderSize = 20;
 constexpr std::size_t kPe32MinimumOptionalHeader = 96;
 constexpr std::size_t kSectionHeaderSize = 40;
 constexpr std::size_t kDataDirectoryOffset = 96;
+constexpr std::size_t kExportDirectoryIndex = 0;
 constexpr std::size_t kImportDirectoryIndex = 1;
 constexpr std::size_t kRelocationDirectoryIndex = 5;
 
@@ -129,8 +130,14 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
         return PeParseError::TruncatedDataDirectories;
     }
 
+    PeDataDirectory export_directory{};
     PeDataDirectory import_directory{};
     PeDataDirectory relocation_directory{};
+    if (directory_count > kExportDirectoryIndex) {
+        const std::size_t offset =
+            optional_offset + kDataDirectoryOffset + kExportDirectoryIndex * 8U;
+        export_directory = {ReadU32(data, offset), ReadU32(data, offset + 4)};
+    }
     if (directory_count > kImportDirectoryIndex) {
         const std::size_t offset =
             optional_offset + kDataDirectoryOffset + kImportDirectoryIndex * 8U;
@@ -141,7 +148,8 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
             optional_offset + kDataDirectoryOffset + kRelocationDirectoryIndex * 8U;
         relocation_directory = {ReadU32(data, offset), ReadU32(data, offset + 4)};
     }
-    if (!IsValidDirectory(import_directory, image_size) ||
+    if (!IsValidDirectory(export_directory, image_size) ||
+        !IsValidDirectory(import_directory, image_size) ||
         !IsValidDirectory(relocation_directory, image_size)) {
         return PeParseError::InvalidDataDirectory;
     }
@@ -190,6 +198,7 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
     out_info->image_size = image_size;
     out_info->headers_size = headers_size;
     out_info->section_table_offset = static_cast<std::uint32_t>(section_table_offset);
+    out_info->export_directory = export_directory;
     out_info->import_directory = import_directory;
     out_info->relocation_directory = relocation_directory;
     return PeParseError::None;
@@ -215,7 +224,7 @@ const char* PeParseErrorName(PeParseError error) noexcept {
         case PeParseError::TruncatedSectionTable: return "truncated section table";
         case PeParseError::InvalidSectionRange: return "section range is outside file or image";
         case PeParseError::TruncatedDataDirectories: return "data directory table exceeds optional header";
-        case PeParseError::InvalidDataDirectory: return "invalid import or relocation directory range";
+        case PeParseError::InvalidDataDirectory: return "invalid export, import, or relocation directory range";
     }
     return "unknown PE parse error";
 }
