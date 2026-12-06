@@ -7,9 +7,10 @@ include $(CLEAR_VARS)
 LOCAL_CPP_EXTENSION := .cpp .cc
 
 ifeq ($(TARGET_ARCH_ABI), armeabi-v7a)
-    LOCAL_MODULE := aml_asi_loader
+    # ndk-build adds the platform's "lib" prefix and ".so" suffix.
+    LOCAL_MODULE := AsiLoader
 else ifeq ($(TARGET_ARCH_ABI), arm64-v8a)
-    LOCAL_MODULE := aml_asi_loader64
+    LOCAL_MODULE := AsiLoader64
 else
     $(error Unsupported Android ABI: $(TARGET_ARCH_ABI))
 endif

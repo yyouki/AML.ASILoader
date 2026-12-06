@@ -43,3 +43,16 @@ fi
     NDK_APPLICATION_MK="$ROOT_DIR/Application.mk" \
     AML_SDK_ROOT="$AML_SDK_DIR/template_of_mod" \
     V=1
+
+# Verify the exact public plugin filenames for both supported Android ABIs.
+for ABI in armeabi-v7a arm64-v8a; do
+    case "$ABI" in
+        armeabi-v7a) EXPECTED_SO="libAsiLoader.so" ;;
+        arm64-v8a) EXPECTED_SO="libAsiLoader64.so" ;;
+    esac
+
+    if [ ! -f "$ROOT_DIR/libs/$ABI/$EXPECTED_SO" ]; then
+        echo "Expected plugin output not found: libs/$ABI/$EXPECTED_SO" >&2
+        exit 1
+    fi
+done

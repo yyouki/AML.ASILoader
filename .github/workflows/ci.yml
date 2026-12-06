@@ -48,9 +48,20 @@ jobs:
             APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/Android.mk" \
             NDK_APPLICATION_MK="$GITHUB_WORKSPACE/Application.mk" \
             APP_ABI="${{ matrix.abi }}" V=1
+      - name: Verify plugin filename
+        env:
+          ANDROID_ABI: ${{ matrix.abi }}
+        run: |
+          case "$ANDROID_ABI" in
+            armeabi-v7a) expected="libAsiLoader.so" ;;
+            arm64-v8a) expected="libAsiLoader64.so" ;;
+            *) echo "Unsupported ABI: $ANDROID_ABI" >&2; exit 1 ;;
+          esac
+          test -f "libs/$ANDROID_ABI/$expected"
+          echo "Verified libs/$ANDROID_ABI/$expected"
       - name: Upload plugin
         uses: actions/upload-artifact@v4
         with:
-          name: aml-asi-loader-${{ matrix.abi }}
+          name: AsiLoader-${{ matrix.abi }}
           path: libs/${{ matrix.abi }}/*.so
           if-no-files-found: error

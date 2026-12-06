@@ -4,6 +4,15 @@
 
 Load original Windows GTA: San Andreas ASI plugins in the Android GTA: SA process through an AML plugin. The Android plugin itself is an ARM ELF shared library; the target ASI remains a Windows PE DLL and will execute only inside a guest environment that is still under development.
 
+## Android plugin outputs
+
+The AML host plugin is built under the following exact filenames:
+
+- `armeabi-v7a`: `libAsiLoader.so`
+- `arm64-v8a`: `libAsiLoader64.so`
+
+These ARM ELF filenames are independent of the PE32/x86 guest image format.
+
 ## Two execution domains
 
 - **Host:** Android process, ARMv7 or ARM64, entered through AML's native plugin lifecycle.
@@ -47,7 +56,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
 - Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
 - The DllMain runner uses the Windows x86 stdcall layout. A backend must stop at the unmapped return sentinel, enforce the configured instruction budget, and report faults rather than continuing into arbitrary host memory.
-- The runtime layer does not decide how host API thunks are implemented. No emulator backend is currently selected or vendored. Unicorn is GPL-2.0; adopting it requires a deliberate project-wide distribution/licensing decision or a separately packaged compatible architecture. See the upstream Unicorn license at https://github.com/unicorn-engine/unicorn/blob/master/COPYING.
+- The runtime layer does not decide how host API thunks are implemented. See [emulator backend evaluation](emulator-backend-evaluation.md) before selecting a CPU backend.
 
 ## Reference SDK
 
