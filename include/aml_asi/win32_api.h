@@ -1,10 +1,12 @@
 #pragma once
 
 #include "aml_asi/guest_api_dispatch.h"
+#include "aml_asi/pe_mapper.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace aml_asi {
@@ -77,8 +79,26 @@ private:
     std::uint32_t thread_id_;
 };
 
-// Provides a deliberately narrow module view for the guest API layer.
-// The only exposed module is the compatibility kernel32 thunk table.
+// Result codes for registering a host-mapped PE32 guest module.
+enum class Win32ModuleRegistrationStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    InvalidImage,
+    DuplicateName,
+    AddressConflict,
+    CapacityExceeded,
+    OutOfMemory,
+};
+
+constexpr std::size_t kWin32MaximumMappedModules = 256U;
+constexpr std::size_t kWin32MaximumMappedModuleExports = 65536U;
+constexpr std::size_t kWin32MaximumModuleNameLength = 260U;
+constexpr std::size_t kWin32MaximumExportNameLength = 4096U;
+
+// Provides module handles and export addresses for the guest API layer.
+// The kernel32 handle remains the compatibility thunk-table base. PE module
+// handles are their guest image bases and must be registered by the host only
+// after MapPe32ImageIntoGuestMemory succeeds.
 class Win32ModuleContext final {
 public:
     Win32ModuleContext(GuestApiThunkTable* thunk_table,
@@ -87,11 +107,23 @@ public:
     bool IsBoundTo(const GuestApiThunkTable* thunk_table,
                    const Win32ThreadContext* thread_context) const noexcept;
 
-    // Returns the guest thunk-table base as an opaque HMODULE for kernel32.dll.
-    // This is not a PE image base or a native module handle.
+    // Registers a PE image that the host has already mapped into guest memory.
+    // The context copies export metadata; the caller must unregister before
+    // unmapping the image. This method never maps or executes guest memory.
+    Win32ModuleRegistrationStatus RegisterMappedModule(
+        const char* module_name,
+        const PeMappedImage& image) noexcept;
+
+    // Removes registry metadata only; it does not unmap guest memory.
+    bool UnregisterMappedModule(std::uint32_t module_handle) noexcept;
+    std::size_t GetMappedModuleCount() const noexcept;
+
+    // Resolves kernel32.dll to its thunk table, or a registered PE DLL to its
+    // guest image base. A null name (main executable lookup) is unsupported.
     std::uint32_t GetModuleHandleA(const char* module_name) noexcept;
 
-    // Supports exported names and the Win32 low-word ordinal encoding.
+    // Returns guest thunk addresses for kernel32, or base+RVA for registered
+    // PE exports. Forwarded exports are reported as not found, not executed.
     bool ResolveProcedureAddress(std::uint32_t module_handle,
                                  bool by_ordinal,
                                  std::uint16_t ordinal,
@@ -101,9 +133,21 @@ public:
     void SetLastError(std::uint32_t error) noexcept;
 
 private:
+    struct RegisteredModule {
+        std::string name;
+        std::uint32_t guest_base = 0U;
+        std::uint32_t image_size = 0U;
+        std::vector<PeExportSymbol> exports;
+        std::size_t export_name_count = 0U;
+    };
+
     GuestApiThunkTable* thunk_table_;
     Win32ThreadContext* thread_context_;
+    std::vector<RegisteredModule> modules_;
 };
+
+const char* Win32ModuleRegistrationStatusName(
+    Win32ModuleRegistrationStatus status) noexcept;
 
 // A bounded virtual address arena backed only by X86GuestMemory. It never
 // allocates or changes protection on native Android process memory.

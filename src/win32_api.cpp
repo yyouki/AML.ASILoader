@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 #include <string>
 
 namespace aml_asi {
@@ -32,6 +33,44 @@ bool EqualsAsciiCaseInsensitive(const char* left, const char* right) noexcept {
     }
     return *left == '\0' && *right == '\0';
 }
+
+
+bool IsValidModuleName(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    for (std::size_t index = 0U; index <= kWin32MaximumModuleNameLength; ++index) {
+        const unsigned char value = static_cast<unsigned char>(name[index]);
+        if (value == 0U) {
+            return index != 0U;
+        }
+        // The current ANSI module registry deliberately accepts printable ASCII only.
+        if (index == kWin32MaximumModuleNameLength || value < 0x20U || value > 0x7eU) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool IsValidExportName(const std::string& name) noexcept {
+    if (name.empty() || name.size() > kWin32MaximumExportNameLength) {
+        return false;
+    }
+    for (unsigned char value : name) {
+        if (value == 0U || value < 0x20U || value > 0x7eU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RangesOverlap(std::uint64_t first_begin,
+                   std::uint64_t first_end,
+                   std::uint64_t second_begin,
+                   std::uint64_t second_end) noexcept {
+    return first_begin < second_end && second_begin < first_end;
+}
+
 
 bool DecodeWin32PageProtection(std::uint32_t protection,
                                GuestMemoryPermissions* out_permissions) noexcept {
@@ -579,18 +618,166 @@ bool Win32ModuleContext::IsBoundTo(
            thunk_table_ != nullptr && thread_context_ != nullptr;
 }
 
+Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
+    const char* module_name,
+    const PeMappedImage& image) noexcept {
+    if (thread_context_ == nullptr || !IsValidModuleName(module_name)) {
+        return Win32ModuleRegistrationStatus::InvalidArgument;
+    }
+    if (EqualsAsciiCaseInsensitive(module_name, kWin32Kernel32LibraryName)) {
+        return Win32ModuleRegistrationStatus::DuplicateName;
+    }
+
+    if (image.guest_base == 0U || image.info.image_size == 0U ||
+        image.bytes.empty() ||
+        image.bytes.size() != static_cast<std::size_t>(image.info.image_size) ||
+        image.bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Win32ModuleRegistrationStatus::InvalidImage;
+    }
+
+    const std::uint64_t image_begin = image.guest_base;
+    const std::uint64_t image_end = image_begin + image.info.image_size;
+    if (image_end > 0x100000000ULL) {
+        return Win32ModuleRegistrationStatus::InvalidImage;
+    }
+
+    if (modules_.size() >= kWin32MaximumMappedModules) {
+        return Win32ModuleRegistrationStatus::CapacityExceeded;
+    }
+
+    const PeDataDirectory export_directory = image.info.export_directory;
+    if (!image.exports.empty() &&
+        (export_directory.rva == 0U || export_directory.size < 40U ||
+         export_directory.rva >= image.info.image_size ||
+         export_directory.size > image.info.image_size - export_directory.rva)) {
+        return Win32ModuleRegistrationStatus::InvalidImage;
+    }
+
+    std::size_t current_export_count = 0U;
+    for (const RegisteredModule& module : modules_) {
+        current_export_count += module.exports.size() + module.export_name_count;
+        if (EqualsAsciiCaseInsensitive(module.name.c_str(), module_name)) {
+            return Win32ModuleRegistrationStatus::DuplicateName;
+        }
+        const std::uint64_t existing_begin = module.guest_base;
+        const std::uint64_t existing_end = existing_begin + module.image_size;
+        if (RangesOverlap(image_begin, image_end, existing_begin, existing_end)) {
+            return Win32ModuleRegistrationStatus::AddressConflict;
+        }
+    }
+
+    if (thunk_table_ != nullptr && thunk_table_->IsBuilt()) {
+        const std::uint64_t thunk_begin = thunk_table_->GetGuestBase();
+        const std::uint64_t thunk_end = thunk_begin + thunk_table_->GetMappedSize();
+        if (RangesOverlap(image_begin, image_end, thunk_begin, thunk_end)) {
+            return Win32ModuleRegistrationStatus::AddressConflict;
+        }
+    }
+
+    std::set<std::uint32_t> ordinals;
+    std::set<std::string> names;
+    std::size_t module_name_count = 0U;
+    try {
+        if (image.exports.size() > kWin32MaximumMappedModuleExports ||
+            current_export_count > kWin32MaximumMappedModuleExports -
+                                      std::min(image.exports.size(),
+                                               kWin32MaximumMappedModuleExports)) {
+            return Win32ModuleRegistrationStatus::CapacityExceeded;
+        }
+
+        for (const PeExportSymbol& symbol : image.exports) {
+            if (symbol.function_rva >= image.info.image_size ||
+                !ordinals.insert(symbol.ordinal).second) {
+                return Win32ModuleRegistrationStatus::InvalidImage;
+            }
+
+            if (symbol.forwarded) {
+                const std::uint64_t forwarder_begin = export_directory.rva;
+                const std::uint64_t forwarder_end =
+                    forwarder_begin + export_directory.size;
+                if (symbol.forwarder.empty() ||
+                    symbol.function_rva < forwarder_begin ||
+                    symbol.function_rva >= forwarder_end ||
+                    symbol.forwarder.size() > kWin32MaximumExportNameLength) {
+                    return Win32ModuleRegistrationStatus::InvalidImage;
+                }
+            } else if (!symbol.forwarder.empty()) {
+                return Win32ModuleRegistrationStatus::InvalidImage;
+            }
+
+            for (const std::string& name : symbol.names) {
+                if (!IsValidExportName(name) || !names.insert(name).second) {
+                    return Win32ModuleRegistrationStatus::InvalidImage;
+                }
+                ++module_name_count;
+            }
+        }
+
+        if (current_export_count + image.exports.size() + module_name_count >
+            kWin32MaximumMappedModuleExports) {
+            return Win32ModuleRegistrationStatus::CapacityExceeded;
+        }
+
+        RegisteredModule module{};
+        module.name = module_name;
+        module.guest_base = image.guest_base;
+        module.image_size = image.info.image_size;
+        module.exports = image.exports;
+        module.export_name_count = module_name_count;
+        modules_.push_back(std::move(module));
+    } catch (...) {
+        return Win32ModuleRegistrationStatus::OutOfMemory;
+    }
+
+    return Win32ModuleRegistrationStatus::Success;
+}
+
+bool Win32ModuleContext::UnregisterMappedModule(
+    std::uint32_t module_handle) noexcept {
+    const auto module = std::find_if(
+        modules_.begin(), modules_.end(),
+        [module_handle](const RegisteredModule& item) {
+            return item.guest_base == module_handle;
+        });
+    if (module == modules_.end()) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
+    modules_.erase(module);
+    return true;
+}
+
+std::size_t Win32ModuleContext::GetMappedModuleCount() const noexcept {
+    return modules_.size();
+}
+
 std::uint32_t Win32ModuleContext::GetModuleHandleA(
     const char* module_name) noexcept {
-    if (thunk_table_ == nullptr || thread_context_ == nullptr ||
-        !thunk_table_->IsBuilt() ||
-        !EqualsAsciiCaseInsensitive(module_name, kWin32Kernel32LibraryName)) {
+    if (module_name == nullptr || module_name[0] == '\0') {
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorModuleNotFound);
         }
         return 0U;
     }
-    // The thunk table is the guest-visible compatibility module handle.
-    return thunk_table_->GetGuestBase();
+
+    if (thunk_table_ != nullptr && thunk_table_->IsBuilt() &&
+        EqualsAsciiCaseInsensitive(module_name, kWin32Kernel32LibraryName)) {
+        // kernel32 is represented by guest API thunks, not a mapped PE image.
+        return thunk_table_->GetGuestBase();
+    }
+
+    for (const RegisteredModule& module : modules_) {
+        if (EqualsAsciiCaseInsensitive(module.name.c_str(), module_name)) {
+            return module.guest_base;
+        }
+    }
+
+    if (thread_context_ != nullptr) {
+        thread_context_->SetLastError(kWin32ErrorModuleNotFound);
+    }
+    return 0U;
 }
 
 bool Win32ModuleContext::ResolveProcedureAddress(
@@ -607,25 +794,74 @@ bool Win32ModuleContext::ResolveProcedureAddress(
     }
     *out_guest_address = 0U;
 
-    if (thunk_table_ == nullptr || thread_context_ == nullptr ||
-        !thunk_table_->IsBuilt() ||
-        module_handle != thunk_table_->GetGuestBase()) {
+    if (thunk_table_ != nullptr && thunk_table_->IsBuilt() &&
+        module_handle == thunk_table_->GetGuestBase()) {
+        const bool resolved = by_ordinal
+            ? thunk_table_->ResolveByOrdinal(
+                  kWin32Kernel32LibraryName, ordinal, out_guest_address)
+            : thunk_table_->ResolveByName(
+                  kWin32Kernel32LibraryName, function_name, out_guest_address);
+        if (!resolved) {
+            *out_guest_address = 0U;
+            if (thread_context_ != nullptr) {
+                thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    const auto module = std::find_if(
+        modules_.begin(), modules_.end(),
+        [module_handle](const RegisteredModule& item) {
+            return item.guest_base == module_handle;
+        });
+    if (module == modules_.end()) {
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
         }
         return false;
     }
 
-    const bool resolved = by_ordinal
-        ? thunk_table_->ResolveByOrdinal(
-              kWin32Kernel32LibraryName, ordinal, out_guest_address)
-        : thunk_table_->ResolveByName(
-              kWin32Kernel32LibraryName, function_name, out_guest_address);
-    if (!resolved) {
-        *out_guest_address = 0U;
-        thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
+    const PeExportSymbol* resolved_symbol = nullptr;
+    for (const PeExportSymbol& symbol : module->exports) {
+        if (by_ordinal) {
+            if (symbol.ordinal == ordinal) {
+                resolved_symbol = &symbol;
+                break;
+            }
+        } else {
+            for (const std::string& name : symbol.names) {
+                if (function_name != nullptr && name == function_name) {
+                    resolved_symbol = &symbol;
+                    break;
+                }
+            }
+            if (resolved_symbol != nullptr) {
+                break;
+            }
+        }
+    }
+
+    if (resolved_symbol == nullptr || resolved_symbol->forwarded) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
+        }
         return false;
     }
+
+    const std::uint64_t guest_address =
+        static_cast<std::uint64_t>(module->guest_base) +
+        resolved_symbol->function_rva;
+    if (guest_address == 0U ||
+        guest_address > std::numeric_limits<std::uint32_t>::max()) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
+        }
+        return false;
+    }
+
+    *out_guest_address = static_cast<std::uint32_t>(guest_address);
     return true;
 }
 
@@ -633,6 +869,20 @@ void Win32ModuleContext::SetLastError(std::uint32_t error) noexcept {
     if (thread_context_ != nullptr) {
         thread_context_->SetLastError(error);
     }
+}
+
+const char* Win32ModuleRegistrationStatusName(
+    Win32ModuleRegistrationStatus status) noexcept {
+    switch (status) {
+        case Win32ModuleRegistrationStatus::Success: return "success";
+        case Win32ModuleRegistrationStatus::InvalidArgument: return "invalid module registry argument";
+        case Win32ModuleRegistrationStatus::InvalidImage: return "invalid mapped PE image or export metadata";
+        case Win32ModuleRegistrationStatus::DuplicateName: return "module name is already registered";
+        case Win32ModuleRegistrationStatus::AddressConflict: return "module guest address range conflicts with another mapping";
+        case Win32ModuleRegistrationStatus::CapacityExceeded: return "mapped module registry capacity exceeded";
+        case Win32ModuleRegistrationStatus::OutOfMemory: return "unable to allocate module registry metadata";
+    }
+    return "unknown module registration status";
 }
 
 Win32VirtualMemoryContext::Win32VirtualMemoryContext(

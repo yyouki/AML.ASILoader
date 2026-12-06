@@ -674,6 +674,17 @@ bool TestKernel32ModuleAndProcedureLookup() {
     constexpr std::uint32_t kUnknownModuleNameAddress = 0x73003000U;
     constexpr std::uint32_t kInvalidAddress = 0x7ffff000U;
 
+    constexpr std::uint32_t kSampleModuleNameAddress = 0x73004000U;
+    constexpr std::uint32_t kPaintExportNameAddress = 0x73005000U;
+    constexpr std::uint32_t kForwardedExportNameAddress = 0x73006000U;
+    const std::uint8_t sample_module_name[] = {
+        'S', 'a', 'M', 'p', 'L', 'e', '.', 'D', 'l', 'L', 0U
+    };
+    const std::uint8_t paint_export_name[] = {'P', 'a', 'i', 'n', 't', 0U};
+    const std::uint8_t forwarded_export_name[] = {
+        'F', 'o', 'r', 'w', 'a', 'r', 'd', 'e', 'd', 0U
+    };
+
     const std::uint8_t module_name[] = {
         'K', 'E', 'R', 'N', 'E', 'L', '3', '2', '.', 'D', 'L', 'L', 0U
     };
@@ -706,6 +717,59 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(memory.MapRegion(kUnknownModuleNameAddress, unknown_module_name,
               sizeof(unknown_module_name), aml_asi::kGuestMemoryRead) ==
           aml_asi::GuestMemoryError::None);
+
+    CHECK(memory.MapRegion(kSampleModuleNameAddress, sample_module_name,
+              sizeof(sample_module_name), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kPaintExportNameAddress, paint_export_name,
+              sizeof(paint_export_name), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(kForwardedExportNameAddress, forwarded_export_name,
+              sizeof(forwarded_export_name), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+
+    // This image models a PE DLL already mapped by the host into guest memory.
+    aml_asi::PeMappedImage mapped_module{};
+    mapped_module.guest_base = 0x00400000U;
+    mapped_module.info.image_size = 0x4000U;
+    mapped_module.info.export_directory = {0x2000U, 0x100U};
+    mapped_module.bytes.resize(mapped_module.info.image_size, 0U);
+    aml_asi::PeExportSymbol paint_export{};
+    paint_export.names.push_back("Paint");
+    paint_export.ordinal = 5U;
+    paint_export.function_rva = 0x1100U;
+    mapped_module.exports.push_back(paint_export);
+
+    aml_asi::PeExportSymbol forwarded_export{};
+    forwarded_export.names.push_back("Forwarded");
+    forwarded_export.ordinal = 6U;
+    forwarded_export.function_rva = 0x2020U;
+    forwarded_export.forwarder = "OTHERDLL.RealPaint";
+    forwarded_export.forwarded = true;
+    mapped_module.exports.push_back(forwarded_export);
+
+    aml_asi::PeExportSymbol ordinal_only_export{};
+    ordinal_only_export.ordinal = 9U;
+    ordinal_only_export.function_rva = 0x1200U;
+    mapped_module.exports.push_back(ordinal_only_export);
+
+    CHECK(module_context.RegisterMappedModule("sample.dll", mapped_module) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+    CHECK(module_context.GetMappedModuleCount() == 1U);
+    CHECK(module_context.GetModuleHandleA("SAMPLE.DLL") == mapped_module.guest_base);
+    CHECK(module_context.RegisterMappedModule("SAMPLE.DLL", mapped_module) ==
+          aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
+
+    auto overlapping_module = mapped_module;
+    overlapping_module.guest_base = 0x00401000U;
+    CHECK(module_context.RegisterMappedModule("overlap.dll", overlapping_module) ==
+          aml_asi::Win32ModuleRegistrationStatus::AddressConflict);
+
+    auto overflowing_module = mapped_module;
+    overflowing_module.guest_base = 0xfffff000U;
+    CHECK(module_context.RegisterMappedModule("overflow.dll", overflowing_module) ==
+          aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
 
     aml_asi::X86CpuState cpu{};
     cpu.esp = kStackBase;
@@ -747,6 +811,30 @@ bool TestKernel32ModuleAndProcedureLookup() {
         kThunkBase, kGetLastErrorNameAddress
     };
     CHECK(invoke(15U, get_proc_args, 2U, get_last_error_thunk.guest_address));
+
+
+    const std::uint32_t sample_module_args[] = {kSampleModuleNameAddress};
+    CHECK(invoke(14U, sample_module_args, 1U, mapped_module.guest_base));
+    CHECK(thread_context.GetLastError() == 0U);
+
+    const std::uint32_t sample_export_args[] = {
+        mapped_module.guest_base, kPaintExportNameAddress
+    };
+    CHECK(invoke(15U, sample_export_args, 2U,
+                 mapped_module.guest_base + 0x1100U));
+
+    const std::uint32_t ordinal_only_export_args[] = {
+        mapped_module.guest_base, 9U
+    };
+    CHECK(invoke(15U, ordinal_only_export_args, 2U,
+                 mapped_module.guest_base + 0x1200U));
+
+    const std::uint32_t forwarded_export_args[] = {
+        mapped_module.guest_base, kForwardedExportNameAddress
+    };
+    CHECK(invoke(15U, forwarded_export_args, 2U, 0U));
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
 
     const std::uint32_t wrong_case_args[] = {
         kThunkBase, kLowercaseProcedureAddress
@@ -799,6 +887,17 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(thread_context.GetLastError() ==
           aml_asi::kWin32ErrorModuleNotFound);
 
+
+    CHECK(module_context.UnregisterMappedModule(mapped_module.guest_base));
+    CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(module_context.GetModuleHandleA("sample.dll") == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorModuleNotFound);
+    CHECK(memory.UnmapRegion(kForwardedExportNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kPaintExportNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kSampleModuleNameAddress) ==
+          aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kLowercaseProcedureAddress) ==
