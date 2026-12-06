@@ -332,7 +332,7 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     };
 
     const std::uint32_t allocate_args[] = {
-        0U, 5000U, kWin32MemReserve | kWin32MemCommit, kWin32PageReadWrite
+        0U, 5000U, aml_asi::kWin32MemReserve | aml_asi::kWin32MemCommit, aml_asi::kWin32PageReadWrite
     };
     std::uint32_t allocation_base = 0U;
     CHECK(invoke(10U, allocate_args, 4U, 0xffffffffU, &allocation_base));
@@ -358,19 +358,19 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     CHECK(std::memcmp(payload, copied, sizeof(payload)) == 0);
 
     const std::uint32_t invalid_free_args[] = {
-        allocation_base, 4096U, kWin32MemRelease
+        allocation_base, 4096U, aml_asi::kWin32MemRelease
     };
     CHECK(invoke(11U, invalid_free_args, 3U, 0U));
-    CHECK(thread_context.GetLastError() == kWin32ErrorInvalidParameter);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
     CHECK(virtual_memory_context.GetAllocationCount() == 1U);
 
-    const std::uint32_t free_args[] = {allocation_base, 0U, kWin32MemRelease};
+    const std::uint32_t free_args[] = {allocation_base, 0U, aml_asi::kWin32MemRelease};
     CHECK(invoke(11U, free_args, 3U, 1U));
     CHECK(virtual_memory_context.GetAllocationCount() == 0U);
     CHECK(!memory.IsAddressMapped(allocation_base, 1U));
 
     const std::uint32_t executable_args[] = {
-        0U, 4096U, kWin32MemReserve | kWin32MemCommit, kWin32PageExecuteRead
+        0U, 4096U, aml_asi::kWin32MemReserve | aml_asi::kWin32MemCommit, aml_asi::kWin32PageExecuteRead
     };
     std::uint32_t executable_base = 0U;
     CHECK(invoke(10U, executable_args, 4U, 0xffffffffU, &executable_base));
@@ -379,23 +379,23 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
               aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
     CHECK(!memory.IsMapped(executable_base, 4096U, aml_asi::kGuestMemoryWrite));
     const std::uint32_t executable_free[] = {
-        executable_base, 0U, kWin32MemRelease
+        executable_base, 0U, aml_asi::kWin32MemRelease
     };
     CHECK(invoke(11U, executable_free, 3U, 1U));
 
     const std::uint32_t bad_size_args[] = {
-        0U, 0U, kWin32MemReserve | kWin32MemCommit, kWin32PageReadWrite
+        0U, 0U, aml_asi::kWin32MemReserve | aml_asi::kWin32MemCommit, aml_asi::kWin32PageReadWrite
     };
     std::uint32_t failed_result = 0xffffffffU;
     CHECK(invoke(10U, bad_size_args, 4U, 0U, &failed_result));
-    CHECK(thread_context.GetLastError() == kWin32ErrorInvalidParameter);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
     CHECK(failed_result == 0U);
 
     const std::uint32_t reserve_only_args[] = {
-        0U, 4096U, kWin32MemReserve, kWin32PageReadWrite
+        0U, 4096U, aml_asi::kWin32MemReserve, aml_asi::kWin32PageReadWrite
     };
     CHECK(invoke(10U, reserve_only_args, 4U, 0U, &failed_result));
-    CHECK(thread_context.GetLastError() == kWin32ErrorInvalidParameter);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidParameter);
     CHECK(failed_result == 0U);
 
     CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
