@@ -1,0 +1,155 @@
+#pragma once
+
+#include "aml_asi/pe_mapper.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace aml_asi {
+
+using GuestMemoryPermissions = std::uint8_t;
+
+constexpr GuestMemoryPermissions kGuestMemoryRead = 1U << 0U;
+constexpr GuestMemoryPermissions kGuestMemoryWrite = 1U << 1U;
+constexpr GuestMemoryPermissions kGuestMemoryExecute = 1U << 2U;
+
+enum class GuestMemoryError : std::uint8_t {
+    None = 0,
+    InvalidArgument,
+    AddressOverflow,
+    Overlap,
+    Unmapped,
+    PermissionDenied,
+};
+
+class X86GuestMemory final {
+public:
+    GuestMemoryError MapRegion(std::uint32_t base,
+                               const std::uint8_t* data,
+                               std::size_t size,
+                               GuestMemoryPermissions permissions);
+
+    GuestMemoryError MapZeroed(std::uint32_t base,
+                               std::size_t size,
+                               GuestMemoryPermissions permissions);
+
+    GuestMemoryError UnmapRegion(std::uint32_t base);
+
+    bool IsMapped(std::uint32_t address,
+                  std::size_t size,
+                  GuestMemoryPermissions permissions) const noexcept;
+    bool IsAddressMapped(std::uint32_t address,
+                         std::size_t size = 1) const noexcept;
+
+    GuestMemoryError ReadBytes(std::uint32_t address,
+                               std::uint8_t* destination,
+                               std::size_t size) const noexcept;
+    GuestMemoryError WriteBytes(std::uint32_t address,
+                                const std::uint8_t* source,
+                                std::size_t size) noexcept;
+
+private:
+    struct Region {
+        std::uint32_t base = 0;
+        GuestMemoryPermissions permissions = 0;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    std::vector<Region> regions_;
+};
+
+struct X86CpuState {
+    std::uint32_t eax = 0;
+    std::uint32_t ebx = 0;
+    std::uint32_t ecx = 0;
+    std::uint32_t edx = 0;
+    std::uint32_t esi = 0;
+    std::uint32_t edi = 0;
+    std::uint32_t ebp = 0;
+    std::uint32_t esp = 0;
+    std::uint32_t eip = 0;
+    std::uint32_t eflags = 0;
+};
+
+struct X86ExecutionOptions {
+    // The backend must stop before fetching an instruction at this address.
+    std::uint32_t stop_address = 0;
+    std::uint64_t instruction_limit = 0;
+};
+
+enum class X86ExecutionStatus : std::uint8_t {
+    StopAddressReached = 0,
+    InstructionLimit,
+    MemoryFault,
+    UnsupportedInstruction,
+    InvalidState,
+    BackendUnavailable,
+    BackendError,
+};
+
+struct X86ExecutionResult {
+    X86ExecutionStatus status = X86ExecutionStatus::BackendError;
+    std::uint64_t instructions_executed = 0;
+    std::uint32_t fault_address = 0;
+};
+
+// Implementations own the CPU emulator. They must enforce the instruction
+// budget, use X86GuestMemory for guest accesses, and stop at stop_address.
+class X86ExecutionBackend {
+public:
+    virtual ~X86ExecutionBackend() = default;
+
+    virtual X86ExecutionResult Execute(X86CpuState* cpu,
+                                       X86GuestMemory* memory,
+                                       const X86ExecutionOptions& options) = 0;
+};
+
+struct DllMainCallOptions {
+    std::uint32_t stack_base = 0x70000000U;
+    std::size_t stack_size = 64U * 1024U;
+    std::uint32_t return_address = 0xffff0000U;
+    std::uint64_t instruction_limit = 10'000'000U;
+};
+
+enum class DllEntrySetupError : std::uint8_t {
+    None = 0,
+    InvalidArgument,
+    InvalidImage,
+    InvalidEntryPoint,
+    EntryPointNotExecutable,
+    InvalidStack,
+    ReturnAddressMapped,
+    StackMappingFailed,
+    StackWriteFailed,
+};
+
+enum class DllEntryStatus : std::uint8_t {
+    Accepted = 0,
+    Rejected,
+    SetupFailed,
+    ExecutionFailed,
+};
+
+struct DllEntryResult {
+    DllEntryStatus status = DllEntryStatus::SetupFailed;
+    DllEntrySetupError setup_error = DllEntrySetupError::None;
+    GuestMemoryError memory_error = GuestMemoryError::None;
+    X86ExecutionStatus execution_status = X86ExecutionStatus::BackendError;
+    std::uint32_t return_value = 0;
+    std::uint64_t instructions_executed = 0;
+};
+
+// Executes the PE32 DLL entry point using the Windows x86 stdcall ABI:
+// DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr). The caller must map the
+// guest image first and mark its entry-point region executable.
+DllEntryResult RunPe32DllMain(const PeMappedImage& image,
+                              X86GuestMemory* memory,
+                              X86ExecutionBackend* backend,
+                              const DllMainCallOptions& options = {});
+
+const char* GuestMemoryErrorName(GuestMemoryError error) noexcept;
+const char* DllEntrySetupErrorName(DllEntrySetupError error) noexcept;
+const char* X86ExecutionStatusName(X86ExecutionStatus status) noexcept;
+
+}  // namespace aml_asi

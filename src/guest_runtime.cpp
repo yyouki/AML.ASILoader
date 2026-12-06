@@ -1,0 +1,444 @@
+#include "aml_asi/guest_runtime.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+namespace aml_asi {
+namespace {
+
+constexpr std::uint64_t kGuestAddressSpaceSize = 0x100000000ULL;
+constexpr std::size_t kMinimumStackSize = 4096U;
+constexpr std::size_t kMaximumStackSize = 16U * 1024U * 1024U;
+constexpr std::size_t kDllMainFrameSize = 16U;
+constexpr std::uint32_t kInitialEflags = 0x00000202U;
+constexpr std::uint32_t kDllProcessAttach = 1U;
+constexpr GuestMemoryPermissions kKnownPermissions =
+    kGuestMemoryRead | kGuestMemoryWrite | kGuestMemoryExecute;
+
+bool HasValidRange(std::uint32_t base, std::size_t size) noexcept {
+    return size != 0 &&
+           static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(size) <=
+               kGuestAddressSpaceSize;
+}
+
+bool HasPermissions(GuestMemoryPermissions actual,
+                    GuestMemoryPermissions required) noexcept {
+    return (actual & required) == required;
+}
+
+void WriteU32(std::uint8_t* destination, std::uint32_t value) noexcept {
+    destination[0] = static_cast<std::uint8_t>(value & 0xffU);
+    destination[1] = static_cast<std::uint8_t>((value >> 8U) & 0xffU);
+    destination[2] = static_cast<std::uint8_t>((value >> 16U) & 0xffU);
+    destination[3] = static_cast<std::uint8_t>((value >> 24U) & 0xffU);
+}
+
+DllEntryResult SetupFailure(DllEntrySetupError error,
+                            GuestMemoryError memory_error = GuestMemoryError::None) {
+    DllEntryResult result{};
+    result.status = DllEntryStatus::SetupFailed;
+    result.setup_error = error;
+    result.memory_error = memory_error;
+    return result;
+}
+
+DllEntrySetupError PrepareDllMainCall(const PeMappedImage& image,
+                                      X86GuestMemory* memory,
+                                      const DllMainCallOptions& options,
+                                      X86CpuState* cpu,
+                                      std::uint32_t* out_stack_top,
+                                      GuestMemoryError* out_memory_error) {
+    if (out_memory_error != nullptr) {
+        *out_memory_error = GuestMemoryError::None;
+    }
+    if (memory == nullptr || cpu == nullptr || out_stack_top == nullptr ||
+        options.instruction_limit == 0 || options.return_address == 0) {
+        return DllEntrySetupError::InvalidArgument;
+    }
+
+    if (image.bytes.empty() || image.guest_base == 0) {
+        return DllEntrySetupError::InvalidImage;
+    }
+    const std::uint64_t image_end =
+        static_cast<std::uint64_t>(image.guest_base) + image.bytes.size();
+    if (image_end > kGuestAddressSpaceSize) {
+        return DllEntrySetupError::InvalidImage;
+    }
+    if (image.entry_point < image.guest_base ||
+        static_cast<std::uint64_t>(image.entry_point) >= image_end) {
+        return DllEntrySetupError::InvalidEntryPoint;
+    }
+    if (!memory->IsMapped(image.entry_point, 1U, kGuestMemoryExecute)) {
+        return DllEntrySetupError::EntryPointNotExecutable;
+    }
+
+    const std::uint64_t stack_end =
+        static_cast<std::uint64_t>(options.stack_base) + options.stack_size;
+    if (options.stack_base == 0 ||
+        options.stack_size < kMinimumStackSize ||
+        options.stack_size > kMaximumStackSize ||
+        (options.stack_base & 0x0fU) != 0 ||
+        (options.stack_size & 0x0fU) != 0 ||
+        stack_end > std::numeric_limits<std::uint32_t>::max()) {
+        return DllEntrySetupError::InvalidStack;
+    }
+
+    if (memory->IsAddressMapped(options.return_address, 1U) ||
+        (options.return_address >= options.stack_base &&
+         static_cast<std::uint64_t>(options.return_address) < stack_end)) {
+        return DllEntrySetupError::ReturnAddressMapped;
+    }
+
+    const GuestMemoryError map_error =
+        memory->MapZeroed(options.stack_base,
+                          options.stack_size,
+                          kGuestMemoryRead | kGuestMemoryWrite);
+    if (map_error != GuestMemoryError::None) {
+        if (out_memory_error != nullptr) {
+            *out_memory_error = map_error;
+        }
+        return DllEntrySetupError::StackMappingFailed;
+    }
+
+    const std::uint32_t stack_top = static_cast<std::uint32_t>(stack_end);
+    const std::uint32_t stack_pointer =
+        stack_top - static_cast<std::uint32_t>(kDllMainFrameSize);
+
+    // At DllMain entry: [ESP]=return address, then hinstDLL, reason, reserved.
+    std::uint8_t frame[kDllMainFrameSize]{};
+    WriteU32(frame, options.return_address);
+    WriteU32(frame + 4U, image.guest_base);
+    WriteU32(frame + 8U, kDllProcessAttach);
+    WriteU32(frame + 12U, 0U);
+
+    const GuestMemoryError write_error =
+        memory->WriteBytes(stack_pointer, frame, sizeof(frame));
+    if (write_error != GuestMemoryError::None) {
+        memory->UnmapRegion(options.stack_base);
+        if (out_memory_error != nullptr) {
+            *out_memory_error = write_error;
+        }
+        return DllEntrySetupError::StackWriteFailed;
+    }
+
+    *cpu = X86CpuState{};
+    cpu->eip = image.entry_point;
+    cpu->esp = stack_pointer;
+    cpu->eflags = kInitialEflags;
+    *out_stack_top = stack_top;
+    return DllEntrySetupError::None;
+}
+
+}  // namespace
+
+GuestMemoryError X86GuestMemory::MapRegion(std::uint32_t base,
+                                           const std::uint8_t* data,
+                                           std::size_t size,
+                                           GuestMemoryPermissions permissions) {
+    if (base == 0 || data == nullptr || size == 0 || permissions == 0 ||
+        (permissions & static_cast<GuestMemoryPermissions>(~kKnownPermissions)) != 0) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(base, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+
+    const std::uint64_t new_end =
+        static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(size);
+    for (const Region& region : regions_) {
+        const std::uint64_t current_begin = region.base;
+        const std::uint64_t current_end = current_begin + region.bytes.size();
+        if (static_cast<std::uint64_t>(base) < current_end &&
+            current_begin < new_end) {
+            return GuestMemoryError::Overlap;
+        }
+    }
+
+    Region region{};
+    region.base = base;
+    region.permissions = permissions;
+    region.bytes.assign(data, data + size);
+    regions_.push_back(std::move(region));
+    return GuestMemoryError::None;
+}
+
+GuestMemoryError X86GuestMemory::MapZeroed(std::uint32_t base,
+                                           std::size_t size,
+                                           GuestMemoryPermissions permissions) {
+    if (base == 0 || size == 0 || permissions == 0 ||
+        (permissions & static_cast<GuestMemoryPermissions>(~kKnownPermissions)) != 0) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(base, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+
+    const std::uint64_t new_end =
+        static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(size);
+    for (const Region& region : regions_) {
+        const std::uint64_t current_begin = region.base;
+        const std::uint64_t current_end = current_begin + region.bytes.size();
+        if (static_cast<std::uint64_t>(base) < current_end &&
+            current_begin < new_end) {
+            return GuestMemoryError::Overlap;
+        }
+    }
+
+    Region region{};
+    region.base = base;
+    region.permissions = permissions;
+    region.bytes.assign(size, 0);
+    regions_.push_back(std::move(region));
+    return GuestMemoryError::None;
+}
+
+GuestMemoryError X86GuestMemory::UnmapRegion(std::uint32_t base) {
+    const auto region = std::find_if(
+        regions_.begin(), regions_.end(),
+        [base](const Region& candidate) { return candidate.base == base; });
+    if (region == regions_.end()) {
+        return GuestMemoryError::Unmapped;
+    }
+    regions_.erase(region);
+    return GuestMemoryError::None;
+}
+
+bool X86GuestMemory::IsMapped(std::uint32_t address,
+                              std::size_t size,
+                              GuestMemoryPermissions permissions) const noexcept {
+    if (!HasValidRange(address, size) || permissions == 0 ||
+        (permissions & static_cast<GuestMemoryPermissions>(~kKnownPermissions)) != 0) {
+        return false;
+    }
+
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
+    std::uint64_t cursor = address;
+    while (cursor < requested_end) {
+        bool found_region = false;
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            if (!HasPermissions(region.permissions, permissions)) {
+                return false;
+            }
+            cursor = std::min(requested_end, region_end);
+            found_region = true;
+            break;
+        }
+        if (!found_region) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool X86GuestMemory::IsAddressMapped(std::uint32_t address,
+                                     std::size_t size) const noexcept {
+    if (!HasValidRange(address, size)) {
+        return false;
+    }
+
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
+    std::uint64_t cursor = address;
+    while (cursor < requested_end) {
+        bool found_region = false;
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            cursor = std::min(requested_end, region_end);
+            found_region = true;
+            break;
+        }
+        if (!found_region) {
+            return false;
+        }
+    }
+    return true;
+}
+
+GuestMemoryError X86GuestMemory::ReadBytes(std::uint32_t address,
+                                           std::uint8_t* destination,
+                                           std::size_t size) const noexcept {
+    if (destination == nullptr || size == 0) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(address, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+    if (!IsMapped(address, size, kGuestMemoryRead)) {
+        return IsAddressMapped(address, size)
+                   ? GuestMemoryError::PermissionDenied
+                   : GuestMemoryError::Unmapped;
+    }
+
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
+    std::uint64_t cursor = address;
+    std::size_t destination_offset = 0;
+    while (cursor < requested_end) {
+        for (const Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            const std::size_t chunk_size =
+                static_cast<std::size_t>(std::min(requested_end, region_end) - cursor);
+            const std::size_t region_offset =
+                static_cast<std::size_t>(cursor - region_begin);
+            std::memcpy(destination + destination_offset,
+                        region.bytes.data() + region_offset,
+                        chunk_size);
+            cursor += chunk_size;
+            destination_offset += chunk_size;
+            break;
+        }
+    }
+    return GuestMemoryError::None;
+}
+
+GuestMemoryError X86GuestMemory::WriteBytes(std::uint32_t address,
+                                            const std::uint8_t* source,
+                                            std::size_t size) noexcept {
+    if (source == nullptr || size == 0) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (!HasValidRange(address, size)) {
+        return GuestMemoryError::AddressOverflow;
+    }
+    if (!IsMapped(address, size, kGuestMemoryWrite)) {
+        return IsAddressMapped(address, size)
+                   ? GuestMemoryError::PermissionDenied
+                   : GuestMemoryError::Unmapped;
+    }
+
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
+    std::uint64_t cursor = address;
+    std::size_t source_offset = 0;
+    while (cursor < requested_end) {
+        for (Region& region : regions_) {
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.bytes.size();
+            if (cursor < region_begin || cursor >= region_end) {
+                continue;
+            }
+            const std::size_t chunk_size =
+                static_cast<std::size_t>(std::min(requested_end, region_end) - cursor);
+            const std::size_t region_offset =
+                static_cast<std::size_t>(cursor - region_begin);
+            std::memcpy(region.bytes.data() + region_offset,
+                        source + source_offset,
+                        chunk_size);
+            cursor += chunk_size;
+            source_offset += chunk_size;
+            break;
+        }
+    }
+    return GuestMemoryError::None;
+}
+
+DllEntryResult RunPe32DllMain(const PeMappedImage& image,
+                              X86GuestMemory* memory,
+                              X86ExecutionBackend* backend,
+                              const DllMainCallOptions& options) {
+    if (memory == nullptr || backend == nullptr) {
+        return SetupFailure(DllEntrySetupError::InvalidArgument);
+    }
+
+    X86CpuState cpu{};
+    std::uint32_t stack_top = 0;
+    GuestMemoryError memory_error = GuestMemoryError::None;
+    const DllEntrySetupError setup_error =
+        PrepareDllMainCall(image, memory, options, &cpu, &stack_top, &memory_error);
+    if (setup_error != DllEntrySetupError::None) {
+        return SetupFailure(setup_error, memory_error);
+    }
+
+    X86ExecutionOptions execution_options{};
+    execution_options.stop_address = options.return_address;
+    execution_options.instruction_limit = options.instruction_limit;
+
+    X86ExecutionResult execution{};
+    try {
+        execution = backend->Execute(&cpu, memory, execution_options);
+    } catch (...) {
+        memory->UnmapRegion(options.stack_base);
+        DllEntryResult result{};
+        result.status = DllEntryStatus::ExecutionFailed;
+        result.execution_status = X86ExecutionStatus::BackendError;
+        return result;
+    }
+
+    memory->UnmapRegion(options.stack_base);
+
+    DllEntryResult result{};
+    result.execution_status = execution.status;
+    result.instructions_executed = execution.instructions_executed;
+    result.return_value = cpu.eax;
+
+    if (execution.instructions_executed > options.instruction_limit) {
+        result.execution_status = X86ExecutionStatus::InstructionLimit;
+    }
+    if (result.execution_status != X86ExecutionStatus::StopAddressReached ||
+        cpu.eip != options.return_address ||
+        cpu.esp != stack_top) {
+        result.status = DllEntryStatus::ExecutionFailed;
+        return result;
+    }
+
+    result.status = cpu.eax != 0 ? DllEntryStatus::Accepted : DllEntryStatus::Rejected;
+    return result;
+}
+
+const char* GuestMemoryErrorName(GuestMemoryError error) noexcept {
+    switch (error) {
+        case GuestMemoryError::None: return "success";
+        case GuestMemoryError::InvalidArgument: return "invalid guest-memory argument";
+        case GuestMemoryError::AddressOverflow: return "guest-memory range exceeds 32-bit address space";
+        case GuestMemoryError::Overlap: return "guest-memory region overlaps an existing region";
+        case GuestMemoryError::Unmapped: return "guest-memory range is not mapped";
+        case GuestMemoryError::PermissionDenied: return "guest-memory access permission denied";
+    }
+    return "unknown guest-memory error";
+}
+
+const char* DllEntrySetupErrorName(DllEntrySetupError error) noexcept {
+    switch (error) {
+        case DllEntrySetupError::None: return "success";
+        case DllEntrySetupError::InvalidArgument: return "invalid DLL entry-point setup argument";
+        case DllEntrySetupError::InvalidImage: return "invalid mapped PE32 image";
+        case DllEntrySetupError::InvalidEntryPoint: return "DLL entry point is outside the guest image";
+        case DllEntrySetupError::EntryPointNotExecutable: return "DLL entry point is not executable in guest memory";
+        case DllEntrySetupError::InvalidStack: return "invalid or out-of-range guest stack";
+        case DllEntrySetupError::ReturnAddressMapped: return "guest return sentinel must be unmapped";
+        case DllEntrySetupError::StackMappingFailed: return "unable to map the guest DLL-call stack";
+        case DllEntrySetupError::StackWriteFailed: return "unable to initialize the guest DLL-call stack";
+    }
+    return "unknown DLL entry setup error";
+}
+
+const char* X86ExecutionStatusName(X86ExecutionStatus status) noexcept {
+    switch (status) {
+        case X86ExecutionStatus::StopAddressReached: return "stop address reached";
+        case X86ExecutionStatus::InstructionLimit: return "instruction limit reached";
+        case X86ExecutionStatus::MemoryFault: return "guest memory fault";
+        case X86ExecutionStatus::UnsupportedInstruction: return "unsupported x86 instruction";
+        case X86ExecutionStatus::InvalidState: return "invalid x86 CPU state";
+        case X86ExecutionStatus::BackendUnavailable: return "x86 execution backend unavailable";
+        case X86ExecutionStatus::BackendError: return "x86 execution backend error";
+    }
+    return "unknown x86 execution status";
+}
+
+}  // namespace aml_asi

@@ -18,6 +18,7 @@ LOCAL_SRC_FILES := \
     src/aml_plugin.cpp \
     src/pe_image.cpp \
     src/pe_mapper.cpp \
+    src/guest_runtime.cpp \
     external/AndroidModLoader/template_of_mod/mod/logger.cpp
 
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/include $(AML_SDK_ROOT)
