@@ -48,6 +48,13 @@ public:
     bool GetRegionInfo(std::size_t index,
                        GuestMemoryRegionInfo* out_info) const noexcept;
 
+    // Copies bytes into backend-owned storage; never exposes a host pointer.
+    // This is for emulator initialization, not a guest memory read operation.
+    bool CopyRegionBytesForBackend(std::size_t index,
+                                   std::size_t offset,
+                                   std::uint8_t* destination,
+                                   std::size_t size) const noexcept;
+
     bool IsMapped(std::uint32_t address,
                   std::size_t size,
                   GuestMemoryPermissions permissions) const noexcept;
