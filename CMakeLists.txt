@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(aml_asi_pe STATIC
     src/pe_image.cpp
     src/pe_mapper.cpp
+    src/guest_runtime.cpp
 )
 target_include_directories(aml_asi_pe PUBLIC include)
 target_compile_options(aml_asi_pe PRIVATE -Wall -Wextra -Wpedantic)
@@ -18,4 +19,9 @@ if(BUILD_TESTING)
     target_link_libraries(pe_image_tests PRIVATE aml_asi_pe)
     target_compile_options(pe_image_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME pe_image_tests COMMAND pe_image_tests)
+
+    add_executable(guest_runtime_tests tests/test_guest_runtime.cpp)
+    target_link_libraries(guest_runtime_tests PRIVATE aml_asi_pe)
+    target_compile_options(guest_runtime_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME guest_runtime_tests COMMAND guest_runtime_tests)
 endif()

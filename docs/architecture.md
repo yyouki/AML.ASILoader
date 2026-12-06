@@ -2,12 +2,12 @@
 
 ## Goal
 
-Load original Windows GTA: San Andreas ASI plugins in the Android GTA: SA process through an AML plugin. The Android plugin itself is an ARM ELF shared library; the target ASI remains a Windows PE DLL and will execute only inside a guest environment that still needs to be implemented.
+Load original Windows GTA: San Andreas ASI plugins in the Android GTA: SA process through an AML plugin. The Android plugin itself is an ARM ELF shared library; the target ASI remains a Windows PE DLL and will execute only inside a guest environment that is still under development.
 
 ## Two execution domains
 
 - **Host:** Android process, ARMv7 or ARM64, entered through AML's native plugin lifecycle.
-- **Guest:** Windows PE32/x86 address space, with x86 registers, guest memory, Windows calling conventions, imported API stubs, and a controlled execution loop.
+- **Guest:** Windows PE32/x86 address space, with x86 registers, protected guest memory, Windows calling conventions, imported API stubs, and a controlled execution loop.
 
 A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not change its format or machine code. CPU emulation alone also does not provide the Windows loader, Win32 APIs, or GTA SA PC APIs.
 
@@ -21,7 +21,9 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 6. The PE mapper allocates a bounded byte vector representing guest memory, copies headers and raw section data to their RVAs, and zero-fills virtual tails.
 7. HIGHLOW base relocations are applied when the guest base differs from the preferred base. Unsupported relocation types are rejected when relocation is needed.
 8. Import descriptors and name/ordinal thunks are enumerated. A caller-supplied resolver can write 32-bit guest thunk addresses into the IAT.
-9. No mapped code is executed and no host function pointer is written into the guest image.
+9. The runtime layer can map non-overlapping 32-bit guest-memory regions with read, write, and execute permissions. It defines the x86 register state and a backend interface with an explicit instruction budget and stop address.
+10. The DLL entry-point runner prepares the Windows x86 stdcall frame for DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr), requires an executable guest entry point, and accepts the DLL only when the backend returns to the sentinel with a nonzero EAX result and the expected post-stdcall stack pointer.
+11. No concrete CPU backend is implemented. The AML plugin does not invoke the guest runtime and still performs inspection only.
 
 ## Compatibility roadmap
 
@@ -30,7 +32,8 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 | M0 | AML plugin scaffold, pinned SDK, Android ABIs, CI | Host parser tests pass and Android libraries build |
 | M1 | PE32/x86 static parser | Valid and malformed PE fixtures are distinguished safely |
 | M2 | PE32 guest image mapper and import metadata | Tests verify mapping, HIGHLOW relocation, import enumeration, and guest-IAT binding |
-| M3 | x86 CPU backend | A controlled test DLL reaches and returns from its entry point |
+| M3a | Backend-neutral x86 runtime, guest memory permissions, DllMain call ABI | Host tests verify memory boundaries, stdcall frame, return sentinel, stack cleanup, and failure reporting |
+| M3b | Concrete x86 CPU backend | A controlled test DLL reaches and returns from its entry point under an instruction budget |
 | M4 | Minimal Win32 API layer | A test DLL can use a documented subset of kernel32 APIs |
 | M5 | GTA SA compatibility bridge | A deliberately small ASI test can call a documented game API adapter |
 | M6 | Compatibility catalog | Individual real-world ASIs are tested and limitations are recorded |
@@ -42,8 +45,9 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - The current mapper intentionally does not implement delay imports, TLS callbacks, exception registration, activation contexts, or every Windows loader behavior.
 - Plugins that patch fixed PC addresses, expect the PC executable's memory layout, use Direct3D, or depend on unavailable Windows services need additional adapters and may remain incompatible.
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
-- The mapper uses a byte vector as guest memory; it does not allocate executable host pages or cast guest addresses to host pointers.
-- The emulator backend is not vendored or linked yet. Unicorn is GPL-2.0; adopting it requires a deliberate project-wide distribution/licensing decision or a separately packaged compatible architecture. See the upstream Unicorn license at https://github.com/unicorn-engine/unicorn/blob/master/COPYING.
+- Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
+- The DllMain runner uses the Windows x86 stdcall layout. A backend must stop at the unmapped return sentinel, enforce the configured instruction budget, and report faults rather than continuing into arbitrary host memory.
+- The runtime layer does not decide how host API thunks are implemented. No emulator backend is currently selected or vendored. Unicorn is GPL-2.0; adopting it requires a deliberate project-wide distribution/licensing decision or a separately packaged compatible architecture. See the upstream Unicorn license at https://github.com/unicorn-engine/unicorn/blob/master/COPYING.
 
 ## Reference SDK
 
