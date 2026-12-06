@@ -65,6 +65,13 @@ bool EncodeWin32PageProtection(GuestMemoryPermissions permissions,
     }
 }
 
+void StoreU32LittleEndian(std::uint32_t value, std::uint8_t* output) noexcept {
+    output[0] = static_cast<std::uint8_t>(value & 0xffU);
+    output[1] = static_cast<std::uint8_t>((value >> 8U) & 0xffU);
+    output[2] = static_cast<std::uint8_t>((value >> 16U) & 0xffU);
+    output[3] = static_cast<std::uint8_t>((value >> 24U) & 0xffU);
+}
+
 bool HandleGetLastError(const GuestApiCallContext&,
                         std::uint32_t* out_return_value,
                         void* user_data) {
@@ -356,6 +363,65 @@ bool HandleVirtualProtect(const GuestApiCallContext& context,
     return true;
 }
 
+bool HandleVirtualQuery(const GuestApiCallContext& context,
+                        std::uint32_t* out_return_value,
+                        void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    std::uint32_t address = 0U;
+    std::uint32_t information_address = 0U;
+    std::uint32_t information_size = 0U;
+    if (!context.ReadArgumentU32(0U, &address) ||
+        !context.ReadArgumentU32(1U, &information_address) ||
+        !context.ReadArgumentU32(2U, &information_size)) {
+        return false;
+    }
+
+    auto* virtual_memory =
+        static_cast<Win32VirtualMemoryContext*>(user_data);
+    if (information_address == 0U ||
+        information_size < sizeof(Win32MemoryBasicInformation)) {
+        virtual_memory->SetLastError(kWin32ErrorInvalidParameter);
+        *out_return_value = 0U;
+        return true;
+    }
+
+    Win32MemoryBasicInformation information{};
+    if (!virtual_memory->Query(address, &information)) {
+        *out_return_value = 0U;
+        return true;
+    }
+
+    const std::uint32_t fields[] = {
+        information.base_address,
+        information.allocation_base,
+        information.allocation_protect,
+        information.region_size,
+        information.state,
+        information.protect,
+        information.type
+    };
+    std::uint8_t encoded_information[sizeof(Win32MemoryBasicInformation)]{};
+    for (std::size_t index = 0U; index < sizeof(fields) / sizeof(fields[0]); ++index) {
+        StoreU32LittleEndian(fields[index],
+                             encoded_information + index * sizeof(std::uint32_t));
+    }
+
+    if (context.WriteGuestMemory(information_address,
+                                 encoded_information,
+                                 sizeof(encoded_information)) != GuestMemoryError::None) {
+        virtual_memory->SetLastError(kWin32ErrorInvalidAddress);
+        *out_return_value = 0U;
+        return true;
+    }
+
+    *out_return_value =
+        static_cast<std::uint32_t>(sizeof(Win32MemoryBasicInformation));
+    return true;
+}
+
 struct ApiDefinition {
     const char* function_name;
     std::uint16_t argument_bytes;
@@ -481,7 +547,7 @@ std::uint32_t Win32VirtualMemoryContext::Allocate(
             if (map_error == GuestMemoryError::None) {
                 try {
                     allocations_.push_back(
-                        {candidate, static_cast<std::size_t>(rounded_size)});
+                        {candidate, static_cast<std::size_t>(rounded_size), protection});
                 } catch (...) {
                     memory_->UnmapRegion(candidate);
                     thread_context_->SetLastError(kWin32ErrorNotEnoughMemory);
@@ -618,6 +684,128 @@ bool Win32VirtualMemoryContext::Protect(
     return true;
 }
 
+bool Win32VirtualMemoryContext::Query(
+    std::uint32_t address,
+    Win32MemoryBasicInformation* out_information) noexcept {
+    if (memory_ == nullptr || thread_context_ == nullptr ||
+        address == 0U || out_information == nullptr) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
+        return false;
+    }
+
+    const auto allocation = std::find_if(
+        allocations_.begin(), allocations_.end(),
+        [address](const Allocation& item) {
+            const std::uint64_t begin = item.base;
+            const std::uint64_t end = begin + item.size;
+            return address >= begin && static_cast<std::uint64_t>(address) < end;
+        });
+    if (allocation == allocations_.end()) {
+        thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        return false;
+    }
+
+    const std::uint64_t allocation_begin = allocation->base;
+    const std::uint64_t allocation_end =
+        allocation_begin + allocation->size;
+
+    GuestMemoryRegionInfo containing_region{};
+    bool region_found = false;
+    for (std::size_t index = 0U; index < memory_->GetRegionCount(); ++index) {
+        GuestMemoryRegionInfo candidate{};
+        if (!memory_->GetRegionInfo(index, &candidate)) {
+            continue;
+        }
+        const std::uint64_t candidate_begin = candidate.base;
+        const std::uint64_t candidate_end =
+            candidate_begin + candidate.size;
+        if (address >= candidate_begin &&
+            static_cast<std::uint64_t>(address) < candidate_end &&
+            candidate_begin >= allocation_begin &&
+            candidate_end <= allocation_end) {
+            containing_region = candidate;
+            region_found = true;
+            break;
+        }
+    }
+    if (!region_found) {
+        thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        return false;
+    }
+
+    // VirtualQuery coalesces adjacent committed regions with identical attributes.
+    std::uint64_t region_begin = containing_region.base;
+    std::uint64_t region_end =
+        region_begin + containing_region.size;
+    const GuestMemoryPermissions permissions = containing_region.permissions;
+
+    bool expanded = true;
+    while (expanded) {
+        expanded = false;
+        for (std::size_t index = 0U; index < memory_->GetRegionCount(); ++index) {
+            GuestMemoryRegionInfo candidate{};
+            if (!memory_->GetRegionInfo(index, &candidate) ||
+                candidate.permissions != permissions ||
+                candidate.base < allocation_begin) {
+                continue;
+            }
+            const std::uint64_t candidate_begin = candidate.base;
+            const std::uint64_t candidate_end =
+                candidate_begin + candidate.size;
+            if (candidate_end == region_begin &&
+                candidate_end <= allocation_end) {
+                region_begin = candidate_begin;
+                expanded = true;
+                break;
+            }
+        }
+    }
+
+    expanded = true;
+    while (expanded) {
+        expanded = false;
+        for (std::size_t index = 0U; index < memory_->GetRegionCount(); ++index) {
+            GuestMemoryRegionInfo candidate{};
+            if (!memory_->GetRegionInfo(index, &candidate) ||
+                candidate.permissions != permissions) {
+                continue;
+            }
+            const std::uint64_t candidate_begin = candidate.base;
+            const std::uint64_t candidate_end =
+                candidate_begin + candidate.size;
+            if (candidate_begin == region_end &&
+                candidate_begin >= allocation_begin &&
+                candidate_end <= allocation_end) {
+                region_end = candidate_end;
+                expanded = true;
+                break;
+            }
+        }
+    }
+
+    std::uint32_t protection = 0U;
+    if (!EncodeWin32PageProtection(permissions, &protection) ||
+        region_begin < allocation_begin || region_end > allocation_end ||
+        region_end <= region_begin) {
+        thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        return false;
+    }
+
+    Win32MemoryBasicInformation information{};
+    information.base_address = static_cast<std::uint32_t>(region_begin);
+    information.allocation_base = allocation->base;
+    information.allocation_protect = allocation->allocation_protect;
+    information.region_size = static_cast<std::uint32_t>(
+        region_end - region_begin);
+    information.state = kWin32MemCommit;
+    information.protect = protection;
+    information.type = kWin32MemPrivate;
+    *out_information = information;
+    return true;
+}
+
 void Win32VirtualMemoryContext::SetLastError(std::uint32_t error) noexcept {
     if (thread_context_ != nullptr) {
         thread_context_->SetLastError(error);
@@ -662,6 +850,7 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         {"VirtualAlloc", kFourArguments, &HandleVirtualAlloc, virtual_memory_context},
         {"VirtualFree", kThreeArguments, &HandleVirtualFree, virtual_memory_context},
         {"VirtualProtect", kFourArguments, &HandleVirtualProtect, virtual_memory_context},
+        {"VirtualQuery", kThreeArguments, &HandleVirtualQuery, virtual_memory_context},
     };
 
     for (const ApiDefinition& api : apis) {

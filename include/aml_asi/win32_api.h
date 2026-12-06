@@ -17,6 +17,7 @@ constexpr std::uint32_t kWin32CurrentThreadPseudoHandle = 0xfffffffeU;
 constexpr std::uint32_t kWin32MemCommit = 0x00001000U;
 constexpr std::uint32_t kWin32MemReserve = 0x00002000U;
 constexpr std::uint32_t kWin32MemRelease = 0x00008000U;
+constexpr std::uint32_t kWin32MemPrivate = 0x00020000U;
 constexpr std::uint32_t kWin32PageNoAccess = 0x00000001U;
 constexpr std::uint32_t kWin32PageReadOnly = 0x00000002U;
 constexpr std::uint32_t kWin32PageReadWrite = 0x00000004U;
@@ -27,6 +28,19 @@ constexpr std::uint32_t kWin32ErrorNotEnoughMemory = 8U;
 constexpr std::uint32_t kWin32ErrorInvalidParameter = 87U;
 constexpr std::uint32_t kWin32ErrorInvalidAddress = 487U;
 constexpr std::size_t kWin32MaximumVirtualAllocationSize = 64U * 1024U * 1024U;
+
+// The 32-bit Windows x86 MEMORY_BASIC_INFORMATION layout (seven DWORD fields).
+struct Win32MemoryBasicInformation final {
+    std::uint32_t base_address = 0U;
+    std::uint32_t allocation_base = 0U;
+    std::uint32_t allocation_protect = 0U;
+    std::uint32_t region_size = 0U;
+    std::uint32_t state = 0U;
+    std::uint32_t protect = 0U;
+    std::uint32_t type = 0U;
+};
+static_assert(sizeof(Win32MemoryBasicInformation) == 28U,
+              "Win32 x86 MEMORY_BASIC_INFORMATION must be 28 bytes");
 
 // Process-scoped identity and monotonic time source for the guest environment.
 // The tick counter begins when this context is constructed, not at Android boot.
@@ -90,6 +104,11 @@ public:
                  std::uint32_t protection,
                  std::uint32_t* out_old_protection) noexcept;
 
+    // Queries committed regions owned by this guest allocation arena.
+    // Adjacent regions with equal permissions are reported as one region.
+    bool Query(std::uint32_t address,
+               Win32MemoryBasicInformation* out_information) noexcept;
+
     // Allows an API handler to report pointer-validation failures consistently.
     void SetLastError(std::uint32_t error) noexcept;
 
@@ -99,6 +118,7 @@ private:
     struct Allocation {
         std::uint32_t base = 0U;
         std::size_t size = 0U;
+        std::uint32_t allocation_protect = 0U;
     };
 
     X86GuestMemory* memory_;
@@ -134,7 +154,8 @@ struct Win32ApiRegistrationResult {
 // - GetCurrentProcess() / GetCurrentThread() pseudo-handles
 // - GetTickCount()       monotonic milliseconds since guest context creation
 // - IsDebuggerPresent() host-configured guest debugger flag
-// - VirtualAlloc() / VirtualFree() / VirtualProtect() on a bounded guest-only memory arena
+// - VirtualAlloc() / VirtualFree() / VirtualProtect() / VirtualQuery()
+ //   on a bounded guest-only memory arena
 //
 // Call with fresh, empty thunk and dispatcher objects before building the
 // thunk table. All context objects must outlive their registered handlers.
