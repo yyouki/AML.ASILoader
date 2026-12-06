@@ -92,6 +92,8 @@ enum class Win32ModuleRegistrationStatus : std::uint8_t {
 };
 
 constexpr std::size_t kWin32MaximumMappedModules = 256U;
+constexpr std::size_t kWin32MaximumMappedModuleImageSize = 256U * 1024U * 1024U;
+constexpr std::size_t kWin32MaximumExportsPerMappedModule = 16384U;
 constexpr std::size_t kWin32MaximumMappedModuleExports = 65536U;
 constexpr std::size_t kWin32MaximumModuleNameLength = 260U;
 constexpr std::size_t kWin32MaximumExportNameLength = 4096U;

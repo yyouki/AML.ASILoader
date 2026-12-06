@@ -638,6 +638,7 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
         image.info.machine != kPeMachineI386 ||
         (image.info.characteristics & kPeImageFileDll) == 0U ||
         image.info.image_size == 0U ||
+        image.info.image_size > kWin32MaximumMappedModuleImageSize ||
         image.info.headers_size == 0U ||
         image.info.headers_size > image.info.image_size ||
         image.bytes.empty() ||
@@ -658,10 +659,13 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     }
 
     const PeDataDirectory export_directory = image.info.export_directory;
-    if (!image.exports.empty() &&
-        (export_directory.rva == 0U || export_directory.size < 40U ||
-         export_directory.rva >= image.info.image_size ||
-         export_directory.size > image.info.image_size - export_directory.rva)) {
+    const bool export_directory_absent =
+        export_directory.rva == 0U && export_directory.size == 0U;
+    if ((!export_directory_absent &&
+         (export_directory.rva == 0U || export_directory.size < 40U ||
+          export_directory.rva >= image.info.image_size ||
+          export_directory.size > image.info.image_size - export_directory.rva)) ||
+        (!image.exports.empty() && export_directory_absent)) {
         return Win32ModuleRegistrationStatus::InvalidImage;
     }
 
@@ -690,7 +694,7 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     std::set<std::string> names;
     std::size_t module_name_count = 0U;
     try {
-        if (image.exports.size() > kWin32MaximumMappedModuleExports ||
+        if (image.exports.size() > kWin32MaximumExportsPerMappedModule ||
             current_export_count > kWin32MaximumMappedModuleExports -
                                       std::min(image.exports.size(),
                                                kWin32MaximumMappedModuleExports)) {
@@ -727,8 +731,9 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
             }
         }
 
-        if (current_export_count + image.exports.size() + module_name_count >
-            kWin32MaximumMappedModuleExports) {
+        if (module_name_count > kWin32MaximumExportsPerMappedModule ||
+            module_name_count > kWin32MaximumMappedModuleExports -
+                                    current_export_count - image.exports.size()) {
             return Win32ModuleRegistrationStatus::CapacityExceeded;
         }
 
