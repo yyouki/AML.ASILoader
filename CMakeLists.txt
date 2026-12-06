@@ -10,6 +10,7 @@ add_library(aml_asi_pe STATIC
     src/pe_mapper.cpp
     src/guest_api.cpp
     src/guest_api_dispatch.cpp
+    src/win32_api.cpp
     src/guest_runtime.cpp
 )
 target_include_directories(aml_asi_pe PUBLIC include)
@@ -31,6 +32,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_api_dispatch_tests PRIVATE aml_asi_pe)
     target_compile_options(guest_api_dispatch_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME guest_api_dispatch_tests COMMAND guest_api_dispatch_tests)
+
+    add_executable(win32_api_tests tests/test_win32_api.cpp)
+    target_link_libraries(win32_api_tests PRIVATE aml_asi_pe)
+    target_compile_options(win32_api_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME win32_api_tests COMMAND win32_api_tests)
 
     add_executable(guest_runtime_tests tests/test_guest_runtime.cpp)
     target_link_libraries(guest_runtime_tests PRIVATE aml_asi_pe)
