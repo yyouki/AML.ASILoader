@@ -45,21 +45,6 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
     CHECK(thunk_table.GetThunkCount() == 4U);
     CHECK(dispatcher.GetHandlerCount() == 4U);
 
-    const char* expected_names[] = {
-        "GetLastError", "SetLastError", "lstrlenA", "lstrlenW"
-    };
-    const std::uint16_t expected_argument_bytes[] = {0U, 4U, 4U, 4U};
-    for (std::size_t index = 0U; index < 4U; ++index) {
-        aml_asi::GuestApiThunkInfo info{};
-        CHECK(thunk_table.GetThunkInfo(index, &info));
-        CHECK(info.by_ordinal == false);
-        CHECK(std::string(info.library_name) == "kernel32.dll");
-        CHECK(std::string(info.function_name) == expected_names[index]);
-        CHECK(info.calling_convention ==
-              aml_asi::GuestApiCallingConvention::Stdcall);
-        CHECK(info.argument_bytes == expected_argument_bytes[index]);
-    }
-
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kThunkBase = 0x71000000U;
     constexpr std::uint32_t kReturnAddress = 0x00401000U;
@@ -79,6 +64,21 @@ bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
 
     CHECK(thunk_table.Build(&memory, kThunkBase) ==
           aml_asi::GuestApiThunkError::None);
+    const char* expected_names[] = {
+        "GetLastError", "SetLastError", "lstrlenA", "lstrlenW"
+    };
+    const std::uint16_t expected_argument_bytes[] = {0U, 4U, 4U, 4U};
+    for (std::size_t index = 0U; index < 4U; ++index) {
+        aml_asi::GuestApiThunkInfo info{};
+        CHECK(thunk_table.GetThunkInfo(index, &info));
+        CHECK(info.by_ordinal == false);
+        CHECK(std::string(info.library_name) == "kernel32.dll");
+        CHECK(std::string(info.function_name) == expected_names[index]);
+        CHECK(info.calling_convention ==
+              aml_asi::GuestApiCallingConvention::Stdcall);
+        CHECK(info.argument_bytes == expected_argument_bytes[index]);
+    }
+
     CHECK(MapReturnAddress(&memory, kReturnAddress));
     CHECK(memory.MapRegion(kStackBase,
                            stack_bytes,
