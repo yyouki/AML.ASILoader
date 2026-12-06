@@ -38,6 +38,7 @@ struct GuestApiDispatchResult {
 // pointers into the emulated address space.
 class GuestApiCallContext final {
 public:
+    // The returned reference is valid only for the duration of the handler call.
     const GuestApiThunkInfo& GetThunkInfo() const noexcept;
     std::uint32_t GetArgumentBase() const noexcept;
     std::uint16_t GetArgumentByteCount() const noexcept;

@@ -40,6 +40,23 @@ std::string NormalizeLibraryName(const char* library_name) {
     return normalized;
 }
 
+bool MatchesNormalizedLibraryName(const std::string& normalized_name,
+                                  const char* library_name) noexcept {
+    if (library_name == nullptr) {
+        return false;
+    }
+    std::size_t index = 0U;
+    for (const unsigned char* cursor =
+             reinterpret_cast<const unsigned char*>(library_name);
+         *cursor != '\\0'; ++cursor, ++index) {
+        if (index >= normalized_name.size() ||
+            normalized_name[index] != ToLowerAscii(*cursor)) {
+            return false;
+        }
+    }
+    return index == normalized_name.size();
+}
+
 bool IsValidConvention(GuestApiCallingConvention convention) noexcept {
     return convention == GuestApiCallingConvention::Cdecl ||
            convention == GuestApiCallingConvention::Stdcall;
@@ -261,7 +278,9 @@ GuestApiDispatchResult GuestApiDispatcher::DispatchSoftwareInterrupt(
     const std::uint32_t thunk_address = eip_after_trap - 2U;
     GuestApiThunkInfo thunk_info{};
     if (!thunk_table->ResolveTrap(eip_after_trap, &thunk_info) ||
-        thunk_info.guest_address != thunk_address) {
+        thunk_info.guest_address != thunk_address ||
+        thunk_info.library_name == nullptr ||
+        (!thunk_info.by_ordinal && thunk_info.function_name == nullptr)) {
         return DispatchFailure(GuestApiDispatchStatus::UnknownThunk);
     }
 
@@ -311,8 +330,8 @@ GuestApiDispatchResult GuestApiDispatcher::DispatchSoftwareInterrupt(
 
     const Entry* matched_entry = nullptr;
     for (const Entry& entry : entries_) {
-        if (entry.normalized_library_name !=
-                NormalizeLibraryName(thunk_info.library_name) ||
+        if (!MatchesNormalizedLibraryName(entry.normalized_library_name,
+                                          thunk_info.library_name) ||
             entry.by_ordinal != thunk_info.by_ordinal ||
             entry.calling_convention != thunk_info.calling_convention ||
             entry.argument_bytes != thunk_info.argument_bytes) {
