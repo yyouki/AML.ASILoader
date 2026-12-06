@@ -77,8 +77,6 @@ private:
     std::uint32_t thread_id_;
 };
 
-// A bounded virtual address arena backed only by X86GuestMemory. It never
-// allocates or changes protection on native Android process memory.
 // Provides a deliberately narrow module view for the guest API layer.
 // The only exposed module is the compatibility kernel32 thunk table.
 class Win32ModuleContext final {
@@ -107,6 +105,8 @@ private:
     Win32ThreadContext* thread_context_;
 };
 
+// A bounded virtual address arena backed only by X86GuestMemory. It never
+// allocates or changes protection on native Android process memory.
 class Win32VirtualMemoryContext final {
 public:
     Win32VirtualMemoryContext(X86GuestMemory* memory,

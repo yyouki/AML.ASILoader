@@ -257,6 +257,18 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
               &thunk_table, &dispatcher, &thread_context, nullptr,
               &virtual_memory_context, &module_context).status ==
           aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
+    CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
+              &thunk_table, &dispatcher, &thread_context, &process_context,
+              &virtual_memory_context, nullptr).status ==
+          aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
+
+    aml_asi::Win32ThreadContext other_thread_context;
+    aml_asi::Win32ModuleContext mismatched_module_context(
+        &thunk_table, &other_thread_context);
+    CHECK(aml_asi::RegisterWin32Kernel32BaseApis(
+              &thunk_table, &dispatcher, &thread_context, &process_context,
+              &virtual_memory_context, &mismatched_module_context).status ==
+          aml_asi::Win32ApiRegistrationStatus::InvalidArgument);
 
     CHECK(thunk_table.AddByName(
               "kernel32.dll", "Existing",
