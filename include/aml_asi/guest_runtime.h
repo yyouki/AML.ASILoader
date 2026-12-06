@@ -17,6 +17,7 @@ constexpr GuestMemoryPermissions kGuestMemoryExecute = 1U << 2U;
 enum class GuestMemoryError : std::uint8_t {
     None = 0,
     InvalidArgument,
+    InvalidImage,
     AddressOverflow,
     Overlap,
     Unmapped,
@@ -58,6 +59,12 @@ private:
 
     std::vector<Region> regions_;
 };
+
+// Maps the PE headers and section data into guest memory using the section's
+// IMAGE_SCN_MEM_READ/WRITE/EXECUTE flags. Existing mappings are rolled back
+// if any part of the image cannot be mapped.
+GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
+                                             X86GuestMemory* memory);
 
 struct X86CpuState {
     std::uint32_t eax = 0;

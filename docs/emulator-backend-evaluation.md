@@ -13,13 +13,13 @@ The CPU core is only one component. The project still needs a PE loader lifecycl
 
 ## Candidates
 
-### Unicorn Engine 2 — strongest technical fit, license review required
+### Unicorn Engine 2 — closest CPU-core fit, GPLv2
 
-The upstream project describes Unicorn as a multi-architecture CPU emulator with x86 16/32/64-bit support, Android support, and a C API. Its NDK build guide explicitly lists both `armeabi-v7a` and `arm64-v8a`.
+Unicorn provides x86 16/32/64 execution modes and a C API. Its NDK build documentation explicitly lists both `armeabi-v7a` and `arm64-v8a`, which matches the host ABI requirement for this project.
 
-The upstream README states that Unicorn is distributed under GPLv2. This repository currently has no top-level LICENSE file, so the project must not vendor, statically link, or distribute a combined build with Unicorn until the project owner has selected and documented a compatible licensing approach.
+The official Unicorn COPYING file is GNU GPL version 2. This repository currently has no top-level LICENSE file. A combined distributed plugin that links Unicorn must not be treated as license-neutral; the project owner must decide whether to adopt a compatible GPLv2 distribution model before bundling or distributing it.
 
-**Assessment:** technically preferred candidate for M3b, subject to the licensing decision. No Unicorn source or binaries are included by this change.
+**Assessment:** technically the closest fit for the current PE32/I386 guest target. Do not vendor or link it until the project's licensing choice is documented.
 
 References:
 
@@ -27,45 +27,64 @@ References:
 - https://github.com/unicorn-engine/unicorn/blob/master/docs/COMPILE.md
 - https://github.com/unicorn-engine/unicorn/blob/master/COPYING
 
-### FEX / FEXCore — not a dual-ABI Android solution
+### FEXCore — MIT, but wrong guest/host architecture pair
 
-The FEX project FAQ says the full Linux user-mode emulator does not target Android. It notes that FEXCore may be built as a library for Android AArch64, but still carries Linux-environment assumptions in its surrounding execution model. That does not provide an ARMv7 backend for this project's two-ABI requirement.
+FEXCore is an MIT-licensed x86 emulation core. Its upstream README currently describes the core as an x86-64 userspace emulator targeting AArch64, specifically ARMv8.1 or newer. That does not match this project's PE32/I386 guest and does not supply an ARMv7 host implementation.
 
-**Assessment:** not selected as the common backend for ARMv7 and ARM64.
+**Assessment:** licensing is permissive, but the current core's architecture target does not satisfy the two-ABI PE32 requirement.
 
-Reference: https://wiki.fex-emu.com/index.php/FAQ
+References:
 
-### Box86 — wrong guest operating-system contract
+- https://github.com/FEX-Emu/FEX
+- https://github.com/FEX-Emu/FEX/blob/main/LICENSE
+- https://github.com/FEX-Emu/FEX/blob/main/FEXCore/Readme.md
 
-Box86 is a Linux user-space x86 emulator. Its documentation expects a 32-bit host userspace and explains that ARM64 use requires a 32-bit subsystem. That is a different problem from loading a Windows PE DLL and implementing its Win32 imports inside an Android app process.
+### Box86 — MIT, but Linux ELF rather than Windows PE
 
-**Assessment:** not suitable as the direct PE32/Win32 guest backend.
+Box86 is an MIT-licensed Linux userspace x86 emulator. Its documentation says it targets x86 Linux programs and requires a 32-bit ARM userspace; ARM64 systems need a 32-bit subsystem for Box86. It does not provide the Windows PE loader or Win32 API environment needed by ASI DLLs.
 
-Reference: https://github.com/ptitSeb/box86
+**Assessment:** useful in Linux compatibility stacks, not a direct PE32/Win32 backend for an AML plugin.
 
-### libx86emu — instruction coverage too limited for the target
+References:
+
+- https://github.com/ptitSeb/box86
+- https://github.com/ptitSeb/box86/blob/master/LICENSE
+- https://github.com/ptitSeb/box86/blob/master/docs/README.md
+
+### Boxedwine — Windows x86 stack, GPLv2 and large integration surface
+
+Boxedwine aims to run 32-bit Windows programs by combining Wine with emulated CPU and Linux-kernel facilities. Its repository specifies GPLv2 and describes multi-platform support, but it is a full compatibility stack rather than a small CPU core intended to be embedded in an Android game process.
+
+**Assessment:** relevant as a reference for how a full Windows-on-non-Windows stack is assembled, but it is not a low-friction AML library and carries GPLv2 considerations.
+
+Reference: https://github.com/danoon2/Boxedwine
+
+### libx86emu — narrow instruction coverage
 
 libx86emu describes itself as a deliberately incomplete emulator aimed at typical firmware blobs. Its README says FPU, MMX, and other instruction-set extensions are not implemented. That is too narrow to promise compatibility with a broad range of Windows ASI plugins.
 
-**Assessment:** useful as a small firmware-oriented emulator, but not selected for general ASI compatibility.
+**Assessment:** useful for firmware-oriented tasks, not selected for general ASI compatibility.
 
 Reference: https://github.com/wfeldt/libx86emu
 
-### QEMU TCG — capable but larger integration surface
+### QEMU TCG — capable but large integration surface
 
-QEMU TCG supports x86/i386 and x86_64 guest CPU emulation across supported hosts. It is a viable alternative if direct low-level emulator integration becomes necessary, but integrating the larger QEMU codebase and its execution environment is a heavier route than the focused Unicorn API.
+QEMU TCG supports x86/i386 and x86_64 guest CPU emulation across supported hosts. It is a viable alternative if direct low-level emulator integration becomes necessary, but integrating the larger QEMU codebase and its execution environment is heavier than a focused CPU-core API.
 
 **Assessment:** fallback research candidate, not the first integration target.
 
-Reference: https://www.qemu.org/docs/master/about/emulation.html
+References:
+
+- https://www.qemu.org/docs/master/about/emulation.html
+- https://qemu-project.gitlab.io/qemu/about/build-platforms.html
 
 ## Decision and next steps
 
 1. Keep the CPU backend interface independent of a vendor.
-2. Prefer Unicorn Engine 2 for a first M3b prototype because it has explicit x86-32 and Android ARMv7/ARM64 support.
-3. Before adding it, decide the top-level project license and check the exact pinned Unicorn revision's license and notices.
-4. Implement the adapter behind a build option. Keep it disabled unless the dependency is explicitly supplied.
-5. Add adapter tests for register round-trips, guest code execution, memory protection, stop-address handling, instruction budgets, and faults on both Android ABIs.
-6. Only after those tests pass should the runtime be connected to PE mapping. Win32 API thunks and the GTA SA bridge remain separate milestones.
+2. Treat Unicorn Engine 2 as the most direct M3b candidate only if the project accepts a GPLv2-compatible distribution model.
+3. Do not use FEXCore as the shared implementation for both ABIs: its documented core target is x86-64 guest on AArch64 host, not PE32/I386 on ARMv7 and ARM64.
+4. Do not use Box86 as a drop-in PE DLL engine; it targets Linux x86 userspace and requires the relevant 32-bit Linux userspace.
+5. Keep the emulator dependency out of the plugin until the exact dependency version, build process, notices, and project license have been decided.
+6. Once a backend is selected, implement it behind the existing `X86ExecutionBackend` interface and test register round-trips, PE guest execution, section memory protection, stop-address handling, instruction budgets, and guest faults on both Android ABIs.
 
 A CPU backend alone does not make arbitrary PC ASIs compatible. Plugins that expect Windows APIs, fixed PC executable addresses, DirectX/RenderWare, TLS, or other loader behavior still need separate adapters.
