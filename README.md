@@ -8,11 +8,13 @@ The project goal is to run Windows PE32/x86 ASI binaries on GTA: San Andreas And
 
 The AML plugin scans the app-specific ASI/ directory and safely inspects PE32/x86 DLL candidates. The PE32 mapper copies image headers and sections into a bounded 32-bit guest buffer, applies supported HIGHLOW base relocations, and enumerates imports. A bounded guest API registry can bind name- or ordinal-based imports to configured 32-bit guest thunk addresses. Module names are compared case-insensitively and export names case-sensitively; conflicting duplicate registrations and unregistered imports are rejected.
 
+The guest API thunk table can generate fixed-size x86 stubs using the private `INT 0xF1` trap convention. It maps the code read/execute-only, uses `UD2` guard padding to prevent accidental fall-through, records each thunk's import identity and calling-convention cleanup, resolves trap addresses, and binds PE imports to generated guest addresses. This establishes the guest-side entry points only; an x86 backend must intercept the trap and a separate Win32 layer must implement the function semantics.
+
 The backend-neutral x86 runtime maps PE headers as read-only guest memory and maps each PE section using its `IMAGE_SCN_MEM_READ`, `IMAGE_SCN_MEM_WRITE`, and `IMAGE_SCN_MEM_EXECUTE` flags. Partial mappings are rolled back if an invalid or overlapping section is encountered. The guest-memory API exposes region metadata without leaking host pointers, provides an instruction-fetch method that enforces execute permission and caps fetches at the x86 15-byte instruction maximum, can copy bounded region snapshots into backend-owned buffers for emulator initialization, and can write backend-side changes back only into regions with guest write permission. Its 4 KiB page-map planner reports the union of permissions for each emulator page and flags pages that require exact per-access validation because they contain holes or mixed permissions.
 
 The runtime also defines x86 CPU register state, an instruction-budgeted execution interface, and the Windows x86 stdcall call frame for `DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr)`. Host tests use a recording backend to verify the ABI and runtime boundaries; this is not an x86 emulator.
 
-The guest API registry is only an import-to-guest-address catalogue. It does not implement kernel32/user32 functions, generate executable thunks, call native Android APIs, or emulate Win32 behavior. The project still does not execute Windows machine code in production. No concrete x86 CPU backend, Win32 API implementation, or GTA SA PC API bridge is integrated. The AML plugin continues to inspect candidates only.
+The thunk table is not connected to the AML plugin's scan path. No concrete x86 CPU backend, Win32 API implementation, or GTA SA PC API bridge is integrated. The plugin does not execute Windows machine code and continues to inspect candidates only.
 
 See docs/architecture.md for the compatibility boundary and staged plan. See docs/emulator-backend-evaluation.md for the x86 engine review.
 
@@ -60,7 +62,8 @@ For host-side tests:
 - Host plugin ABIs: Android armeabi-v7a and arm64-v8a.
 - Base relocation support: IMAGE_REL_BASED_ABSOLUTE and IMAGE_REL_BASED_HIGHLOW.
 - PE headers are read-only in guest memory; section read/write/execute permissions are derived from PE section characteristics.
-- Imports can be enumerated and bound to explicitly registered 32-bit guest addresses; no Win32 API implementation is included yet.
+- Imports can be enumerated and bound to registered 32-bit guest addresses or generated trap thunks; Win32 API function semantics are not implemented yet.
+- The guest API thunk ABI is a custom `INT 0xF1` trap followed by a cdecl `RET` or stdcall `RET imm16`. The execution backend must implement trap interception.
 - The guest runtime is an execution contract only. It provides no CPU emulator or instruction decoder.
 - PE32+ / x86-64, delay imports, TLS callbacks, exception/unwind registration, activation contexts, and other advanced loader behaviors are not implemented.
 - A valid PE file is not necessarily a compatible GTA plugin. Game-specific addresses, calling conventions, hooks, DirectX/RenderWare assumptions, and plugin dependencies require separate compatibility work.

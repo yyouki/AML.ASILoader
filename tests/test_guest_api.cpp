@@ -1,4 +1,5 @@
 #include "aml_asi/guest_api.h"
+#include "aml_asi/guest_runtime.h"
 
 #include <cstdint>
 #include <iostream>
@@ -21,6 +22,15 @@ std::uint32_t ReadU32(const std::vector<std::uint8_t>& bytes,
            (static_cast<std::uint32_t>(bytes[offset + 1U]) << 8U) |
            (static_cast<std::uint32_t>(bytes[offset + 2U]) << 16U) |
            (static_cast<std::uint32_t>(bytes[offset + 3U]) << 24U);
+}
+
+void WriteU32(std::vector<std::uint8_t>* bytes,
+              std::size_t offset,
+              std::uint32_t value) {
+    for (std::size_t index = 0U; index < 4U; ++index) {
+        (*bytes)[offset + index] =
+            static_cast<std::uint8_t>((value >> (index * 8U)) & 0xffU);
+    }
 }
 
 bool TestNameResolutionUsesWindowsModuleCaseRules() {
@@ -101,35 +111,213 @@ bool TestImportBindingUsesGuestOnlyAddresses() {
     return true;
 }
 
-bool TestImportBindingRejectsUnknownSymbols() {
-    aml_asi::GuestApiRegistry registry;
-    aml_asi::PeMappedImage image{};
-    image.bytes.assign(4U, 0U);
-    image.imports.push_back({"kernel32.dll", "UnknownApi", 0U, 0U, false});
+bool TestThunkTableBuildsCdeclAndStdcallStubs() {
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName("KERNEL32.dll", "GetTickCount",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.AddByOrdinal("user32.dll", 17U,
+                             aml_asi::GuestApiCallingConvention::Stdcall, 8U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.GetThunkCount() == 2U);
 
-    CHECK(aml_asi::BindPe32Imports(
-              &image, &aml_asi::GuestApiRegistry::ResolveCallback, &registry) ==
-          aml_asi::PeMapError::ImportResolutionFailed);
-    CHECK(ReadU32(image.bytes, 0U) == 0U);
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kThunkBase = 0x71000000U;
+    CHECK(table.Build(&memory, kThunkBase) == aml_asi::GuestApiThunkError::None);
+    CHECK(table.IsBuilt());
+    CHECK(table.GetGuestBase() == kThunkBase);
+    CHECK(table.GetMappedSize() == aml_asi::kGuestMemoryPageSize);
+
+    aml_asi::GuestMemoryRegionInfo region{};
+    CHECK(memory.GetRegionInfo(0U, &region));
+    CHECK(region.base == kThunkBase);
+    CHECK(region.size == aml_asi::kGuestMemoryPageSize);
+    CHECK(region.permissions ==
+          (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
+    CHECK(!memory.IsMapped(kThunkBase, 1U, aml_asi::kGuestMemoryWrite));
+
+    std::vector<std::uint8_t> bytes(16U, 0U);
+    CHECK(memory.ReadBytes(kThunkBase, bytes.data(), bytes.size()) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(bytes[0] == 0xcdU && bytes[1] == aml_asi::kGuestApiTrapVector);
+    CHECK(bytes[2] == 0xc3U);
+    CHECK(bytes[3] == 0x0fU && bytes[4] == 0x0bU);
+    CHECK(bytes[8] == 0xcdU && bytes[9] == aml_asi::kGuestApiTrapVector);
+    CHECK(bytes[10] == 0xc2U && bytes[11] == 8U && bytes[12] == 0U);
+    CHECK(bytes[13] == 0x0fU && bytes[14] == 0x0bU);
+
+    aml_asi::GuestApiThunkInfo info{};
+    CHECK(table.ResolveTrap(kThunkBase + 2U, &info));
+    CHECK(info.guest_address == kThunkBase);
+    CHECK(std::string(info.library_name) == "KERNEL32.dll");
+    CHECK(std::string(info.function_name) == "GetTickCount");
+    CHECK(info.calling_convention == aml_asi::GuestApiCallingConvention::Cdecl);
+    CHECK(info.argument_bytes == 0U);
+    CHECK(!info.by_ordinal);
+
+    CHECK(table.ResolveTrap(kThunkBase + 10U, &info));
+    CHECK(info.guest_address == kThunkBase + 8U);
+    CHECK(info.by_ordinal && info.ordinal == 17U);
+    CHECK(info.calling_convention == aml_asi::GuestApiCallingConvention::Stdcall);
+    CHECK(info.argument_bytes == 8U);
+    CHECK(!table.ResolveTrap(kThunkBase + 3U, &info));
+    CHECK(!table.ResolveTrap(kThunkBase + 18U, &info));
+    CHECK(!table.ResolveTrap(kThunkBase + 2U, nullptr));
+
+    std::uint8_t byte = 0xccU;
+    CHECK(memory.WriteBytes(kThunkBase, &byte, 1U) ==
+          aml_asi::GuestMemoryError::PermissionDenied);
+    CHECK(table.AddByName("kernel32.dll", "Late",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::AlreadyBuilt);
+    CHECK(table.Build(&memory, kThunkBase) ==
+          aml_asi::GuestApiThunkError::AlreadyBuilt);
+
+    CHECK(table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    CHECK(!memory.IsAddressMapped(kThunkBase, 1U));
+    CHECK(!table.IsBuilt());
+    CHECK(table.GetMappedSize() == 0U);
     return true;
 }
 
-bool TestCapacityLimitAndClear() {
-    aml_asi::GuestApiRegistry registry;
-    for (std::size_t index = 0U;
-         index < aml_asi::kMaximumGuestApiEntries;
-         ++index) {
-        const std::string function_name = "Api" + std::to_string(index);
-        CHECK(registry.RegisterByName("kernel32.dll", function_name.c_str(),
-                                      0x70000001U + static_cast<std::uint32_t>(index)) ==
-              aml_asi::GuestApiRegistryError::None);
+bool TestThunkTableBindsPeImportsToGeneratedStubs() {
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName("KERNEL32.dll", "GetTickCount",
+                          aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.AddByOrdinal("KERNEL32.dll", 23U,
+                             aml_asi::GuestApiCallingConvention::Cdecl, 4U) ==
+          aml_asi::GuestApiThunkError::None);
+
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kThunkBase = 0x72000000U;
+    CHECK(table.Build(&memory, kThunkBase) == aml_asi::GuestApiThunkError::None);
+
+    aml_asi::PeMappedImage image{};
+    image.bytes.assign(8U, 0U);
+    image.imports.push_back({"kernel32.DLL", "GetTickCount", 0U, 0U, false});
+    image.imports.push_back({"KERNEL32.dll", "", 23U, 4U, true});
+    CHECK(table.BindImports(&image) == aml_asi::PeMapError::None);
+    CHECK(ReadU32(image.bytes, 0U) == kThunkBase);
+    CHECK(ReadU32(image.bytes, 4U) == kThunkBase + 8U);
+
+    CHECK(table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
+bool TestThunkTableBindingIsAtomic() {
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName("KERNEL32.dll", "GetTickCount",
+                          aml_asi::GuestApiCallingConvention::Stdcall) ==
+          aml_asi::GuestApiThunkError::None);
+
+    aml_asi::X86GuestMemory memory;
+    CHECK(table.Build(&memory, 0x72500000U) == aml_asi::GuestApiThunkError::None);
+
+    aml_asi::PeMappedImage image{};
+    image.bytes.assign(8U, 0U);
+    WriteU32(&image.bytes, 0U, 0x11223344U);
+    WriteU32(&image.bytes, 4U, 0x55667788U);
+    image.imports.push_back({"kernel32.dll", "GetTickCount", 0U, 0U, false});
+    image.imports.push_back({"kernel32.dll", "MissingApi", 0U, 4U, false});
+
+    CHECK(table.BindImports(&image) == aml_asi::PeMapError::ImportResolutionFailed);
+    CHECK(ReadU32(image.bytes, 0U) == 0x11223344U);
+    CHECK(ReadU32(image.bytes, 4U) == 0x55667788U);
+    CHECK(table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
+bool TestThunkTableValidatesMetadataAndCapacity() {
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName(nullptr, "Api",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::InvalidLibraryName);
+    CHECK(table.AddByName("kernel32.dll", "",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::InvalidFunctionName);
+    CHECK(table.AddByName("../kernel32.dll", "Api",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::InvalidLibraryName);
+    CHECK(table.AddByName("kernel32.dll", "Api",
+                          static_cast<aml_asi::GuestApiCallingConvention>(99U)) ==
+          aml_asi::GuestApiThunkError::InvalidCallingConvention);
+    CHECK(table.AddByName("kernel32.dll", "Api",
+                          aml_asi::GuestApiCallingConvention::Cdecl, 2U) ==
+          aml_asi::GuestApiThunkError::InvalidArgumentByteCount);
+
+    CHECK(table.AddByName("kernel32.dll", "Api",
+                          aml_asi::GuestApiCallingConvention::Cdecl, 4U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.AddByName("KERNEL32.DLL", "Api",
+                          aml_asi::GuestApiCallingConvention::Cdecl, 4U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.AddByName("kernel32.dll", "Api",
+                          aml_asi::GuestApiCallingConvention::Stdcall, 4U) ==
+          aml_asi::GuestApiThunkError::DuplicateSymbol);
+    CHECK(table.GetThunkCount() == 1U);
+
+    for (std::size_t index = 1U; index < aml_asi::kMaximumGuestApiEntries; ++index) {
+        const std::string function = "Api" + std::to_string(index);
+        CHECK(table.AddByName("kernel32.dll", function.c_str(),
+                              aml_asi::GuestApiCallingConvention::Cdecl) ==
+              aml_asi::GuestApiThunkError::None);
+    }
+    CHECK(table.GetThunkCount() == aml_asi::kMaximumGuestApiEntries);
+    CHECK(table.AddByName("kernel32.dll", "Overflow",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::CapacityExceeded);
+    return true;
+}
+
+bool TestThunkTableRejectsInvalidBaseAndMappingConflicts() {
+    aml_asi::GuestApiThunkTable empty_table;
+    aml_asi::X86GuestMemory memory;
+    CHECK(empty_table.Build(&memory, 0x73000000U) ==
+          aml_asi::GuestApiThunkError::InvalidArgument);
+
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName("kernel32.dll", "Api",
+                          aml_asi::GuestApiCallingConvention::Cdecl) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.Build(&memory, 0U) ==
+          aml_asi::GuestApiThunkError::InvalidGuestBase);
+    CHECK(table.Build(&memory, 0x73000001U) ==
+          aml_asi::GuestApiThunkError::InvalidGuestBase);
+
+    constexpr std::uint32_t kOccupiedBase = 0x73000000U;
+    const std::uint8_t occupied = 0U;
+    CHECK(memory.MapRegion(kOccupiedBase, &occupied, 1U,
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    aml_asi::GuestMemoryError memory_error = aml_asi::GuestMemoryError::None;
+    CHECK(table.Build(&memory, kOccupiedBase, &memory_error) ==
+          aml_asi::GuestApiThunkError::MemoryMappingFailed);
+    CHECK(memory_error == aml_asi::GuestMemoryError::Overlap);
+    return true;
+}
+
+bool TestThunkTableRejectsGuestAddressOverflow() {
+    aml_asi::GuestApiThunkTable table;
+    for (std::size_t index = 0U; index < 513U; ++index) {
+        const std::string function = "Api" + std::to_string(index);
+        CHECK(table.AddByName("kernel32.dll", function.c_str(),
+                              aml_asi::GuestApiCallingConvention::Cdecl) ==
+              aml_asi::GuestApiThunkError::None);
     }
 
-    CHECK(registry.GetEntryCount() == aml_asi::kMaximumGuestApiEntries);
-    CHECK(registry.RegisterByName("kernel32.dll", "OneMore", 0x71000000U) ==
-          aml_asi::GuestApiRegistryError::CapacityExceeded);
-    registry.Clear();
-    CHECK(registry.GetEntryCount() == 0U);
+    aml_asi::X86GuestMemory memory;
+    CHECK(table.Build(&memory, 0xfffff000U) ==
+          aml_asi::GuestApiThunkError::AddressOverflow);
+    CHECK(!table.IsBuilt());
+    return true;
+}
+
+bool TestThunkTableUnmapValidation() {
+    aml_asi::GuestApiThunkTable table;
+    aml_asi::X86GuestMemory memory;
+    CHECK(table.Unmap(&memory) == aml_asi::GuestApiThunkError::NotBuilt);
+    CHECK(table.Unmap(nullptr) == aml_asi::GuestApiThunkError::InvalidArgument);
     return true;
 }
 
@@ -151,13 +339,18 @@ int main() {
         TestOrdinalResolutionAndAliases() &&
         TestRegistrationValidationAndDuplicateProtection() &&
         TestImportBindingUsesGuestOnlyAddresses() &&
-        TestImportBindingRejectsUnknownSymbols() &&
-        TestCapacityLimitAndClear() &&
+        TestThunkTableBuildsCdeclAndStdcallStubs() &&
+        TestThunkTableBindsPeImportsToGeneratedStubs() &&
+        TestThunkTableBindingIsAtomic() &&
+        TestThunkTableValidatesMetadataAndCapacity() &&
+        TestThunkTableRejectsInvalidBaseAndMappingConflicts() &&
+        TestThunkTableRejectsGuestAddressOverflow() &&
+        TestThunkTableUnmapValidation() &&
         TestCallbackRejectsMissingRegistryAndOutput();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All guest API registry tests passed (7 cases).\n";
+    std::cout << "All guest API registry/thunk tests passed (12 cases).\n";
     return 0;
 }
