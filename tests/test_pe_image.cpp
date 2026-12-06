@@ -152,7 +152,7 @@ std::vector<std::uint8_t> MakePeWithExports() {
     // IMAGE_EXPORT_DIRECTORY at RVA 0x2100 (file offset 0x500).
     WriteU32(&image, kOptionalHeader + 96, 0x2100);
     WriteU32(&image, kOptionalHeader + 100, 0x100);
-    WriteU32(&image, 0x50c, 0x21a0); // DLL name RVA.
+    WriteU32(&image, 0x50c, 0x21e0); // DLL name RVA.
     WriteU32(&image, 0x510, 10);     // Base ordinal.
     WriteU32(&image, 0x514, 3);      // NumberOfFunctions.
     WriteU32(&image, 0x518, 4);      // NumberOfNames (aliases may exceed function count).
@@ -177,7 +177,7 @@ std::vector<std::uint8_t> MakePeWithExports() {
 
     const char forwarder[] = "KERNEL32.Sleep";
     for (std::size_t i = 0; i < sizeof(forwarder); ++i) {
-        image[0x560 + i] = static_cast<std::uint8_t>(forwarder[i]);
+        image[0x580 + i] = static_cast<std::uint8_t>(forwarder[i]);
     }
     const char first_name[] = "SampleExport";
     for (std::size_t i = 0; i < sizeof(first_name); ++i) {
