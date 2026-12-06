@@ -248,6 +248,7 @@ PeMapError ReadExports(PeMappedImage* image) {
     if (function_count > kMaximumExports || name_count > kMaximumExports) {
         return PeMapError::TooManyExports;
     }
+    // Multiple exported names may alias the same EAT slot.
     if (function_count != 0 &&
         static_cast<std::uint64_t>(ordinal_base) + function_count - 1U >
             std::numeric_limits<std::uint32_t>::max()) {

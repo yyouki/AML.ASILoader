@@ -165,7 +165,7 @@ std::vector<std::uint8_t> MakePeWithExports() {
     WriteU32(&image, 0x544, 0x2180);
     WriteU32(&image, 0x548, 0x1010);
 
-    // Two names refer to the first two EAT entries.
+    // Four names refer to three EAT entries; the first entry has aliases.
     WriteU32(&image, 0x550, 0x21a0);
     WriteU32(&image, 0x554, 0x21ad);
     WriteU32(&image, 0x558, 0x21bd);
