@@ -5,7 +5,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(aml_asi_pe STATIC src/pe_image.cpp)
+add_library(aml_asi_pe STATIC
+    src/pe_image.cpp
+    src/pe_mapper.cpp
+)
 target_include_directories(aml_asi_pe PUBLIC include)
 target_compile_options(aml_asi_pe PRIVATE -Wall -Wextra -Wpedantic)
 

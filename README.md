@@ -1,22 +1,22 @@
 # AML ASI Loader
 
-A native Android Mod Loader (AML) plugin exploring compatibility with **original Windows GTA: San Andreas ASI plugins**.
+A native Android Mod Loader (AML) plugin exploring compatibility with original Windows GTA: San Andreas ASI plugins.
 
-The project goal is to run Windows PE32/x86 `.asi` binaries on GTA: San Andreas Android through a guest compatibility environment. It is not a simple extension-based rename: Android loads ARM ELF shared objects, while classic Windows ASI plugins are normally x86 PE DLLs.
+The project goal is to run Windows PE32/x86 ASI binaries on GTA: San Andreas Android through a guest compatibility environment. Android loads ARM ELF shared objects, while classic Windows ASI plugins are normally x86 PE DLLs.
 
 ## Current status
 
-This repository is being bootstrapped. The first implementation milestone is a safe PE32/x86 file inspector and an AML plugin that discovers and reports candidate ASI files. It does **not** execute Windows binaries yet.
+The AML plugin scans the app-specific ASI/ directory and safely inspects PE32/x86 DLL candidates. The PE32 mapper copies image headers and sections into a bounded 32-bit guest buffer, applies supported HIGHLOW base relocations, and enumerates imports. Imports can be bound to guest thunk addresses supplied by a resolver callback.
 
-See [Architecture and roadmap](docs/architecture.md) for the compatibility boundary and staged plan.
+The current code does not execute Windows binaries. It does not yet include an x86 CPU backend, a Win32 implementation, or a GTA SA PC API bridge.
+
+See docs/architecture.md for the compatibility boundary and staged plan.
 
 ## Intended Android location
 
 Place candidate Windows ASI files in the game's AML data directory:
 
-```text
-<AML Android data directory>/ASI/
-```
+    <AML Android data directory>/ASI/
 
 The plugin obtains the app-specific directory from AML at runtime; it does not hard-code a package name.
 
@@ -24,28 +24,26 @@ The plugin obtains the app-specific directory from AML at runtime; it does not h
 
 Requirements:
 
-- Android NDK with `ndk-build`
+- Android NDK with ndk-build
 - Git
 - AML source checkout (the bootstrap script fetches a pinned revision)
 
-```sh
-./scripts/bootstrap-aml-sdk.sh
-./scripts/build-android.sh
-```
+    ./scripts/bootstrap-aml-sdk.sh
+    ./scripts/build-android.sh
 
-For host-side parser tests:
+For host-side tests:
 
-```sh
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
+    cmake -S . -B build
+    cmake --build build
+    ctest --test-dir build --output-on-failure
 
-## Important compatibility limits
+## Initial compatibility limits
 
-- The first guest target is **32-bit x86 PE** (`IMAGE_FILE_MACHINE_I386`, PE32).
-- PE32+ / x86-64 ASI files are not supported by the initial parser.
-- A valid PE file is not necessarily a compatible GTA plugin. Windows API calls, game-specific addresses, calling conventions, hooks, DirectX/RenderWare assumptions, and plugin dependencies require separate compatibility work.
-- Android ARM32/ARM64 describes the host plugin ABI; it does not change the guest ASI's x86 instruction set.
+- Guest image format: 32-bit x86 PE (IMAGE_FILE_MACHINE_I386, PE32).
+- Host plugin ABIs: Android armeabi-v7a and arm64-v8a.
+- Base relocation support: IMAGE_REL_BASED_ABSOLUTE and IMAGE_REL_BASED_HIGHLOW.
+- Imports are enumerated and can be bound to 32-bit guest stubs; no Win32 API implementation is included yet.
+- PE32+ / x86-64, delay imports, TLS callbacks, exception/unwind registration, activation contexts, and other advanced loader behaviors are not implemented.
+- A valid PE file is not necessarily a compatible GTA plugin. Game-specific addresses, calling conventions, hooks, DirectX/RenderWare assumptions, and plugin dependencies require separate compatibility work.
 
 No GTA SA game files or third-party ASI binaries are included.
