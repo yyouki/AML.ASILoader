@@ -100,6 +100,80 @@ bool HandleLstrlenW(const GuestApiCallContext& context,
     return true;
 }
 
+bool HandleGetCurrentProcessId(const GuestApiCallContext&,
+                               std::uint32_t* out_return_value,
+                               void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    const auto* process_context =
+        static_cast<const Win32ProcessContext*>(user_data);
+    *out_return_value = process_context->GetProcessId();
+    return true;
+}
+
+bool HandleGetCurrentThreadId(const GuestApiCallContext&,
+                              std::uint32_t* out_return_value,
+                              void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    const auto* thread_context =
+        static_cast<const Win32ThreadContext*>(user_data);
+    *out_return_value = thread_context->GetThreadId();
+    return true;
+}
+
+bool HandleGetCurrentProcess(const GuestApiCallContext&,
+                             std::uint32_t* out_return_value,
+                             void*) {
+    if (out_return_value == nullptr) {
+        return false;
+    }
+
+    *out_return_value = kWin32CurrentProcessPseudoHandle;
+    return true;
+}
+
+bool HandleGetCurrentThread(const GuestApiCallContext&,
+                            std::uint32_t* out_return_value,
+                            void*) {
+    if (out_return_value == nullptr) {
+        return false;
+    }
+
+    *out_return_value = kWin32CurrentThreadPseudoHandle;
+    return true;
+}
+
+bool HandleGetTickCount(const GuestApiCallContext&,
+                        std::uint32_t* out_return_value,
+                        void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    const auto* process_context =
+        static_cast<const Win32ProcessContext*>(user_data);
+    *out_return_value = process_context->GetTickCount();
+    return true;
+}
+
+bool HandleIsDebuggerPresent(const GuestApiCallContext&,
+                             std::uint32_t* out_return_value,
+                             void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    const auto* process_context =
+        static_cast<const Win32ProcessContext*>(user_data);
+    *out_return_value = process_context->IsDebuggerPresent() ? 1U : 0U;
+    return true;
+}
+
 struct ApiDefinition {
     const char* function_name;
     std::uint16_t argument_bytes;
@@ -109,9 +183,36 @@ struct ApiDefinition {
 
 }  // namespace
 
-Win32ThreadContext::Win32ThreadContext(
-    std::uint32_t initial_last_error) noexcept
-    : last_error_(initial_last_error) {}
+Win32ProcessContext::Win32ProcessContext(std::uint32_t process_id,
+                                         bool debugger_present) noexcept
+    : process_id_(process_id),
+      debugger_present_(debugger_present),
+      start_time_(std::chrono::steady_clock::now()) {}
+
+std::uint32_t Win32ProcessContext::GetProcessId() const noexcept {
+    return process_id_;
+}
+
+std::uint32_t Win32ProcessContext::GetTickCount() const noexcept {
+    const auto elapsed = std::chrono::steady_clock::now() - start_time_;
+    const auto milliseconds =
+        std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    // Win32 GetTickCount is a wrapping 32-bit millisecond counter.
+    return static_cast<std::uint32_t>(static_cast<std::uint64_t>(milliseconds));
+}
+
+bool Win32ProcessContext::IsDebuggerPresent() const noexcept {
+    return debugger_present_;
+}
+
+void Win32ProcessContext::SetDebuggerPresent(bool present) noexcept {
+    debugger_present_ = present;
+}
+
+Win32ThreadContext::Win32ThreadContext(std::uint32_t initial_last_error,
+                                       std::uint32_t thread_id) noexcept
+    : last_error_(initial_last_error),
+      thread_id_(thread_id) {}
 
 std::uint32_t Win32ThreadContext::GetLastError() const noexcept {
     return last_error_;
@@ -121,13 +222,18 @@ void Win32ThreadContext::SetLastError(std::uint32_t error) noexcept {
     last_error_ = error;
 }
 
+std::uint32_t Win32ThreadContext::GetThreadId() const noexcept {
+    return thread_id_;
+}
+
 Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
     GuestApiThunkTable* thunk_table,
     GuestApiDispatcher* dispatcher,
-    Win32ThreadContext* thread_context) {
+    Win32ThreadContext* thread_context,
+    Win32ProcessContext* process_context) {
     Win32ApiRegistrationResult result{};
     if (thunk_table == nullptr || dispatcher == nullptr ||
-        thread_context == nullptr) {
+        thread_context == nullptr || process_context == nullptr) {
         result.status = Win32ApiRegistrationStatus::InvalidArgument;
         return result;
     }
@@ -143,6 +249,12 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         {"SetLastError", kOneArgument, &HandleSetLastError, thread_context},
         {"lstrlenA", kOneArgument, &HandleLstrlenA, nullptr},
         {"lstrlenW", kOneArgument, &HandleLstrlenW, nullptr},
+        {"GetCurrentProcessId", kNoArguments, &HandleGetCurrentProcessId, process_context},
+        {"GetCurrentThreadId", kNoArguments, &HandleGetCurrentThreadId, thread_context},
+        {"GetCurrentProcess", kNoArguments, &HandleGetCurrentProcess, nullptr},
+        {"GetCurrentThread", kNoArguments, &HandleGetCurrentThread, nullptr},
+        {"GetTickCount", kNoArguments, &HandleGetTickCount, process_context},
+        {"IsDebuggerPresent", kNoArguments, &HandleIsDebuggerPresent, process_context},
     };
 
     for (const ApiDefinition& api : apis) {
