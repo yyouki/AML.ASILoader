@@ -53,6 +53,7 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 - Android ABIs (armeabi-v7a, arm64-v8a) are host architectures. The first Windows guest target is PE32/I386 on both hosts.
 - PE32+ / x86-64 is rejected.
 - The current mapper intentionally does not implement delay imports, TLS callbacks, exception registration, activation contexts, or every Windows loader behavior.
+- Plugins that patch fixed PC addresses, expect the PC executable's memory layout, use Direct3D, or depend on unavailable Windows services need additional adapters and may remain incompatible.
 - Each ASI is untrusted input. Parsing and future execution must enforce size limits, bounds checks, timeouts, and explicit unsupported-feature errors.
 - Guest memory regions are checked for 32-bit overflow and overlap. Reads and writes require explicit permissions; guest code must not be cast to host pointers.
 - The image mapping helper derives read/write/execute access from PE section flags and rolls back all sections it mapped when a later mapping fails.
