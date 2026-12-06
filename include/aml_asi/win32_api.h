@@ -83,6 +83,16 @@ public:
                  std::uint32_t size,
                  std::uint32_t free_type) noexcept;
 
+    // Changes page-rounded protection only inside one allocation from this arena.
+    // Returns the prior protection of the first affected page.
+    bool Protect(std::uint32_t address,
+                 std::uint32_t size,
+                 std::uint32_t protection,
+                 std::uint32_t* out_old_protection) noexcept;
+
+    // Allows an API handler to report pointer-validation failures consistently.
+    void SetLastError(std::uint32_t error) noexcept;
+
     std::size_t GetAllocationCount() const noexcept;
 
 private:
@@ -124,7 +134,7 @@ struct Win32ApiRegistrationResult {
 // - GetCurrentProcess() / GetCurrentThread() pseudo-handles
 // - GetTickCount()       monotonic milliseconds since guest context creation
 // - IsDebuggerPresent() host-configured guest debugger flag
-// - VirtualAlloc() / VirtualFree() on a bounded guest-only memory arena
+// - VirtualAlloc() / VirtualFree() / VirtualProtect() on a bounded guest-only memory arena
 //
 // Call with fresh, empty thunk and dispatcher objects before building the
 // thunk table. All context objects must outlive their registered handlers.

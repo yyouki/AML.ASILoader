@@ -12,6 +12,59 @@ constexpr std::uint16_t kOneArgument = sizeof(std::uint32_t);
 constexpr std::uint16_t kThreeArguments = 3U * sizeof(std::uint32_t);
 constexpr std::uint16_t kFourArguments = 4U * sizeof(std::uint32_t);
 
+bool DecodeWin32PageProtection(std::uint32_t protection,
+                               GuestMemoryPermissions* out_permissions) noexcept {
+    if (out_permissions == nullptr) {
+        return false;
+    }
+    switch (protection) {
+        case kWin32PageNoAccess:
+            *out_permissions = 0U;
+            return true;
+        case kWin32PageReadOnly:
+            *out_permissions = kGuestMemoryRead;
+            return true;
+        case kWin32PageReadWrite:
+            *out_permissions = kGuestMemoryRead | kGuestMemoryWrite;
+            return true;
+        case kWin32PageExecuteRead:
+            *out_permissions = kGuestMemoryRead | kGuestMemoryExecute;
+            return true;
+        case kWin32PageExecuteReadWrite:
+            *out_permissions = kGuestMemoryRead | kGuestMemoryWrite |
+                               kGuestMemoryExecute;
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool EncodeWin32PageProtection(GuestMemoryPermissions permissions,
+                               std::uint32_t* out_protection) noexcept {
+    if (out_protection == nullptr) {
+        return false;
+    }
+    switch (permissions) {
+        case 0U:
+            *out_protection = kWin32PageNoAccess;
+            return true;
+        case kGuestMemoryRead:
+            *out_protection = kWin32PageReadOnly;
+            return true;
+        case kGuestMemoryRead | kGuestMemoryWrite:
+            *out_protection = kWin32PageReadWrite;
+            return true;
+        case kGuestMemoryRead | kGuestMemoryExecute:
+            *out_protection = kWin32PageExecuteRead;
+            return true;
+        case kGuestMemoryRead | kGuestMemoryWrite | kGuestMemoryExecute:
+            *out_protection = kWin32PageExecuteReadWrite;
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool HandleGetLastError(const GuestApiCallContext&,
                         std::uint32_t* out_return_value,
                         void* user_data) {
@@ -226,6 +279,83 @@ bool HandleVirtualFree(const GuestApiCallContext& context,
     return true;
 }
 
+bool HandleVirtualProtect(const GuestApiCallContext& context,
+                          std::uint32_t* out_return_value,
+                          void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+
+    std::uint32_t address = 0U;
+    std::uint32_t size = 0U;
+    std::uint32_t protection = 0U;
+    std::uint32_t old_protection_address = 0U;
+    if (!context.ReadArgumentU32(0U, &address) ||
+        !context.ReadArgumentU32(1U, &size) ||
+        !context.ReadArgumentU32(2U, &protection) ||
+        !context.ReadArgumentU32(3U, &old_protection_address)) {
+        return false;
+    }
+
+    auto* virtual_memory =
+        static_cast<Win32VirtualMemoryContext*>(user_data);
+
+    // The output DWORD must remain writable after the target pages change.
+    // This bounded subset rejects output pointers that overlap the affected pages.
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + size;
+    bool overlaps_protected_pages = false;
+    if (address != 0U && size != 0U &&
+        requested_end <= 0x100000000ULL) {
+        const std::uint64_t page_begin =
+            static_cast<std::uint64_t>(address) &
+            ~static_cast<std::uint64_t>(kGuestMemoryPageSize - 1U);
+        const std::uint64_t page_end =
+            (requested_end + kGuestMemoryPageSize - 1U) &
+            ~static_cast<std::uint64_t>(kGuestMemoryPageSize - 1U);
+        const std::uint64_t output_begin = old_protection_address;
+        const std::uint64_t output_end = output_begin + sizeof(std::uint32_t);
+        overlaps_protected_pages =
+            output_begin < page_end && page_begin < output_end;
+    }
+
+    std::uint8_t previous_output[sizeof(std::uint32_t)]{};
+    if (old_protection_address == 0U || overlaps_protected_pages ||
+        context.ReadGuestMemory(old_protection_address,
+                                previous_output,
+                                sizeof(previous_output)) != GuestMemoryError::None ||
+        context.WriteGuestMemory(old_protection_address,
+                                 previous_output,
+                                 sizeof(previous_output)) != GuestMemoryError::None) {
+        virtual_memory->SetLastError(kWin32ErrorInvalidParameter);
+        *out_return_value = 0U;
+        return true;
+    }
+
+    std::uint32_t old_protection = 0U;
+    if (!virtual_memory->Protect(address, size, protection, &old_protection)) {
+        *out_return_value = 0U;
+        return true;
+    }
+
+    std::uint8_t encoded_old_protection[sizeof(std::uint32_t)]{};
+    for (std::size_t index = 0U; index < sizeof(old_protection); ++index) {
+        encoded_old_protection[index] = static_cast<std::uint8_t>(
+            (old_protection >> (index * 8U)) & 0xffU);
+    }
+    // The output pointer was validated and is outside the changed page range.
+    if (context.WriteGuestMemory(old_protection_address,
+                                 encoded_old_protection,
+                                 sizeof(encoded_old_protection)) != GuestMemoryError::None) {
+        virtual_memory->SetLastError(kWin32ErrorInvalidAddress);
+        *out_return_value = 0U;
+        return true;
+    }
+
+    *out_return_value = 1U;
+    return true;
+}
+
 struct ApiDefinition {
     const char* function_name;
     std::uint16_t argument_bytes;
@@ -305,26 +435,9 @@ std::uint32_t Win32VirtualMemoryContext::Allocate(
     }
 
     GuestMemoryPermissions permissions = 0U;
-    switch (protection) {
-        case kWin32PageNoAccess:
-            permissions = 0U;
-            break;
-        case kWin32PageReadOnly:
-            permissions = kGuestMemoryRead;
-            break;
-        case kWin32PageReadWrite:
-            permissions = kGuestMemoryRead | kGuestMemoryWrite;
-            break;
-        case kWin32PageExecuteRead:
-            permissions = kGuestMemoryRead | kGuestMemoryExecute;
-            break;
-        case kWin32PageExecuteReadWrite:
-            permissions = kGuestMemoryRead | kGuestMemoryWrite |
-                          kGuestMemoryExecute;
-            break;
-        default:
-            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
-            return 0U;
+    if (!DecodeWin32PageProtection(protection, &permissions)) {
+        thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return 0U;
     }
 
     const std::uint64_t rounded_size =
@@ -422,13 +535,93 @@ bool Win32VirtualMemoryContext::Release(std::uint32_t address,
         return false;
     }
 
-    if (memory_->UnmapRegion(address) != GuestMemoryError::None) {
+    if (memory_->UnmapRange(address, allocation->size) != GuestMemoryError::None) {
         thread_context_->SetLastError(kWin32ErrorInvalidAddress);
         return false;
     }
 
     allocations_.erase(allocation);
     return true;
+}
+
+bool Win32VirtualMemoryContext::Protect(
+    std::uint32_t address,
+    std::uint32_t size,
+    std::uint32_t protection,
+    std::uint32_t* out_old_protection) noexcept {
+    if (memory_ == nullptr || thread_context_ == nullptr ||
+        address == 0U || size == 0U || out_old_protection == nullptr) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
+        return false;
+    }
+
+    GuestMemoryPermissions new_permissions = 0U;
+    if (!DecodeWin32PageProtection(protection, &new_permissions)) {
+        thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return false;
+    }
+
+    const std::uint64_t requested_end =
+        static_cast<std::uint64_t>(address) + size;
+    if (requested_end > 0x100000000ULL) {
+        thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return false;
+    }
+    const std::uint64_t page_begin =
+        static_cast<std::uint64_t>(address) &
+        ~static_cast<std::uint64_t>(kGuestMemoryPageSize - 1U);
+    const std::uint64_t page_end =
+        (requested_end + kGuestMemoryPageSize - 1U) &
+        ~static_cast<std::uint64_t>(kGuestMemoryPageSize - 1U);
+    if (page_end <= page_begin || page_end > 0x100000000ULL) {
+        thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return false;
+    }
+
+    const auto allocation = std::find_if(
+        allocations_.begin(), allocations_.end(),
+        [page_begin, page_end](const Allocation& item) {
+            const std::uint64_t allocation_begin = item.base;
+            const std::uint64_t allocation_end =
+                allocation_begin + item.size;
+            return page_begin >= allocation_begin &&
+                   page_end <= allocation_end;
+        });
+    if (allocation == allocations_.end()) {
+        thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        return false;
+    }
+
+    GuestMemoryPermissions previous_permissions = 0U;
+    const GuestMemoryError protect_error = memory_->ProtectRange(
+        static_cast<std::uint32_t>(page_begin),
+        static_cast<std::size_t>(page_end - page_begin),
+        new_permissions,
+        &previous_permissions);
+    if (protect_error != GuestMemoryError::None) {
+        thread_context_->SetLastError(
+            protect_error == GuestMemoryError::OutOfMemory
+                ? kWin32ErrorNotEnoughMemory
+                : (protect_error == GuestMemoryError::Unmapped
+                       ? kWin32ErrorInvalidAddress
+                       : kWin32ErrorInvalidParameter));
+        return false;
+    }
+
+    if (!EncodeWin32PageProtection(previous_permissions, out_old_protection)) {
+        // All regions from this managed arena must use one of the supported PAGE_* mappings.
+        thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return false;
+    }
+    return true;
+}
+
+void Win32VirtualMemoryContext::SetLastError(std::uint32_t error) noexcept {
+    if (thread_context_ != nullptr) {
+        thread_context_->SetLastError(error);
+    }
 }
 
 std::size_t Win32VirtualMemoryContext::GetAllocationCount() const noexcept {
@@ -468,6 +661,7 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         {"IsDebuggerPresent", kNoArguments, &HandleIsDebuggerPresent, process_context},
         {"VirtualAlloc", kFourArguments, &HandleVirtualAlloc, virtual_memory_context},
         {"VirtualFree", kThreeArguments, &HandleVirtualFree, virtual_memory_context},
+        {"VirtualProtect", kFourArguments, &HandleVirtualProtect, virtual_memory_context},
     };
 
     for (const ApiDefinition& api : apis) {
