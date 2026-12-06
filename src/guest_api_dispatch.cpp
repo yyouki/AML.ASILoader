@@ -192,7 +192,7 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
         return GuestApiStringReadError::InvalidArgument;
     }
 
-    out_string->reserve(std::min(maximum_code_units - 1U, 128U));
+    out_string->reserve(std::min<std::size_t>(maximum_code_units - 1U, 128U));
     for (std::size_t index = 0U; index < maximum_code_units; ++index) {
         const std::uint64_t current_address =
             static_cast<std::uint64_t>(address) + index;
@@ -231,7 +231,7 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
         return GuestApiStringReadError::InvalidArgument;
     }
 
-    out_string->reserve(std::min(maximum_code_units - 1U, 128U));
+    out_string->reserve(std::min<std::size_t>(maximum_code_units - 1U, 128U));
     for (std::size_t index = 0U; index < maximum_code_units; ++index) {
         const std::uint64_t current_address =
             static_cast<std::uint64_t>(address) + index * sizeof(std::uint16_t);
