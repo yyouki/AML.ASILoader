@@ -155,6 +155,112 @@ GuestMemoryError GuestApiCallContext::WriteGuestMemory(
     return memory_->WriteBytes(address, source, size);
 }
 
+namespace {
+
+GuestApiStringReadError ConvertGuestStringReadError(
+    GuestMemoryError error) noexcept {
+    switch (error) {
+        case GuestMemoryError::None:
+            return GuestApiStringReadError::None;
+        case GuestMemoryError::InvalidArgument:
+            return GuestApiStringReadError::InvalidArgument;
+        case GuestMemoryError::AddressOverflow:
+            return GuestApiStringReadError::AddressOverflow;
+        case GuestMemoryError::Unmapped:
+            return GuestApiStringReadError::Unmapped;
+        case GuestMemoryError::PermissionDenied:
+            return GuestApiStringReadError::PermissionDenied;
+        case GuestMemoryError::InvalidImage:
+        case GuestMemoryError::Overlap:
+            return GuestApiStringReadError::InvalidArgument;
+    }
+    return GuestApiStringReadError::InvalidArgument;
+}
+
+}  // namespace
+
+GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
+    std::uint32_t address,
+    std::string* out_string,
+    std::size_t maximum_code_units) const {
+    if (out_string == nullptr) {
+        return GuestApiStringReadError::InvalidArgument;
+    }
+    out_string->clear();
+    if (memory_ == nullptr || address == 0U || maximum_code_units == 0U ||
+        maximum_code_units > kMaximumGuestApiStringCodeUnits) {
+        return GuestApiStringReadError::InvalidArgument;
+    }
+
+    out_string->reserve(std::min<std::size_t>(maximum_code_units - 1U, 128U));
+    for (std::size_t index = 0U; index < maximum_code_units; ++index) {
+        const std::uint64_t current_address =
+            static_cast<std::uint64_t>(address) + index;
+        if (current_address > std::numeric_limits<std::uint32_t>::max()) {
+            out_string->clear();
+            return GuestApiStringReadError::AddressOverflow;
+        }
+
+        std::uint8_t code_unit = 0U;
+        const GuestMemoryError read_error = memory_->ReadBytes(
+            static_cast<std::uint32_t>(current_address), &code_unit, 1U);
+        if (read_error != GuestMemoryError::None) {
+            out_string->clear();
+            return ConvertGuestStringReadError(read_error);
+        }
+        if (code_unit == 0U) {
+            return GuestApiStringReadError::None;
+        }
+        out_string->push_back(static_cast<char>(code_unit));
+    }
+
+    out_string->clear();
+    return GuestApiStringReadError::Unterminated;
+}
+
+GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
+    std::uint32_t address,
+    std::u16string* out_string,
+    std::size_t maximum_code_units) const {
+    if (out_string == nullptr) {
+        return GuestApiStringReadError::InvalidArgument;
+    }
+    out_string->clear();
+    if (memory_ == nullptr || address == 0U || maximum_code_units == 0U ||
+        maximum_code_units > kMaximumGuestApiStringCodeUnits) {
+        return GuestApiStringReadError::InvalidArgument;
+    }
+
+    out_string->reserve(std::min<std::size_t>(maximum_code_units - 1U, 128U));
+    for (std::size_t index = 0U; index < maximum_code_units; ++index) {
+        const std::uint64_t current_address =
+            static_cast<std::uint64_t>(address) + index * sizeof(std::uint16_t);
+        if (current_address >
+            static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 1U) {
+            out_string->clear();
+            return GuestApiStringReadError::AddressOverflow;
+        }
+
+        std::uint8_t bytes[sizeof(std::uint16_t)]{};
+        const GuestMemoryError read_error = memory_->ReadBytes(
+            static_cast<std::uint32_t>(current_address), bytes, sizeof(bytes));
+        if (read_error != GuestMemoryError::None) {
+            out_string->clear();
+            return ConvertGuestStringReadError(read_error);
+        }
+        const char16_t code_unit = static_cast<char16_t>(
+            static_cast<std::uint16_t>(bytes[0]) |
+            (static_cast<std::uint16_t>(bytes[1]) << 8U));
+        if (code_unit == u'\0') {
+            return GuestApiStringReadError::None;
+        }
+        out_string->push_back(code_unit);
+    }
+
+    out_string->clear();
+    return GuestApiStringReadError::Unterminated;
+}
+
 GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
     const char* library_name,
     const char* function_name,
@@ -422,6 +528,18 @@ bool DispatchGuestApiSoftwareInterrupt(
         interrupt_vector, eip_after_instruction, cpu, memory,
         context->thunk_table);
     return context->last_result.status == GuestApiDispatchStatus::Dispatched;
+}
+
+const char* GuestApiStringReadErrorName(GuestApiStringReadError error) noexcept {
+    switch (error) {
+        case GuestApiStringReadError::None: return "success";
+        case GuestApiStringReadError::InvalidArgument: return "invalid guest string read argument";
+        case GuestApiStringReadError::AddressOverflow: return "guest string address exceeds the 32-bit address space";
+        case GuestApiStringReadError::Unmapped: return "guest string points to unmapped memory";
+        case GuestApiStringReadError::PermissionDenied: return "guest string memory is not readable";
+        case GuestApiStringReadError::Unterminated: return "guest string has no NUL terminator within the limit";
+    }
+    return "unknown guest string read error";
 }
 
 const char* GuestApiDispatchStatusName(GuestApiDispatchStatus status) noexcept {
