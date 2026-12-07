@@ -145,6 +145,51 @@ std::vector<std::uint8_t> MakeValidPe32() {
     return image;
 }
 
+std::vector<std::uint8_t> MakePeWithTls() {
+    auto image = MakeValidPe32();
+
+    // Data-directory entry 9 is the PE32 TLS directory (six DWORDs).
+    WriteU32(&image, kOptionalHeader + 96 + 9U * 8U, 0x2100U);
+    WriteU32(&image, kOptionalHeader + 96 + 9U * 8U + 4U, 24U);
+
+    // TLS directory fields are VAs and must be relocated with the image.
+    WriteU32(&image, 0x500U, 0x00402180U);  // StartAddressOfRawData.
+    WriteU32(&image, 0x504U, 0x00402188U);  // EndAddressOfRawData.
+    WriteU32(&image, 0x508U, 0x00402190U);  // AddressOfIndex.
+    WriteU32(&image, 0x50cU, 0x004021a0U);  // AddressOfCallBacks.
+    WriteU32(&image, 0x510U, 0x10U);        // SizeOfZeroFill.
+    WriteU32(&image, 0x514U, 0x00500000U);  // 16-byte alignment.
+
+    image[0x580U] = 'T';
+    image[0x581U] = 'L';
+    image[0x582U] = 'S';
+    image[0x583U] = '!';
+    image[0x584U] = 'D';
+    image[0x585U] = 'A';
+    image[0x586U] = 'T';
+    image[0x587U] = 'A';
+    WriteU32(&image, 0x590U, 0xffffffffU);  // TLS index output location.
+
+    // Callback array: two executable image VAs followed by its null terminator.
+    WriteU32(&image, 0x5a0U, 0x00401000U);
+    WriteU32(&image, 0x5a4U, 0x00401010U);
+    WriteU32(&image, 0x5a8U, 0U);
+
+    // Keep the existing relocation block for .text and append HIGHLOW entries
+    // for all four TLS directory VAs and both non-null callback VAs.
+    WriteU32(&image, 0x604U, 12U);
+    WriteU32(&image, 0x60cU, 0x2000U);
+    WriteU32(&image, 0x610U, 20U);
+    WriteU16(&image, 0x614U, 0x3100U);
+    WriteU16(&image, 0x616U, 0x3104U);
+    WriteU16(&image, 0x618U, 0x3108U);
+    WriteU16(&image, 0x61aU, 0x310cU);
+    WriteU16(&image, 0x61cU, 0x31a0U);
+    WriteU16(&image, 0x61eU, 0x31a4U);
+    WriteU32(&image, kOptionalHeader + 96 + 5U * 8U + 4U, 32U);
+    return image;
+}
+
 
 std::vector<std::uint8_t> MakePeWithExports() {
     auto image = MakeValidPe32();
@@ -294,6 +339,93 @@ bool TestTruncatedDataDirectoryIsRejected() {
     aml_asi::PeImageInfo info{};
     CHECK(aml_asi::ParsePe32X86(image.data(), image.size(), &info) ==
           aml_asi::PeParseError::TruncatedDataDirectories);
+    return true;
+}
+
+bool TestTlsDirectoryMetadataIsParsed() {
+    const auto file = MakePeWithTls();
+    aml_asi::PeImageInfo info{};
+    CHECK(aml_asi::ParsePe32X86(file.data(), file.size(), &info) ==
+          aml_asi::PeParseError::None);
+    CHECK(info.tls_directory.rva == 0x2100U);
+    CHECK(info.tls_directory.size == 24U);
+    return true;
+}
+
+bool TestUndersizedTlsDirectoryIsRejected() {
+    auto file = MakePeWithTls();
+    WriteU32(&file, kOptionalHeader + 96 + 9U * 8U + 4U, 20U);
+    aml_asi::PeImageInfo info{};
+    CHECK(aml_asi::ParsePe32X86(file.data(), file.size(), &info) ==
+          aml_asi::PeParseError::InvalidDataDirectory);
+    return true;
+}
+
+bool TestTlsDirectoryOutsideImageIsRejected() {
+    auto file = MakePeWithTls();
+    WriteU32(&file, kOptionalHeader + 96 + 9U * 8U, 0x3ff0U);
+    aml_asi::PeImageInfo info{};
+    CHECK(aml_asi::ParsePe32X86(file.data(), file.size(), &info) ==
+          aml_asi::PeParseError::InvalidDataDirectory);
+    return true;
+}
+
+bool TestMapperNormalizesRelocatedTlsVasAndCallbacks() {
+    const auto file = MakePeWithTls();
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00500000U, &image) ==
+          aml_asi::PeMapError::None);
+    CHECK(image.info.tls_directory.rva == 0x2100U);
+    CHECK(image.tls.template_start_rva == 0x2180U);
+    CHECK(image.tls.template_end_rva == 0x2188U);
+    CHECK(image.tls.index_rva == 0x2190U);
+    CHECK(image.tls.callbacks_array_rva == 0x21a0U);
+    CHECK(image.tls.size_of_zero_fill == 0x10U);
+    CHECK(image.tls.characteristics == 0x00500000U);
+    CHECK(image.tls.callback_rvas.size() == 2U);
+    CHECK(image.tls.callback_rvas[0] == 0x1000U);
+    CHECK(image.tls.callback_rvas[1] == 0x1010U);
+    CHECK(ReadU32(image.bytes, 0x2100U) == 0x00502180U);
+    CHECK(ReadU32(image.bytes, 0x21a0U) == 0x00501000U);
+    return true;
+}
+
+bool TestMapperRejectsTlsTemplateAddressOutsideImage() {
+    auto file = MakePeWithTls();
+    WriteU32(&file, 0x504U, 0x00405000U);
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidTlsAddress);
+    CHECK(image.bytes.empty());
+    return true;
+}
+
+bool TestMapperRejectsTlsIndexOutsideWritableSection() {
+    auto file = MakePeWithTls();
+    WriteU32(&file, 0x508U, 0x00401020U);  // .text is not writable.
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidTlsAddress);
+    return true;
+}
+
+bool TestMapperRejectsTlsCallbackOutsideExecutableSection() {
+    auto file = MakePeWithTls();
+    WriteU32(&file, 0x5a0U, 0x00402000U);  // .idata is not executable.
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidTlsAddress);
+    return true;
+}
+
+bool TestMapperRejectsUnterminatedTlsCallbackArray() {
+    auto file = MakePeWithTls();
+    // Point callbacks to the final DWORD of the image. There is no room for a
+    // complete, null-terminated function-pointer array.
+    WriteU32(&file, 0x50cU, 0x00403ffcU);
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::InvalidTlsAddress);
     return true;
 }
 
@@ -548,6 +680,14 @@ int main() {
         TestExecutableImageIsRejected() &&
         TestNullInputIsRejected() &&
         TestTruncatedDataDirectoryIsRejected() &&
+        TestTlsDirectoryMetadataIsParsed() &&
+        TestUndersizedTlsDirectoryIsRejected() &&
+        TestTlsDirectoryOutsideImageIsRejected() &&
+        TestMapperNormalizesRelocatedTlsVasAndCallbacks() &&
+        TestMapperRejectsTlsTemplateAddressOutsideImage() &&
+        TestMapperRejectsTlsIndexOutsideWritableSection() &&
+        TestMapperRejectsTlsCallbackOutsideExecutableSection() &&
+        TestMapperRejectsUnterminatedTlsCallbackArray() &&
         TestMapperCopiesImageAndEnumeratesImports() &&
         TestGuestMemoryMapsPeSectionPermissions() &&
         TestGuestMemoryMappingRollsBackOnOverlap() &&
@@ -569,6 +709,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 parser/mapper tests passed (27 cases).\n";
+    std::cout << "All PE32 parser/mapper tests passed (35 cases).\n";
     return 0;
 }
