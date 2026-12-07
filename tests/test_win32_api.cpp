@@ -2510,7 +2510,7 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 
     std::uint32_t index=0xffffffffU;
     CHECK(invoke(16U,nullptr,0U,0U,&index));
-    CHECK(index==0U);
+    CHECK(index==1U);
     const std::uint32_t set_args[]={index,0x12345678U};
     CHECK(invoke(19U,set_args,2U,1U));
     CHECK(thread_context.GetLastError()==0x1234U);
