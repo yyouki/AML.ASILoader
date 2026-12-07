@@ -54,7 +54,22 @@ static_assert(sizeof(Win32MemoryBasicInformation) == 28U,
 constexpr std::uint32_t kWin32Peb32Size = 0x480U;
 constexpr std::uint32_t kWin32Peb32BeingDebuggedOffset = 0x02U;
 constexpr std::uint32_t kWin32Peb32ImageBaseAddressOffset = 0x08U;
+constexpr std::uint32_t kWin32Peb32LdrDataPointerOffset = 0x0cU;
 constexpr std::uint32_t kWin32Peb32TlsExpansionCounterOffset = 0x3cU;
+
+// Bounded x86 PEB_LDR_DATA32 profile. The structure and list heads are hosted
+// in an adjacent page owned by Win32PebContext, not embedded in the PEB.
+constexpr std::uint32_t kWin32Peb32LoaderDataOffset = 0x2000U;
+constexpr std::uint32_t kWin32PebLdrData32Size = 0x30U;
+constexpr std::uint32_t kWin32PebLdrData32LengthOffset = 0x00U;
+constexpr std::uint32_t kWin32PebLdrData32InitializedOffset = 0x04U;
+constexpr std::uint32_t kWin32PebLdrData32SsHandleOffset = 0x08U;
+constexpr std::uint32_t kWin32PebLdrData32InLoadOrderListOffset = 0x0cU;
+constexpr std::uint32_t kWin32PebLdrData32InMemoryOrderListOffset = 0x14U;
+constexpr std::uint32_t kWin32PebLdrData32InInitializationOrderListOffset = 0x1cU;
+constexpr std::uint32_t kWin32PebLdrData32EntryInProgressOffset = 0x24U;
+constexpr std::uint32_t kWin32PebLdrData32ShutdownInProgressOffset = 0x28U;
+constexpr std::uint32_t kWin32PebLdrData32ShutdownThreadIdOffset = 0x2cU;
 constexpr std::uint32_t kWin32Peb32TlsBitmapOffset = 0x40U;
 constexpr std::uint32_t kWin32Peb32TlsBitmapBitsOffset = 0x44U;
 constexpr std::uint32_t kWin32Peb32TlsExpansionBitmapOffset = 0x150U;
@@ -62,7 +77,7 @@ constexpr std::uint32_t kWin32Peb32TlsExpansionBitmapBitsOffset = 0x154U;
 constexpr std::size_t kWin32Peb32TlsBitmapCount = 64U;
 constexpr std::size_t kWin32Peb32TlsExpansionBitmapCount = 1024U;
 constexpr std::uint32_t kWin32Peb32BitmapDescriptorPageOffset = 0x1000U;
-constexpr std::uint32_t kWin32Peb32MappingSize = 0x2000U;
+constexpr std::uint32_t kWin32Peb32MappingSize = 0x3000U;
 static_assert(kWin32Peb32TlsBitmapBitsOffset + 2U * sizeof(std::uint32_t) <=
               kWin32Peb32Size, "PEB32 inline TLS bitmap must fit in PEB");
 static_assert(kWin32Peb32TlsExpansionBitmapBitsOffset +
@@ -72,6 +87,9 @@ static_assert(kWin32Peb32TlsExpansionBitmapBitsOffset +
 static_assert(kWin32Peb32BitmapDescriptorPageOffset +
                   2U * 8U <= kWin32Peb32MappingSize,
               "PEB32 bitmap descriptors must fit in the owned metadata page");
+static_assert(kWin32Peb32LoaderDataOffset + kWin32PebLdrData32Size <=
+                  kWin32Peb32MappingSize,
+              "PEB32 loader data must fit in the owned mapping");
 static_assert((kWin32Peb32MappingSize % kGuestMemoryPageSize) == 0U,
               "PEB32 mapping must be page aligned");
 
@@ -124,6 +142,7 @@ public:
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
     bool OwnsTeb(const Win32TebContext* teb) const noexcept;
     std::uint32_t GetPebAddress() const noexcept;
+    std::uint32_t GetLoaderDataAddress() const noexcept;
     Win32PebTlsStatus AllocateTlsIndex(std::uint32_t* out_index) noexcept;
     Win32PebTlsStatus FreeTlsIndex(std::uint32_t index) noexcept;
     Win32PebTlsStatus IsTlsIndexAllocated(std::uint32_t index,

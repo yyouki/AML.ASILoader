@@ -2301,6 +2301,31 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
     std::uint32_t value = 0U;
     CHECK(read_u32(peb_address + aml_asi::kWin32Peb32ImageBaseAddressOffset,
                    &value) && value == image_base);
+
+    // PEB.Ldr points to an initialized PE32 loader-data block with empty lists.
+    std::uint32_t loader_data_address = 0U;
+    CHECK(read_u32(peb_address + aml_asi::kWin32Peb32LdrDataPointerOffset,
+                   &loader_data_address));
+    CHECK(loader_data_address == peb.GetLoaderDataAddress());
+    CHECK(read_u32(loader_data_address + aml_asi::kWin32PebLdrData32LengthOffset,
+                   &value) && value == aml_asi::kWin32PebLdrData32Size);
+    std::uint8_t loader_initialized = 0U;
+    CHECK(memory.ReadBytes(loader_data_address +
+                               aml_asi::kWin32PebLdrData32InitializedOffset,
+                           &loader_initialized, sizeof(loader_initialized)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(loader_initialized == 1U);
+    const std::uint32_t loader_list_offsets[] = {
+        aml_asi::kWin32PebLdrData32InLoadOrderListOffset,
+        aml_asi::kWin32PebLdrData32InMemoryOrderListOffset,
+        aml_asi::kWin32PebLdrData32InInitializationOrderListOffset,
+    };
+    for (const std::uint32_t list_offset : loader_list_offsets) {
+        const std::uint32_t head = loader_data_address + list_offset;
+        CHECK(read_u32(head, &value) && value == head);
+        CHECK(read_u32(head + sizeof(std::uint32_t), &value) && value == head);
+    }
+
     CHECK(read_u32(peb_address + aml_asi::kWin32Peb32TlsBitmapOffset,
                    &value) &&
           value == peb_address +

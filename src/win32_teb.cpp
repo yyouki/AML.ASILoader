@@ -94,10 +94,13 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
         peb_address_ + kWin32Peb32BitmapDescriptorPageOffset;
     const std::uint32_t expansion_descriptor =
         main_descriptor + kBitmapDescriptorSize;
+    const std::uint32_t loader_data_address =
+        peb_address_ + kWin32Peb32LoaderDataOffset;
     std::uint8_t peb_fields[4U]{};
     const std::uint8_t being_debugged = static_cast<std::uint8_t>(
         debugger_present_ ? 1U : 0U);
     std::uint8_t descriptor[2U * kBitmapDescriptorSize]{};
+    std::array<std::uint8_t, kWin32PebLdrData32Size> loader_data{};
 
     StoreU32(static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount),
              descriptor);
@@ -107,6 +110,23 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
              descriptor + kBitmapDescriptorSize);
     StoreU32(peb_address_ + kWin32Peb32TlsExpansionBitmapBitsOffset,
              descriptor + kBitmapDescriptorSize + sizeof(std::uint32_t));
+
+    // Create an initialized PEB_LDR_DATA32 with empty circular list heads.
+    // Module records are linked by a later loader-registry integration layer.
+    StoreU32(kWin32PebLdrData32Size,
+             loader_data.data() + kWin32PebLdrData32LengthOffset);
+    loader_data[kWin32PebLdrData32InitializedOffset] = 1U;
+    const std::uint32_t list_offsets[] = {
+        kWin32PebLdrData32InLoadOrderListOffset,
+        kWin32PebLdrData32InMemoryOrderListOffset,
+        kWin32PebLdrData32InInitializationOrderListOffset,
+    };
+    for (const std::uint32_t list_offset : list_offsets) {
+        const std::uint32_t head_address = loader_data_address + list_offset;
+        StoreU32(head_address, loader_data.data() + list_offset);
+        StoreU32(head_address, loader_data.data() + list_offset +
+                                      sizeof(std::uint32_t));
+    }
 
     std::uint8_t word[sizeof(std::uint32_t)]{};
     StoreU32(1U, word);  // Reserve PEB TLS index zero in the primary bitmap.
@@ -120,6 +140,14 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
         memory_->WriteBytes(peb_address_ + kWin32Peb32ImageBaseAddressOffset,
                             peb_fields, sizeof(peb_fields)) ==
             GuestMemoryError::None;
+    StoreU32(loader_data_address, peb_fields);
+    write_ok = write_ok &&
+        memory_->WriteBytes(peb_address_ + kWin32Peb32LdrDataPointerOffset,
+                            peb_fields, sizeof(peb_fields)) ==
+            GuestMemoryError::None;
+    write_ok = write_ok &&
+        memory_->WriteBytes(loader_data_address, loader_data.data(),
+                            loader_data.size()) == GuestMemoryError::None;
     StoreU32(0U, peb_fields);
     write_ok = write_ok &&
         memory_->WriteBytes(peb_address_ + kWin32Peb32TlsExpansionCounterOffset,
@@ -182,6 +210,10 @@ bool Win32PebContext::OwnsTeb(const Win32TebContext* teb) const noexcept {
 
 std::uint32_t Win32PebContext::GetPebAddress() const noexcept {
     return peb_address_;
+}
+
+std::uint32_t Win32PebContext::GetLoaderDataAddress() const noexcept {
+    return peb_address_ + kWin32Peb32LoaderDataOffset;
 }
 
 bool Win32PebContext::ReadTlsBit(
