@@ -2171,6 +2171,12 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
     CHECK(thunk_table.GetThunkCount()==20U && dispatcher.GetHandlerCount()==20U);
     const char* names[]={"TlsAlloc","TlsFree","TlsGetValue","TlsSetValue"};
     const std::uint16_t arg_bytes[]={0U,4U,4U,8U};
+
+    constexpr std::uint32_t thunk_base=0x71000000U;
+    constexpr std::uint32_t return_address=0x00403000U;
+    constexpr std::uint32_t stack_base=0x72000000U;
+    CHECK(thunk_table.Build(&memory,thunk_base)==aml_asi::GuestApiThunkError::None);
+    // Thunk metadata becomes addressable only after Build() maps the table.
     for(std::size_t i=0U;i<4U;++i){
         aml_asi::GuestApiThunkInfo info{};
         CHECK(thunk_table.GetThunkInfo(16U+i,&info));
@@ -2178,11 +2184,6 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
         CHECK(info.argument_bytes==arg_bytes[i]);
         CHECK(info.calling_convention==aml_asi::GuestApiCallingConvention::Stdcall);
     }
-
-    constexpr std::uint32_t thunk_base=0x71000000U;
-    constexpr std::uint32_t return_address=0x00403000U;
-    constexpr std::uint32_t stack_base=0x72000000U;
-    CHECK(thunk_table.Build(&memory,thunk_base)==aml_asi::GuestApiThunkError::None);
     CHECK(MapReturnAddress(&memory,return_address));
     CHECK(memory.MapZeroed(stack_base,0x1000U,
         aml_asi::kGuestMemoryRead|aml_asi::kGuestMemoryWrite)==aml_asi::GuestMemoryError::None);
