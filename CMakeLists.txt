@@ -11,6 +11,7 @@ add_library(aml_asi_pe STATIC
     src/guest_api.cpp
     src/guest_api_dispatch.cpp
     src/win32_api.cpp
+    src/win32_teb.cpp
     src/guest_runtime.cpp
     src/pe_process.cpp
 )

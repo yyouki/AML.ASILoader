@@ -302,7 +302,9 @@ bool HandleSetLastError(const GuestApiCallContext& context,
     }
 
     auto* thread_context = static_cast<Win32ThreadContext*>(user_data);
-    thread_context->SetLastError(error);
+    if (!thread_context->SetLastError(error)) {
+        return false;
+    }
     *out_return_value = 0U;
     return true;
 }
@@ -738,11 +740,91 @@ Win32ThreadContext::Win32ThreadContext(std::uint32_t initial_last_error,
       thread_id_(thread_id) {}
 
 std::uint32_t Win32ThreadContext::GetLastError() const noexcept {
+    if (teb_memory_ != nullptr && teb_address_ != 0U) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        const std::uint32_t address =
+            teb_address_ + kWin32Teb32LastErrorOffset;
+        if (teb_memory_->ReadBytes(address, bytes, sizeof(bytes)) ==
+            GuestMemoryError::None) {
+            last_error_ =
+                static_cast<std::uint32_t>(bytes[0]) |
+                (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+                (static_cast<std::uint32_t>(bytes[2]) << 16U) |
+                (static_cast<std::uint32_t>(bytes[3]) << 24U);
+        }
+    }
     return last_error_;
 }
 
-void Win32ThreadContext::SetLastError(std::uint32_t error) noexcept {
+bool Win32ThreadContext::SetLastError(std::uint32_t error) noexcept {
+    if (teb_memory_ != nullptr && teb_address_ != 0U) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{
+            static_cast<std::uint8_t>(error & 0xffU),
+            static_cast<std::uint8_t>((error >> 8U) & 0xffU),
+            static_cast<std::uint8_t>((error >> 16U) & 0xffU),
+            static_cast<std::uint8_t>((error >> 24U) & 0xffU),
+        };
+        const std::uint32_t address =
+            teb_address_ + kWin32Teb32LastErrorOffset;
+        if (teb_memory_->WriteBytes(address, bytes, sizeof(bytes)) !=
+            GuestMemoryError::None) {
+            return false;
+        }
+    }
     last_error_ = error;
+    return true;
+}
+
+bool Win32ThreadContext::BindGuestTeb(
+    X86GuestMemory* memory,
+    std::uint32_t teb_address) noexcept {
+    if (memory == nullptr || teb_address == 0U ||
+        teb_memory_ != nullptr || teb_address_ != 0U ||
+        static_cast<std::uint64_t>(teb_address) +
+                kWin32Teb32LastErrorOffset + sizeof(std::uint32_t) >
+            0x100000000ULL ||
+        !memory->IsMapped(teb_address + kWin32Teb32LastErrorOffset,
+                          sizeof(std::uint32_t),
+                          kGuestMemoryRead | kGuestMemoryWrite)) {
+        return false;
+    }
+
+    std::uint8_t bytes[sizeof(std::uint32_t)]{
+        static_cast<std::uint8_t>(last_error_ & 0xffU),
+        static_cast<std::uint8_t>((last_error_ >> 8U) & 0xffU),
+        static_cast<std::uint8_t>((last_error_ >> 16U) & 0xffU),
+        static_cast<std::uint8_t>((last_error_ >> 24U) & 0xffU),
+    };
+    if (memory->WriteBytes(teb_address + kWin32Teb32LastErrorOffset,
+                           bytes, sizeof(bytes)) != GuestMemoryError::None) {
+        return false;
+    }
+    teb_memory_ = memory;
+    teb_address_ = teb_address;
+    return true;
+}
+
+bool Win32ThreadContext::UnbindGuestTeb(
+    X86GuestMemory* memory,
+    std::uint32_t teb_address) noexcept {
+    if (memory == nullptr || memory != teb_memory_ ||
+        teb_address == 0U || teb_address != teb_address_) {
+        return false;
+    }
+
+    std::uint8_t bytes[sizeof(std::uint32_t)]{};
+    if (memory->ReadBytes(teb_address + kWin32Teb32LastErrorOffset,
+                          bytes, sizeof(bytes)) != GuestMemoryError::None) {
+        return false;
+    }
+    last_error_ =
+        static_cast<std::uint32_t>(bytes[0]) |
+        (static_cast<std::uint32_t>(bytes[1]) << 8U) |
+        (static_cast<std::uint32_t>(bytes[2]) << 16U) |
+        (static_cast<std::uint32_t>(bytes[3]) << 24U);
+    teb_memory_ = nullptr;
+    teb_address_ = 0U;
+    return true;
 }
 
 std::uint32_t Win32ThreadContext::GetThreadId() const noexcept {
