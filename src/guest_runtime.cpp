@@ -137,9 +137,12 @@ DllEntrySetupError PrepareDllMainCall(const PeMappedImage& image,
     const GuestMemoryError write_error =
         memory->WriteBytes(stack_pointer, frame, sizeof(frame));
     if (write_error != GuestMemoryError::None) {
-        memory->UnmapRegion(options.stack_base);
+        const GuestMemoryError cleanup_error =
+            memory->UnmapRange(options.stack_base, options.stack_size);
         if (out_memory_error != nullptr) {
-            *out_memory_error = write_error;
+            *out_memory_error = cleanup_error == GuestMemoryError::None
+                                    ? write_error
+                                    : cleanup_error;
         }
         return DllEntrySetupError::StackWriteFailed;
     }
@@ -1000,14 +1003,16 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     try {
         execution = backend->Execute(&cpu, memory, execution_options);
     } catch (...) {
-        memory->UnmapRegion(options.stack_base);
         DllEntryResult result{};
         result.status = DllEntryStatus::ExecutionFailed;
         result.execution_status = X86ExecutionStatus::BackendError;
+        result.cleanup_memory_error =
+            memory->UnmapRange(options.stack_base, options.stack_size);
         return result;
     }
 
-    memory->UnmapRegion(options.stack_base);
+    const GuestMemoryError cleanup_error =
+        memory->UnmapRange(options.stack_base, options.stack_size);
 
     DllEntryResult result{};
     result.execution_status = execution.status;
@@ -1015,11 +1020,13 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     result.return_value = cpu.eax;
     result.fault_address = execution.fault_address;
     result.interrupt_vector = execution.interrupt_vector;
+    result.cleanup_memory_error = cleanup_error;
 
     if (execution.instructions_executed > options.instruction_limit) {
         result.execution_status = X86ExecutionStatus::InstructionLimit;
     }
-    if (result.execution_status != X86ExecutionStatus::StopAddressReached ||
+    if (result.cleanup_memory_error != GuestMemoryError::None ||
+        result.execution_status != X86ExecutionStatus::StopAddressReached ||
         cpu.eip != options.return_address ||
         cpu.esp != stack_top) {
         result.status = DllEntryStatus::ExecutionFailed;

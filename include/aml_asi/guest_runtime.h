@@ -240,6 +240,8 @@ struct DllEntryResult {
     std::uint64_t instructions_executed = 0;
     std::uint32_t fault_address = 0;
     std::uint8_t interrupt_vector = 0;
+    // Reports failure to release the temporary guest stack after execution.
+    GuestMemoryError cleanup_memory_error = GuestMemoryError::None;
 };
 
 // Executes the PE32 DLL entry point using the Windows x86 stdcall ABI.
