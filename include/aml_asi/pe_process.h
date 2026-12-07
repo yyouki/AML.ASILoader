@@ -82,7 +82,7 @@ public:
                        Win32StaticTlsManager* static_tls_manager = nullptr,
                        Win32DynamicTlsManager* dynamic_tls_manager = nullptr) noexcept;
 
-    // Must be called before LoadAndAttach when static TLS management is enabled.
+    // Must be called before LoadAndAttach when either TLS manager is enabled.
     // The process's first TEB is registered without a DLL_THREAD_ATTACH event.
     Pe32DllThreadLifecycleResult RegisterInitialThread(
         Win32TebContext* teb) noexcept;
