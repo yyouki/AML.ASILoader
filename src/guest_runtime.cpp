@@ -156,6 +156,7 @@ DllEntrySetupError PrepareDllMainCall(const PeMappedImage& image,
     }
 
     *cpu = X86CpuState{};
+    cpu->segments = options.initial_segments;
     cpu->eip = image.entry_point;
     cpu->esp = stack_pointer;
     cpu->eflags = kInitialEflags;
