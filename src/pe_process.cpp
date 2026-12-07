@@ -243,8 +243,11 @@ bool Pe32DllLoadSession::HasResources() const noexcept {
 bool Pe32DllLoadSession::CleanupModule(
     ModuleRecord* module,
     Pe32DllLoadSessionResult* result) noexcept {
-    if (module == nullptr || result == nullptr || module->image == nullptr) {
+    if (module == nullptr || result == nullptr) {
         return false;
+    }
+    if (module->image == nullptr) {
+        return !module->mapped && !module->registered;
     }
 
     if (module->registered) {
