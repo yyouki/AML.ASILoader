@@ -521,7 +521,8 @@ bool TestLoadSessionRegistersStaticTlsForInitialAndWorkerThreads() {
     CHECK(tls_manager.GetModuleCount() == 0U);
     CHECK(tls_manager.GetThreadCount() == 0U);
     CHECK(modules.GetMappedModuleCount() == 0U);
-    CHECK(memory.GetRegionCount() == 2U);
+    // Both caller-owned TEB/vector pairs remain mapped until Destroy is called.
+    CHECK(memory.GetRegionCount() == 4U);
     CHECK(backend.events.size() == 8U);
     CHECK(backend.events[6].entry_point == root.entry_point);
     CHECK(backend.events[6].reason == 0U);
