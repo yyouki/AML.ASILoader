@@ -905,6 +905,10 @@ bool TestKernel32ModuleAndProcedureLookup() {
               sample_entry + aml_asi::kWin32LdrDataTableEntry32EntryPointOffset,
               &entry_value) && entry_value == mapped_module.entry_point);
     CHECK(read_peb_u32(
+              sample_entry + aml_asi::kWin32LdrDataTableEntry32FlagsOffset,
+              &entry_value) &&
+          entry_value == aml_asi::kWin32LdrDataTableEntry32ImageIsDllFlag);
+    CHECK(read_peb_u32(
               sample_entry + aml_asi::kWin32LdrDataTableEntry32TimeDateStampOffset,
               &entry_value) && entry_value == mapped_module.info.timestamp);
     CHECK(read_peb_u32(
