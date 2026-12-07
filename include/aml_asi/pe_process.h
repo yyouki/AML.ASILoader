@@ -88,6 +88,7 @@ private:
         PeMappedImage* image = nullptr;
         bool mapped = false;
         bool registered = false;
+        std::size_t source_candidate_index = static_cast<std::size_t>(-1);
     };
 
     bool HasResources() const noexcept;
