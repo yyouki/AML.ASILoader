@@ -13,6 +13,7 @@ constexpr std::size_t kMinimumStackSize = 4096U;
 constexpr std::size_t kMaximumStackSize = 16U * 1024U * 1024U;
 constexpr std::size_t kDllMainFrameSize = 16U;
 constexpr std::uint32_t kInitialEflags = 0x00000202U;
+constexpr std::uint32_t kDllProcessDetach = 0U;
 constexpr std::uint32_t kDllProcessAttach = 1U;
 constexpr GuestMemoryPermissions kKnownPermissions =
     kGuestMemoryRead | kGuestMemoryWrite | kGuestMemoryExecute;
@@ -67,7 +68,9 @@ DllEntrySetupError PrepareDllMainCall(const PeMappedImage& image,
         *out_memory_error = GuestMemoryError::None;
     }
     if (memory == nullptr || cpu == nullptr || out_stack_top == nullptr ||
-        options.instruction_limit == 0 || options.return_address == 0) {
+        options.instruction_limit == 0 || options.return_address == 0 ||
+        (options.reason != DllMainReason::ProcessAttach &&
+         options.reason != DllMainReason::ProcessDetach)) {
         return DllEntrySetupError::InvalidArgument;
     }
 
@@ -119,12 +122,17 @@ DllEntrySetupError PrepareDllMainCall(const PeMappedImage& image,
     const std::uint32_t stack_pointer =
         stack_top - static_cast<std::uint32_t>(kDllMainFrameSize);
 
+    const std::uint32_t reason =
+        options.reason == DllMainReason::ProcessAttach
+            ? kDllProcessAttach
+            : kDllProcessDetach;
+
     // At DllMain entry: [ESP]=return address, then hinstDLL, reason, reserved.
     std::uint8_t frame[kDllMainFrameSize]{};
     WriteU32(frame, options.return_address);
     WriteU32(frame + 4U, image.guest_base);
-    WriteU32(frame + 8U, kDllProcessAttach);
-    WriteU32(frame + 12U, 0U);
+    WriteU32(frame + 8U, reason);
+    WriteU32(frame + 12U, options.reserved);
 
     const GuestMemoryError write_error =
         memory->WriteBytes(stack_pointer, frame, sizeof(frame));
@@ -968,8 +976,14 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     X86CpuState cpu{};
     std::uint32_t stack_top = 0;
     GuestMemoryError memory_error = GuestMemoryError::None;
-    const DllEntrySetupError setup_error =
-        PrepareDllMainCall(image, memory, options, &cpu, &stack_top, &memory_error);
+    DllEntrySetupError setup_error = DllEntrySetupError::None;
+    try {
+        setup_error =
+            PrepareDllMainCall(image, memory, options, &cpu, &stack_top, &memory_error);
+    } catch (...) {
+        return SetupFailure(DllEntrySetupError::StackMappingFailed,
+                            GuestMemoryError::OutOfMemory);
+    }
     if (setup_error != DllEntrySetupError::None) {
         return SetupFailure(setup_error, memory_error);
     }
@@ -1012,8 +1026,218 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
         return result;
     }
 
-    result.status = cpu.eax != 0 ? DllEntryStatus::Accepted : DllEntryStatus::Rejected;
+    // Windows ignores DllMain's BOOL return for DLL_PROCESS_DETACH.
+    result.status =
+        (options.reason == DllMainReason::ProcessDetach || cpu.eax != 0U)
+            ? DllEntryStatus::Accepted
+            : DllEntryStatus::Rejected;
     return result;
+}
+
+Pe32DllLifecycle::Pe32DllLifecycle(
+    X86GuestMemory* memory,
+    X86ExecutionBackend* backend) noexcept
+    : memory_(memory), backend_(backend) {}
+
+Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
+    const PeMappedImage& root_image,
+    const PeMappedImage* const* dependencies_in_load_order,
+    std::size_t dependency_count,
+    const DllMainCallOptions& options) noexcept {
+    Pe32DllLifecycleResult result{};
+    constexpr std::size_t kMaximumDependencies = 256U;
+    constexpr std::uint16_t kMachineI386 = 0x014cU;
+    constexpr std::uint64_t kAddressSpaceSize = 0x100000000ULL;
+
+    if (memory_ == nullptr || backend_ == nullptr ||
+        (dependency_count != 0U && dependencies_in_load_order == nullptr) ||
+        dependency_count > kMaximumDependencies ||
+        options.instruction_limit == 0U) {
+        result.status = Pe32DllLifecycleStatus::InvalidArgument;
+        return result;
+    }
+    if (!attached_images_.empty()) {
+        result.status = Pe32DllLifecycleStatus::AlreadyInitialized;
+        result.attached_module_count = attached_images_.size();
+        return result;
+    }
+
+    struct OrderedImage {
+        const PeMappedImage* image = nullptr;
+        std::size_t source_index = 0U;
+    };
+
+    try {
+        std::vector<OrderedImage> ordered;
+        ordered.reserve(dependency_count + 1U);
+
+        const auto append_image = [&](const PeMappedImage* image,
+                                      std::size_t source_index) -> bool {
+            if (image == nullptr || image->guest_base == 0U ||
+                image->info.machine != kMachineI386 ||
+                image->info.image_size == 0U ||
+                image->bytes.size() != image->info.image_size) {
+                result.failed_image_index = source_index;
+                result.status = Pe32DllLifecycleStatus::InvalidArgument;
+                return false;
+            }
+
+            const std::uint64_t image_end =
+                static_cast<std::uint64_t>(image->guest_base) +
+                image->info.image_size;
+            if (image_end > kAddressSpaceSize) {
+                result.failed_image_index = source_index;
+                result.status = Pe32DllLifecycleStatus::InvalidArgument;
+                return false;
+            }
+
+            for (const OrderedImage& previous : ordered) {
+                const std::uint64_t previous_end =
+                    static_cast<std::uint64_t>(previous.image->guest_base) +
+                    previous.image->info.image_size;
+                if (image == previous.image ||
+                    (static_cast<std::uint64_t>(image->guest_base) < previous_end &&
+                     static_cast<std::uint64_t>(previous.image->guest_base) < image_end)) {
+                    result.failed_image_index = source_index;
+                    result.status = Pe32DllLifecycleStatus::InvalidArgument;
+                    return false;
+                }
+            }
+
+            if (image->entry_point != 0U &&
+                (image->entry_point < image->guest_base ||
+                 static_cast<std::uint64_t>(image->entry_point) >= image_end ||
+                 !memory_->IsMapped(image->entry_point, 1U, kGuestMemoryExecute))) {
+                result.failed_image_index = source_index;
+                result.status = Pe32DllLifecycleStatus::InvalidArgument;
+                return false;
+            }
+
+            ordered.push_back({image, source_index});
+            return true;
+        };
+
+        // Dependencies use the dependency-first plan order; root attaches last.
+        for (std::size_t index = 0U; index < dependency_count; ++index) {
+            if (!append_image(dependencies_in_load_order[index], index + 1U)) {
+                return result;
+            }
+        }
+        if (!append_image(&root_image, 0U)) {
+            return result;
+        }
+
+        std::size_t callable_image_count = 0U;
+        for (const OrderedImage& item : ordered) {
+            if (item.image->entry_point != 0U) {
+                ++callable_image_count;
+            }
+        }
+        attached_images_.reserve(callable_image_count);
+
+        DllMainCallOptions attach_options = options;
+        attach_options.reason = DllMainReason::ProcessAttach;
+        attach_options.reserved = 0U;
+        result.status = Pe32DllLifecycleStatus::Success;
+
+        for (const OrderedImage& item : ordered) {
+            if (item.image->entry_point == 0U) {
+                continue;  // A DLL without an entry point has no DllMain to call.
+            }
+
+            result.entry_result = RunPe32DllMain(
+                *item.image, memory_, backend_, attach_options);
+            if (result.entry_result.status != DllEntryStatus::Accepted) {
+                result.failed_image_index = item.source_index;
+                result.status =
+                    result.entry_result.status == DllEntryStatus::Rejected
+                        ? Pe32DllLifecycleStatus::AttachRejected
+                        : Pe32DllLifecycleStatus::AttachFailed;
+                break;
+            }
+            attached_images_.push_back({item.image, item.source_index});
+        }
+
+        if (result.status == Pe32DllLifecycleStatus::Success) {
+            result.attached_module_count = attached_images_.size();
+            return result;
+        }
+
+        // The failing DLL is not detached; only successful prior attaches roll back.
+        DllMainCallOptions detach_options = options;
+        detach_options.reason = DllMainReason::ProcessDetach;
+        detach_options.reserved = 0U;
+        while (!attached_images_.empty()) {
+            const AttachedImage attached = attached_images_.back();
+            const DllEntryResult detach_result = RunPe32DllMain(
+                *attached.image, memory_, backend_, detach_options);
+            if (detach_result.status != DllEntryStatus::Accepted) {
+                result.rollback_entry_result = detach_result;
+                result.status = Pe32DllLifecycleStatus::RollbackFailed;
+                break;
+            }
+            attached_images_.pop_back();
+            ++result.detached_module_count;
+        }
+        result.attached_module_count = attached_images_.size();
+        return result;
+    } catch (...) {
+        result.status = Pe32DllLifecycleStatus::OutOfMemory;
+        result.attached_module_count = attached_images_.size();
+        return result;
+    }
+}
+
+Pe32DllLifecycleResult Pe32DllLifecycle::Detach(
+    std::uint32_t reserved,
+    const DllMainCallOptions& options) noexcept {
+    Pe32DllLifecycleResult result{};
+    if (memory_ == nullptr || backend_ == nullptr ||
+        options.instruction_limit == 0U) {
+        result.status = Pe32DllLifecycleStatus::InvalidArgument;
+        result.attached_module_count = attached_images_.size();
+        return result;
+    }
+
+    DllMainCallOptions detach_options = options;
+    detach_options.reason = DllMainReason::ProcessDetach;
+    detach_options.reserved = reserved;
+
+    while (!attached_images_.empty()) {
+        const AttachedImage attached = attached_images_.back();
+        result.entry_result = RunPe32DllMain(
+            *attached.image, memory_, backend_, detach_options);
+        if (result.entry_result.status != DllEntryStatus::Accepted) {
+            result.status = Pe32DllLifecycleStatus::DetachFailed;
+            result.failed_image_index = attached.source_index;
+            result.attached_module_count = attached_images_.size();
+            return result;
+        }
+        attached_images_.pop_back();
+        ++result.detached_module_count;
+    }
+
+    result.status = Pe32DllLifecycleStatus::Success;
+    result.attached_module_count = 0U;
+    return result;
+}
+
+std::size_t Pe32DllLifecycle::GetAttachedModuleCount() const noexcept {
+    return attached_images_.size();
+}
+
+const char* Pe32DllLifecycleStatusName(Pe32DllLifecycleStatus status) noexcept {
+    switch (status) {
+        case Pe32DllLifecycleStatus::Success: return "success";
+        case Pe32DllLifecycleStatus::InvalidArgument: return "invalid DLL lifecycle argument";
+        case Pe32DllLifecycleStatus::AlreadyInitialized: return "DLL image set is already attached";
+        case Pe32DllLifecycleStatus::AttachRejected: return "DLL_PROCESS_ATTACH was rejected";
+        case Pe32DllLifecycleStatus::AttachFailed: return "DLL_PROCESS_ATTACH execution failed";
+        case Pe32DllLifecycleStatus::DetachFailed: return "DLL_PROCESS_DETACH execution failed";
+        case Pe32DllLifecycleStatus::RollbackFailed: return "DLL attach rollback failed";
+        case Pe32DllLifecycleStatus::OutOfMemory: return "unable to allocate DLL lifecycle state";
+    }
+    return "unknown DLL lifecycle status";
 }
 
 const char* GuestMemoryErrorName(GuestMemoryError error) noexcept {

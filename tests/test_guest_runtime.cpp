@@ -22,6 +22,80 @@ std::uint32_t ReadU32(const std::uint8_t* bytes) {
            (static_cast<std::uint32_t>(bytes[3]) << 24U);
 }
 
+struct DllLifecycleEvent {
+    std::uint32_t entry_point = 0U;
+    std::uint32_t module_handle = 0U;
+    std::uint32_t reason = 0U;
+    std::uint32_t reserved = 0U;
+};
+
+class DllLifecycleBackend final : public aml_asi::X86ExecutionBackend {
+public:
+    explicit DllLifecycleBackend(std::uint32_t stack_top,
+                                 std::uint32_t rejected_attach_entry = 0U,
+                                 std::uint32_t failed_detach_entry_once = 0U)
+        : stack_top_(stack_top),
+          rejected_attach_entry_(rejected_attach_entry),
+          failed_detach_entry_once_(failed_detach_entry_once) {}
+
+    aml_asi::X86ExecutionResult Execute(
+        aml_asi::X86CpuState* cpu,
+        aml_asi::X86GuestMemory* memory,
+        const aml_asi::X86ExecutionOptions& options) override {
+        if (cpu == nullptr || memory == nullptr) {
+            return {aml_asi::X86ExecutionStatus::InvalidState, 0U, 0U};
+        }
+
+        std::uint8_t frame[16U]{};
+        if (memory->ReadBytes(cpu->esp, frame, sizeof(frame)) !=
+            aml_asi::GuestMemoryError::None) {
+            return {aml_asi::X86ExecutionStatus::MemoryFault, 0U, cpu->esp};
+        }
+        const DllLifecycleEvent event{
+            cpu->eip, ReadU32(frame + 4U), ReadU32(frame + 8U),
+            ReadU32(frame + 12U)};
+        events.push_back(event);
+
+        if (event.reason == 0U &&
+            event.entry_point == failed_detach_entry_once_ &&
+            !detach_failure_used_) {
+            detach_failure_used_ = true;
+            return {aml_asi::X86ExecutionStatus::BackendError, 5U, event.entry_point};
+        }
+
+        // Attach may reject; detach returns FALSE deliberately to verify Windows ignores it.
+        cpu->eax = (event.reason == 1U &&
+                    event.entry_point == rejected_attach_entry_) ? 0U : 0U;
+        if (event.reason == 1U &&
+            event.entry_point != rejected_attach_entry_) {
+            cpu->eax = 1U;
+        }
+        cpu->eip = options.stop_address;
+        cpu->esp = stack_top_;
+        return {aml_asi::X86ExecutionStatus::StopAddressReached, 5U, 0U};
+    }
+
+    std::vector<DllLifecycleEvent> events;
+
+private:
+    std::uint32_t stack_top_;
+    std::uint32_t rejected_attach_entry_;
+    std::uint32_t failed_detach_entry_once_;
+    bool detach_failure_used_ = false;
+};
+
+aml_asi::PeMappedImage MakeLifecycleMappedImage(
+    aml_asi::X86GuestMemory* memory,
+    std::uint32_t guest_base) {
+    aml_asi::PeMappedImage image = MakeMappablePeImage(guest_base);
+    image.entry_point = guest_base + 0x1000U;
+    if (aml_asi::MapPe32ImageIntoGuestMemory(image, memory) !=
+        aml_asi::GuestMemoryError::None) {
+        image.bytes.clear();
+    }
+    return image;
+}
+
 class RecordingBackend final : public aml_asi::X86ExecutionBackend {
 public:
     RecordingBackend(std::uint32_t expected_stack_top,
@@ -641,6 +715,154 @@ bool TestPeImageUnmappingPreflightsAllRegionsBeforeChangingMemory() {
 
 }  // namespace
 
+bool TestDllLifecycleAttachesDependencyFirstAndDetachesReverse() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::DllMainCallOptions options{};
+    DllLifecycleBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::PeMappedImage root =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    aml_asi::PeMappedImage first =
+        MakeLifecycleMappedImage(&memory, 0x10000000U);
+    aml_asi::PeMappedImage second =
+        MakeLifecycleMappedImage(&memory, 0x11000000U);
+    CHECK(!root.bytes.empty() && !first.bytes.empty() && !second.bytes.empty());
+
+    const aml_asi::PeMappedImage* dependencies[] = {&first, &second};
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+    const aml_asi::Pe32DllLifecycleResult attach_result =
+        lifecycle.Attach(root, dependencies, 2U, options);
+    CHECK(attach_result.status == aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(attach_result.attached_module_count == 3U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 3U);
+    CHECK(backend.events.size() == 3U);
+    CHECK(backend.events[0].entry_point == first.entry_point);
+    CHECK(backend.events[1].entry_point == second.entry_point);
+    CHECK(backend.events[2].entry_point == root.entry_point);
+    for (const DllLifecycleEvent& event : backend.events) {
+        CHECK(event.reason == 1U);
+        CHECK(event.reserved == 0U);
+        CHECK(event.module_handle != 0U);
+    }
+
+    const aml_asi::Pe32DllLifecycleResult second_attach =
+        lifecycle.Attach(root, dependencies, 2U, options);
+    CHECK(second_attach.status == aml_asi::Pe32DllLifecycleStatus::AlreadyInitialized);
+    CHECK(backend.events.size() == 3U);
+
+    const aml_asi::Pe32DllLifecycleResult detach_result = lifecycle.Detach(1U, options);
+    CHECK(detach_result.status == aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(detach_result.detached_module_count == 3U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 0U);
+    CHECK(backend.events.size() == 6U);
+    CHECK(backend.events[3].entry_point == root.entry_point);
+    CHECK(backend.events[4].entry_point == second.entry_point);
+    CHECK(backend.events[5].entry_point == first.entry_point);
+    for (std::size_t index = 3U; index < backend.events.size(); ++index) {
+        CHECK(backend.events[index].reason == 0U);
+        CHECK(backend.events[index].reserved == 1U);
+        CHECK(backend.events[index].module_handle != 0U);
+    }
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(first, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(second, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+bool TestDllLifecycleRejectRollsBackPreviouslyAttachedModules() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::DllMainCallOptions options{};
+    aml_asi::PeMappedImage root =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    aml_asi::PeMappedImage first =
+        MakeLifecycleMappedImage(&memory, 0x10000000U);
+    aml_asi::PeMappedImage rejected =
+        MakeLifecycleMappedImage(&memory, 0x11000000U);
+    CHECK(!root.bytes.empty() && !first.bytes.empty() && !rejected.bytes.empty());
+
+    DllLifecycleBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size),
+        rejected.entry_point);
+    const aml_asi::PeMappedImage* dependencies[] = {&first, &rejected};
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+    const aml_asi::Pe32DllLifecycleResult result =
+        lifecycle.Attach(root, dependencies, 2U, options);
+    CHECK(result.status == aml_asi::Pe32DllLifecycleStatus::AttachRejected);
+    CHECK(result.failed_image_index == 2U);
+    CHECK(result.detached_module_count == 1U);
+    CHECK(result.attached_module_count == 0U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 0U);
+    CHECK(backend.events.size() == 3U);
+    CHECK(backend.events[0].entry_point == first.entry_point);
+    CHECK(backend.events[0].reason == 1U);
+    CHECK(backend.events[1].entry_point == rejected.entry_point);
+    CHECK(backend.events[1].reason == 1U);
+    CHECK(backend.events[2].entry_point == first.entry_point);
+    CHECK(backend.events[2].reason == 0U);
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(first, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(rejected, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+bool TestDllLifecycleDetachFailureRetainsRetryableState() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::DllMainCallOptions options{};
+    aml_asi::PeMappedImage root =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    aml_asi::PeMappedImage first =
+        MakeLifecycleMappedImage(&memory, 0x10000000U);
+    aml_asi::PeMappedImage second =
+        MakeLifecycleMappedImage(&memory, 0x11000000U);
+    CHECK(!root.bytes.empty() && !first.bytes.empty() && !second.bytes.empty());
+
+    DllLifecycleBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size),
+        0U, second.entry_point);
+    const aml_asi::PeMappedImage* dependencies[] = {&first, &second};
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+    CHECK(lifecycle.Attach(root, dependencies, 2U, options).status ==
+          aml_asi::Pe32DllLifecycleStatus::Success);
+
+    const aml_asi::Pe32DllLifecycleResult failed_detach = lifecycle.Detach(0U, options);
+    CHECK(failed_detach.status == aml_asi::Pe32DllLifecycleStatus::DetachFailed);
+    CHECK(failed_detach.failed_image_index == 2U);
+    CHECK(failed_detach.detached_module_count == 1U);
+    CHECK(failed_detach.attached_module_count == 2U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 2U);
+
+    const aml_asi::Pe32DllLifecycleResult retry = lifecycle.Detach(0U, options);
+    CHECK(retry.status == aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(retry.detached_module_count == 2U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 0U);
+
+    CHECK(backend.events.size() == 7U);
+    CHECK(backend.events[3].entry_point == root.entry_point);
+    CHECK(backend.events[3].reason == 0U);
+    CHECK(backend.events[4].entry_point == second.entry_point);
+    CHECK(backend.events[4].reason == 0U);
+    CHECK(backend.events[5].entry_point == second.entry_point);
+    CHECK(backend.events[5].reason == 0U);
+    CHECK(backend.events[6].entry_point == first.entry_point);
+    CHECK(backend.events[6].reason == 0U);
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(first, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(second, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
 int main() {
     const bool passed =
         TestPeImageUnmappingRemovesOnlyItsExactRegions() &&
@@ -657,11 +879,14 @@ int main() {
         TestEntryPointMustBeExecutable() &&
         TestDllMainForwardsSoftwareInterruptCallback() &&
         TestDllMainFailsWhenSoftwareInterruptIsRejected() &&
-        TestBackendFailureDoesNotReportDllSuccess();
+        TestBackendFailureDoesNotReportDllSuccess() &&
+        TestDllLifecycleAttachesDependencyFirstAndDetachesReverse() &&
+        TestDllLifecycleRejectRollsBackPreviouslyAttachedModules() &&
+        TestDllLifecycleDetachFailureRetainsRetryableState();
 
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (15 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (18 cases).\n";
     return 0;
 }

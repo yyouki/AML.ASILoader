@@ -196,11 +196,18 @@ public:
                                        const X86ExecutionOptions& options) = 0;
 };
 
+enum class DllMainReason : std::uint32_t {
+    ProcessDetach = 0U,
+    ProcessAttach = 1U,
+};
+
 struct DllMainCallOptions {
     std::uint32_t stack_base = 0x70000000U;
     std::size_t stack_size = 64U * 1024U;
     std::uint32_t return_address = 0xffff0000U;
     std::uint64_t instruction_limit = 10'000'000U;
+    DllMainReason reason = DllMainReason::ProcessAttach;
+    std::uint32_t reserved = 0U;
     X86SoftwareInterruptHandler software_interrupt_handler = nullptr;
     void* software_interrupt_user_data = nullptr;
 };
@@ -235,13 +242,70 @@ struct DllEntryResult {
     std::uint8_t interrupt_vector = 0;
 };
 
-// Executes the PE32 DLL entry point using the Windows x86 stdcall ABI:
-// DllMain(hinstDLL, DLL_PROCESS_ATTACH, nullptr). The caller must map the
-// guest image first and mark its entry-point region executable.
+// Executes the PE32 DLL entry point using the Windows x86 stdcall ABI.
+// Supports DLL_PROCESS_ATTACH and DLL_PROCESS_DETACH; the latter ignores
+// DllMain's BOOL return value. The caller must map the image and mark its
+// entry-point region executable.
 DllEntryResult RunPe32DllMain(const PeMappedImage& image,
                               X86GuestMemory* memory,
                               X86ExecutionBackend* backend,
                               const DllMainCallOptions& options = {});
+
+enum class Pe32DllLifecycleStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    AlreadyInitialized,
+    AttachRejected,
+    AttachFailed,
+    DetachFailed,
+    RollbackFailed,
+    OutOfMemory,
+};
+
+struct Pe32DllLifecycleResult {
+    Pe32DllLifecycleStatus status = Pe32DllLifecycleStatus::InvalidArgument;
+    DllEntryResult entry_result{};
+    DllEntryResult rollback_entry_result{};
+    std::size_t failed_image_index = static_cast<std::size_t>(-1);
+    std::size_t attached_module_count = 0U;
+    std::size_t detached_module_count = 0U;
+};
+
+// Coordinates process attach/detach only. Dependencies must be supplied in
+// dependency-first order; the root image is attached last and detached first.
+// The caller owns mappings/registrations; image objects and mappings must remain
+// valid until Detach completes. This class does not map, register, or bind images.
+class Pe32DllLifecycle final {
+public:
+    Pe32DllLifecycle(X86GuestMemory* memory,
+                     X86ExecutionBackend* backend) noexcept;
+
+    Pe32DllLifecycleResult Attach(
+        const PeMappedImage& root_image,
+        const PeMappedImage* const* dependencies_in_load_order,
+        std::size_t dependency_count,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    // reserved is forwarded to DLL_PROCESS_DETACH (normally zero; nonzero
+    // indicates process termination). A failed detach retains remaining state.
+    Pe32DllLifecycleResult Detach(
+        std::uint32_t reserved = 0U,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    std::size_t GetAttachedModuleCount() const noexcept;
+
+private:
+    struct AttachedImage {
+        const PeMappedImage* image = nullptr;
+        std::size_t source_index = 0U;
+    };
+
+    X86GuestMemory* memory_;
+    X86ExecutionBackend* backend_;
+    std::vector<AttachedImage> attached_images_;
+};
+
+const char* Pe32DllLifecycleStatusName(Pe32DllLifecycleStatus status) noexcept;
 
 const char* GuestMemoryErrorName(GuestMemoryError error) noexcept;
 const char* DllEntrySetupErrorName(DllEntrySetupError error) noexcept;
