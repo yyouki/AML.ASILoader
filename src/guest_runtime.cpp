@@ -1227,8 +1227,11 @@ const char* TlsCallbackStatusName(TlsCallbackStatus status) noexcept {
 
 Pe32DllLifecycle::Pe32DllLifecycle(
     X86GuestMemory* memory,
-    X86ExecutionBackend* backend) noexcept
-    : memory_(memory), backend_(backend) {}
+    X86ExecutionBackend* backend,
+    Win32ModuleContext* module_context) noexcept
+    : memory_(memory),
+      backend_(backend),
+      module_context_(module_context) {}
 
 bool Pe32DllLifecycle::DetachAttachedImage(
     AttachedImage* attached,
@@ -1317,6 +1320,19 @@ bool Pe32DllLifecycle::DetachAttachedImage(
         }
         attached->dllmain_attached = false;
         attached->dllmain_detach_pending = false;
+    }
+
+    if (attached->loader_initialized) {
+        if (module_context_ == nullptr ||
+            !module_context_->SetMappedModuleInitialized(
+                attached->image->guest_base, false)) {
+            result->failed_image_index = attached->source_index;
+            result->status = rollback
+                ? Pe32DllLifecycleStatus::RollbackFailed
+                : Pe32DllLifecycleStatus::DetachFailed;
+            return false;
+        }
+        attached->loader_initialized = false;
     }
 
     return true;
@@ -1502,8 +1518,23 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
                 current.dllmain_attached = true;
             }
 
-            if (current.tls_callbacks_attached != 0U ||
-                current.dllmain_attached) {
+            if (module_context_ != nullptr) {
+                if (!module_context_->SetMappedModuleInitialized(
+                        image.guest_base, true)) {
+                    result.failed_image_index = item.source_index;
+                    result.status = Pe32DllLifecycleStatus::AttachFailed;
+                    if (current.tls_callbacks_attached != 0U ||
+                        current.dllmain_attached) {
+                        attached_images_.push_back(current);
+                    }
+                    break;
+                }
+                current.loader_initialized = true;
+                // Track even DLLs without DllMain or TLS callbacks so their
+                // initialization-order membership is removed during unload.
+                attached_images_.push_back(current);
+            } else if (current.tls_callbacks_attached != 0U ||
+                       current.dllmain_attached) {
                 attached_images_.push_back(current);
             }
         }
