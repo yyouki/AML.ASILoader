@@ -87,6 +87,7 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
         return Win32PebStatus::MappingFailed;
     }
     mapped_ = true;
+    loader_modules_ = {};
 
     // PEB fields point to bounded RTL_BITMAP descriptors in the owned metadata page.
     constexpr std::uint32_t kBitmapDescriptorSize = 8U;
@@ -190,6 +191,7 @@ Win32PebStatus Win32PebContext::Destroy() noexcept {
             return Win32PebStatus::UnmapFailed;
         }
         mapped_ = false;
+        loader_modules_ = {};
     }
     return Win32PebStatus::Success;
 }
