@@ -548,6 +548,75 @@ bool TestDllMainUsesWindowsStdcallFrame() {
     return true;
 }
 
+class StackMutatingBackend final : public aml_asi::X86ExecutionBackend {
+public:
+    explicit StackMutatingBackend(bool remove_middle_region)
+        : remove_middle_region_(remove_middle_region) {}
+
+    aml_asi::X86ExecutionResult Execute(
+        aml_asi::X86CpuState* cpu,
+        aml_asi::X86GuestMemory* memory,
+        const aml_asi::X86ExecutionOptions& options) override {
+        if (cpu == nullptr || memory == nullptr) {
+            return {aml_asi::X86ExecutionStatus::InvalidState, 0U, 0U};
+        }
+
+        aml_asi::GuestMemoryPermissions previous = 0U;
+        const std::uint32_t middle = cpu->esp + 4U;
+        const aml_asi::GuestMemoryError protect_error = memory->ProtectRange(
+            middle, 4U, aml_asi::kGuestMemoryRead, &previous);
+        if (protect_error != aml_asi::GuestMemoryError::None) {
+            return {aml_asi::X86ExecutionStatus::MemoryFault, 0U, middle};
+        }
+
+        if (remove_middle_region_) {
+            const aml_asi::GuestMemoryError unmap_error =
+                memory->UnmapRange(middle, 4U);
+            if (unmap_error != aml_asi::GuestMemoryError::None) {
+                return {aml_asi::X86ExecutionStatus::BackendError, 0U, middle};
+            }
+        }
+
+        cpu->eax = 1U;
+        cpu->eip = options.stop_address;
+        cpu->esp += 16U;  // Simulate the stdcall RET 16 cleanup.
+        return {aml_asi::X86ExecutionStatus::StopAddressReached, 3U, 0U};
+    }
+
+private:
+    bool remove_middle_region_;
+};
+
+bool TestDllMainCleansSplitStackMappings() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
+    const aml_asi::DllMainCallOptions options{};
+    StackMutatingBackend backend(false);
+
+    const aml_asi::DllEntryResult result =
+        aml_asi::RunPe32DllMain(image, &memory, &backend, options);
+    CHECK(result.status == aml_asi::DllEntryStatus::Accepted);
+    CHECK(result.cleanup_memory_error == aml_asi::GuestMemoryError::None);
+    CHECK(!memory.IsAddressMapped(options.stack_base, options.stack_size));
+    return true;
+}
+
+bool TestDllMainReportsIncompleteStackCleanup() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
+    const aml_asi::DllMainCallOptions options{};
+    StackMutatingBackend backend(true);
+
+    const aml_asi::DllEntryResult result =
+        aml_asi::RunPe32DllMain(image, &memory, &backend, options);
+    CHECK(result.status == aml_asi::DllEntryStatus::ExecutionFailed);
+    CHECK(result.execution_status ==
+          aml_asi::X86ExecutionStatus::StopAddressReached);
+    CHECK(result.cleanup_memory_error == aml_asi::GuestMemoryError::Unmapped);
+    CHECK(memory.GetRegionCount() > 0U);
+    return true;
+}
+
 bool TestDllMainFalseReturnIsRejected() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
@@ -873,6 +942,8 @@ int main() {
         TestInstructionFetchEnforcesExecutePermission() &&
         TestInstructionFetchStopsAtNonExecutableBoundary() &&
         TestDllMainUsesWindowsStdcallFrame() &&
+        TestDllMainCleansSplitStackMappings() &&
+        TestDllMainReportsIncompleteStackCleanup() &&
         TestDllMainFalseReturnIsRejected() &&
         TestEntryPointMustBeExecutable() &&
         TestDllMainForwardsSoftwareInterruptCallback() &&
@@ -885,6 +956,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (18 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (20 cases).\n";
     return 0;
 }

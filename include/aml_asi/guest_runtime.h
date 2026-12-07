@@ -178,6 +178,8 @@ struct X86ExecutionResult {
     // For SoftwareInterruptUnhandled, this is the address of INT imm8.
     std::uint32_t fault_address = 0;
     std::uint8_t interrupt_vector = 0;
+    // Reports failure to release the temporary guest stack after execution.
+    GuestMemoryError cleanup_memory_error = GuestMemoryError::None;
 };
 
 // Implementations own the CPU emulator. They must enforce the instruction
