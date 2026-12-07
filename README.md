@@ -72,6 +72,7 @@ For host-side tests:
 - The guest runtime is an execution contract only. It provides no CPU emulator or instruction decoder.
 - PE32+ / x86-64, delay imports, TLS callbacks, exception/unwind registration, activation contexts, and other advanced loader behaviors are not implemented.
 - The host can map and register a bounded dependency catalog in dependency-first order. The operation rolls back successfully registered dependencies in reverse order if mapping or registration fails; import binding and DLL entry-point execution remain separate caller-controlled steps.
+- After mapping and registration, the host can resolve imports for the root image and all supplied dependencies as one IAT transaction. Every target is validated and every guest IAT slot is snapshotted before writes; guest memory is updated first, and the host image buffers are synchronized only after the full batch succeeds.
 - A valid PE file is not necessarily a compatible GTA plugin. Game-specific addresses, calling conventions, hooks, DirectX/RenderWare assumptions, and plugin dependencies require separate compatibility work.
 
 No GTA SA game files or third-party ASI binaries are included.

@@ -135,6 +135,35 @@ struct Win32DependencyLoadResult {
     std::size_t loaded_module_count = 0U;
 };
 
+constexpr std::size_t kWin32MaximumMappedImportImages =
+    kWin32MaximumDependencyCandidates + 1U;
+constexpr std::size_t kWin32MaximumMappedImportBindings = 65536U;
+
+enum class Win32MappedImportBindingStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    InvalidImage,
+    CapacityExceeded,
+    ImportResolutionFailed,
+    GuestMemoryAccessFailed,
+    GuestMemoryWriteFailed,
+    RollbackFailed,
+    OutOfMemory,
+};
+
+// Reports an all-images IAT transaction. On failure, no host image mirror is
+// changed; rollback_memory_error identifies a guest-memory rollback failure.
+struct Win32MappedImportBindingResult {
+    Win32MappedImportBindingStatus status =
+        Win32MappedImportBindingStatus::InvalidArgument;
+    PeMapError pe_error = PeMapError::None;
+    GuestMemoryError memory_error = GuestMemoryError::None;
+    GuestMemoryError rollback_memory_error = GuestMemoryError::None;
+    std::size_t failed_image_index = static_cast<std::size_t>(-1);
+    std::size_t failed_import_index = static_cast<std::size_t>(-1);
+    std::size_t bound_import_count = 0U;
+};
+
 // A parsed dependency candidate. The planner returns candidate indices in
 // dependency-first order; it does not map, register, bind, or execute images.
 struct Win32DependencyImage {
@@ -186,6 +215,15 @@ public:
         std::size_t candidate_count,
         X86GuestMemory* guest_memory) noexcept;
 
+    // Resolves imports for the root image followed by all supplied dependencies.
+    // Every image must already be mapped; dependency images must be registered.
+    // Every IAT slot must be guest-readable and writable. All imports are resolved
+    // and snapshotted before any write; host image buffers update only after success.
+    Win32MappedImportBindingResult BindMappedImageSetImports(
+        PeMappedImage* const* images,
+        std::size_t image_count,
+        X86GuestMemory* guest_memory) noexcept;
+
 
     // Resolves kernel32.dll to its thunk table, or a registered PE DLL to its
     // guest image base. A null name (main executable lookup) is unsupported.
@@ -200,8 +238,8 @@ public:
                                  const char* function_name,
                                  std::uint32_t* out_guest_address) noexcept;
 
-    // Binds imports to registered modules and built kernel32 thunks. IAT writes
-    // commit only after all imports resolve and each target remains guest-mapped.
+    // Binds imports in the host-side PeMappedImage::bytes buffer only; it does
+    // not write guest memory. Use BindMappedImageSetImports for mapped IATs.
     PeMapError BindImports(PeMappedImage* image,
                            const X86GuestMemory* guest_memory) noexcept;
 
@@ -228,6 +266,8 @@ const char* Win32DependencyPlanStatusName(
     Win32DependencyPlanStatus status) noexcept;
 const char* Win32DependencyLoadStatusName(
     Win32DependencyLoadStatus status) noexcept;
+const char* Win32MappedImportBindingStatusName(
+    Win32MappedImportBindingStatus status) noexcept;
 
 // A bounded virtual address arena backed only by X86GuestMemory. It never
 // allocates or changes protection on native Android process memory.
