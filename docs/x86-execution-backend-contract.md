@@ -183,17 +183,6 @@ Likewise, a CPU backend does not implement the Windows loader, the complete
 Win32 API, DirectX, RenderWare, or the GTA San Andreas PC plugin API. Those are
 separate compatibility layers.
 
-Consequently, the existing contract is not sufficient to claim broad
-compatibility with arbitrary Windows ASI plugins. Many plugins can depend on
-segment-based thread state, TLS, structured exception handling, floating-point
-or SIMD instructions, or particular CPU features. Those capabilities require
-separate API and runtime work, plus engine-specific tests, before they can be
-advertised.
-
-Likewise, a CPU backend does not implement the Windows loader, the complete
-Win32 API, DirectX, RenderWare, or the GTA San Andreas PC plugin API. Those are
-separate compatibility layers.
-
 ## 7. Backend conformance test matrix
 
 A concrete backend MUST pass the same deterministic test vectors on Android
