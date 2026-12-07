@@ -1462,9 +1462,6 @@ bool TestDllLifecycleThreadNotificationsUseStaticTlsAndRetryDetach() {
         0x61000000U, 0x60ff0000U);
     CHECK(primary_teb.Initialize() == aml_asi::Win32TebStatus::Success);
 
-    aml_asi::Pe32DllLifecycle lifecycle(&memory, nullptr);
-    // The backend is installed below after the callback list is constructed.
-    (void)lifecycle;
     const std::uint32_t callback_addresses[] = {
         dependency.guest_base + 0x1100U,
         dependency.guest_base + 0x1200U,
@@ -1473,8 +1470,6 @@ bool TestDllLifecycleThreadNotificationsUseStaticTlsAndRetryDetach() {
     };
 
     // Static TLS is available to the process-attach callbacks on the first thread.
-    aml_asi::Pe32DllLifecycleResult unused_process_result{};
-    (void)unused_process_result;
     CHECK(tls_manager.GetThreadCount() == 0U);
 
     // Recreate the lifecycle with its execution backend and register the first thread.
@@ -1507,8 +1502,8 @@ bool TestDllLifecycleThreadNotificationsUseStaticTlsAndRetryDetach() {
     CHECK(ReadU32(tls_bytes + 4U) == 0U);
 
     const aml_asi::PeMappedImage* dependencies[] = {&dependency};
-    aml_asi::DllMainCallOptions primary_options = options;
-    CHECK(primary_teb.ApplyToDllMainOptions(&primary_options));
+    // The lifecycle picks up the initial thread's FS base automatically.
+    const aml_asi::DllMainCallOptions primary_options = options;
     const auto process_attach = threaded_lifecycle.Attach(
         root, dependencies, 1U, primary_options);
     CHECK(process_attach.status == aml_asi::Pe32DllLifecycleStatus::Success);
@@ -1524,6 +1519,14 @@ bool TestDllLifecycleThreadNotificationsUseStaticTlsAndRetryDetach() {
         &memory, &worker_thread_context, 1U, 0x50002000U, 0x50003000U,
         0x61010000U, 0x61000000U);
     CHECK(worker_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    aml_asi::Win32StaticTlsManager mismatched_tls_manager(&memory);
+    const auto mismatched_manager = threaded_lifecycle.AttachThread(
+        &worker_teb, &mismatched_tls_manager, options);
+    CHECK(mismatched_manager.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::StaticTlsManagerMismatch);
+    CHECK(tls_manager.GetThreadCount() == 1U);
+    CHECK(mismatched_tls_manager.GetThreadCount() == 0U);
 
     const auto thread_attach = threaded_lifecycle.AttachThread(
         &worker_teb, &tls_manager, options);
@@ -1672,6 +1675,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (26 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (27 cases).\n";
     return 0;
 }
