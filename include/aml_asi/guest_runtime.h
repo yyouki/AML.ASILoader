@@ -229,10 +229,11 @@ struct DllMainCallOptions {
     std::uint64_t instruction_limit = 10'000'000U;
     DllMainReason reason = DllMainReason::ProcessAttach;
     std::uint32_t reserved = 0U;
-    // Initial x86 segment selectors and hidden descriptor-cache state for DllMain.
-    X86SegmentState initial_segments{};
     X86SoftwareInterruptHandler software_interrupt_handler = nullptr;
     void* software_interrupt_user_data = nullptr;
+    // Appended to preserve the existing aggregate-initialization field order.
+    // Initial x86 segment selectors and hidden descriptor-cache state for DllMain.
+    X86SegmentState initial_segments{};
 };
 
 enum class DllEntrySetupError : std::uint8_t {
