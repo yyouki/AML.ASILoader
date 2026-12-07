@@ -30,6 +30,7 @@ enum class Pe32DllLoadSessionStatus : std::uint8_t {
     StaticTlsManagerRequired,
     StaticTlsRegistrationFailed,
     StaticTlsUnregistrationFailed,
+    DynamicTlsUnregistrationFailed,
     AttachFailed,
     AttachRollbackPending,
     DetachFailed,
@@ -49,6 +50,7 @@ struct Pe32DllLoadSessionResult {
     Pe32DllLifecycleResult lifecycle_result{};
     Pe32DllThreadLifecycleResult thread_lifecycle_result{};
     Win32StaticTlsStatus static_tls_status = Win32StaticTlsStatus::Success;
+    Win32DynamicTlsStatus dynamic_tls_status = Win32DynamicTlsStatus::Success;
     GuestMemoryError cleanup_memory_error = GuestMemoryError::None;
     bool cleanup_registry_error = false;
     std::size_t failed_candidate_index = static_cast<std::size_t>(-1);
@@ -56,14 +58,15 @@ struct Pe32DllLoadSessionResult {
     bool resources_retained = false;
 };
 
-// Owns the guest mappings, module registrations, and optional static-TLS
-// registrations for one loaded DLL set. It maps/registers the root, loads
+// Owns the guest mappings, module registrations, and optional static/dynamic
+// TLS registrations for one loaded DLL set. It maps/registers the root, loads
 // dependencies in dependency-first order, binds all IATs transactionally,
 // registers TLS-bearing images, and invokes process lifecycle notifications.
-// When a Win32StaticTlsManager is supplied, RegisterInitialThread must be
-// called before LoadAndAttach. AttachThread/DetachThread coordinate worker
-// TEBs with that same manager. DetachAndUnload refuses to unload while workers
-// remain attached and releases TLS before unmapping its owning image.
+// When either TLS manager is supplied, RegisterInitialThread must be called
+// before LoadAndAttach. AttachThread/DetachThread coordinate worker TEBs with
+// the configured managers. Dynamic TLS API contexts can be produced for each
+// registered thread. DetachAndUnload refuses to unload while workers remain
+// attached and releases TLS before unmapping its owning image.
 // Call DetachAndUnload explicitly; this class does not run guest code from its
 // destructor. The caller must keep supplied images, TEBs, contexts, and the
 // optional static-TLS manager alive for the session and must not independently
@@ -76,7 +79,8 @@ public:
     Pe32DllLoadSession(X86GuestMemory* memory,
                        Win32ModuleContext* module_context,
                        X86ExecutionBackend* backend,
-                       Win32StaticTlsManager* static_tls_manager = nullptr) noexcept;
+                       Win32StaticTlsManager* static_tls_manager = nullptr,
+                       Win32DynamicTlsManager* dynamic_tls_manager = nullptr) noexcept;
 
     // Must be called before LoadAndAttach when static TLS management is enabled.
     // The process's first TEB is registered without a DLL_THREAD_ATTACH event.
@@ -90,6 +94,12 @@ public:
     Pe32DllThreadLifecycleResult DetachThread(
         Win32TebContext* teb,
         const DllMainCallOptions& options = {}) noexcept;
+
+    // Fills a per-thread dynamic-TLS context only while the session owns that
+    // thread's registration. The caller owns the returned context's lifetime.
+    bool CreateDynamicTlsApiContext(
+        Win32TebContext* teb,
+        Win32DynamicTlsApiContext* out_context) const noexcept;
 
     Pe32DllLoadSessionResult LoadAndAttach(
         const char* root_module_name,
@@ -128,8 +138,10 @@ private:
     X86GuestMemory* memory_;
     Win32ModuleContext* module_context_;
     Win32StaticTlsManager* static_tls_manager_;
+    Win32DynamicTlsManager* dynamic_tls_manager_;
     Win32TebContext* initial_teb_ = nullptr;
     bool initial_thread_registered_ = false;
+    bool initial_dynamic_tls_registered_ = false;
     Pe32DllLifecycle lifecycle_;
     ModuleRecord root_;
     std::vector<ModuleRecord> dependencies_;
