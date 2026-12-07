@@ -72,6 +72,48 @@ bool RangesOverlap(std::uint64_t first_begin,
 }
 
 
+
+struct RegisteredModuleImportContext {
+    Win32ModuleContext* modules = nullptr;
+    const X86GuestMemory* guest_memory = nullptr;
+};
+
+bool ResolveRegisteredModuleImport(const char* library_name,
+                                   bool by_ordinal,
+                                   std::uint16_t ordinal,
+                                   const char* function_name,
+                                   std::uint32_t* out_guest_address,
+                                   void* user_data) {
+    if (out_guest_address == nullptr || user_data == nullptr) {
+        return false;
+    }
+    *out_guest_address = 0U;
+    auto* context = static_cast<RegisteredModuleImportContext*>(user_data);
+    if (context->modules == nullptr || context->guest_memory == nullptr ||
+        library_name == nullptr) {
+        return false;
+    }
+
+    const std::uint32_t module_handle =
+        context->modules->GetModuleHandleA(library_name);
+    if (module_handle == 0U ||
+        !context->modules->ResolveProcedureAddress(
+            module_handle, by_ordinal, ordinal, function_name,
+            out_guest_address)) {
+        return false;
+    }
+
+    // A registry entry can become stale if its owner violates unregister-before-unmap.
+    if (*out_guest_address == 0U ||
+        !context->guest_memory->IsAddressMapped(*out_guest_address, 1U)) {
+        *out_guest_address = 0U;
+        context->modules->SetLastError(kWin32ErrorProcedureNotFound);
+        return false;
+    }
+    return true;
+}
+
+
 bool DecodeWin32PageProtection(std::uint32_t protection,
                                GuestMemoryPermissions* out_permissions) noexcept {
     if (out_permissions == nullptr) {
@@ -882,6 +924,23 @@ bool Win32ModuleContext::ResolveProcedureAddress(
 
     *out_guest_address = static_cast<std::uint32_t>(guest_address);
     return true;
+}
+
+
+PeMapError Win32ModuleContext::BindImports(
+    PeMappedImage* image,
+    const X86GuestMemory* guest_memory) noexcept {
+    if (image == nullptr || guest_memory == nullptr) {
+        return PeMapError::InvalidArgument;
+    }
+
+    RegisteredModuleImportContext context{this, guest_memory};
+    try {
+        return BindPe32Imports(image, &ResolveRegisteredModuleImport, &context);
+    } catch (...) {
+        // BindPe32Imports stages bindings before it mutates any IAT entry.
+        return PeMapError::ImportResolutionFailed;
+    }
 }
 
 void Win32ModuleContext::SetLastError(std::uint32_t error) noexcept {
