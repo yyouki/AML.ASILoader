@@ -158,18 +158,26 @@ the backend MUST NOT decide whether a DLL attach is accepted.
 
 ## 6. Current capability boundary
 
-The current `X86CpuState` exposes EAX, EBX, ECX, EDX, ESI, EDI, EBP, ESP, EIP,
-and EFLAGS. The public execution API does **not yet model** x86 segment
-registers or descriptor state, FS/GS bases, x87/FPU state, MMX/SSE state,
-CPUID feature policy, or Windows thread-environment structures such as the
-32-bit TEB.
+The current `X86CpuState` exposes EAX, EBX, ECX, EDX, ESI, EDI, EBP,
+ESP, EIP, EFLAGS, and cached state for the CS, DS, ES, FS, GS, and SS
+segment registers. Each segment state carries its selector, effective base,
+effective byte limit, and descriptor access/flag bits. Callers can seed these
+values through `DllMainCallOptions::initial_segments`, allowing a future
+backend to receive a prepared flat address space and an FS/GS base.
 
-Consequently, the existing contract is not sufficient to claim broad
-compatibility with arbitrary Windows ASI plugins. Many plugins can depend on
-segment-based thread state, TLS, structured exception handling, floating-point
-or SIMD instructions, or particular CPU features. Those capabilities require
-separate API and runtime work, plus engine-specific tests, before they can be
-advertised.
+This is state transport only. The current runtime does **not** implement
+descriptor-table lookup, segment loading, privilege checks, GDT/LDT/IDT
+management, or Windows TEB/TLS allocation and initialization. It also does not
+model x87/FPU state, MMX/SSE state, CPUID feature policy, or the complete
+Windows thread environment. A concrete backend must define and test how it
+consumes the segment cache state; the presence of these fields does not itself
+provide segment emulation or Windows TLS support.
+
+Consequently, this API is not yet sufficient to claim broad compatibility with
+arbitrary Windows ASI plugins. Many plugins can depend on segment-based thread
+state, TLS, structured exception handling, floating-point or SIMD instructions,
+or particular CPU features. Those capabilities require separate runtime work
+and engine-specific tests before they can be advertised.
 
 Likewise, a CPU backend does not implement the Windows loader, the complete
 Win32 API, DirectX, RenderWare, or the GTA San Andreas PC plugin API. Those are

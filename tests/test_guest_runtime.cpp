@@ -22,6 +22,25 @@ std::uint32_t ReadU32(const std::uint8_t* bytes) {
            (static_cast<std::uint32_t>(bytes[3]) << 24U);
 }
 
+bool SegmentRegisterEquals(
+    const aml_asi::X86SegmentRegisterState& left,
+    const aml_asi::X86SegmentRegisterState& right) {
+    return left.selector == right.selector &&
+           left.attributes == right.attributes &&
+           left.base == right.base &&
+           left.limit == right.limit;
+}
+
+bool SegmentStateEquals(const aml_asi::X86SegmentState& left,
+                        const aml_asi::X86SegmentState& right) {
+    return SegmentRegisterEquals(left.cs, right.cs) &&
+           SegmentRegisterEquals(left.ds, right.ds) &&
+           SegmentRegisterEquals(left.es, right.es) &&
+           SegmentRegisterEquals(left.fs, right.fs) &&
+           SegmentRegisterEquals(left.gs, right.gs) &&
+           SegmentRegisterEquals(left.ss, right.ss);
+}
+
 struct DllLifecycleEvent {
     std::uint32_t entry_point = 0U;
     std::uint32_t module_handle = 0U;
@@ -111,6 +130,7 @@ public:
         if (cpu == nullptr || memory == nullptr) {
             return {aml_asi::X86ExecutionStatus::InvalidState, 0, 0};
         }
+        segment_state_ = cpu->segments;
 
         std::uint8_t frame[16]{};
         frame_valid_ =
@@ -136,11 +156,15 @@ public:
 
     bool FrameValid() const { return frame_valid_; }
     bool InitialStateValid() const { return initial_state_valid_; }
+    const aml_asi::X86SegmentState& SegmentState() const {
+        return segment_state_;
+    }
 
 private:
     std::uint32_t expected_stack_top_;
     std::uint32_t return_value_;
     aml_asi::X86ExecutionStatus status_;
+    aml_asi::X86SegmentState segment_state_{};
     bool frame_valid_ = false;
     bool initial_state_valid_ = false;
 };
@@ -537,7 +561,13 @@ private:
 bool TestDllMainUsesWindowsStdcallFrame() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
-    const aml_asi::DllMainCallOptions options{};
+    aml_asi::DllMainCallOptions options{};
+    options.initial_segments.cs = {0x1bU, 0xc09bU, 0U, 0xffffffffU};
+    options.initial_segments.ds = {0x23U, 0xc093U, 0U, 0xffffffffU};
+    options.initial_segments.es = {0x23U, 0xc093U, 0U, 0xffffffffU};
+    options.initial_segments.fs = {0x3bU, 0xc093U, 0x7ffde000U, 0x0fffU};
+    options.initial_segments.gs = {0x00U, 0x0000U, 0U, 0U};
+    options.initial_segments.ss = {0x23U, 0xc093U, 0U, 0xffffffffU};
     RecordingBackend backend(options.stack_base + options.stack_size, 1U);
 
     const aml_asi::DllEntryResult result =
@@ -549,6 +579,7 @@ bool TestDllMainUsesWindowsStdcallFrame() {
     CHECK(result.instructions_executed == 42U);
     CHECK(backend.FrameValid());
     CHECK(backend.InitialStateValid());
+    CHECK(SegmentStateEquals(backend.SegmentState(), options.initial_segments));
     CHECK(!memory.IsAddressMapped(options.stack_base, options.stack_size));
     return true;
 }

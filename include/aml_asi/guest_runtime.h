@@ -131,6 +131,26 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
 GuestMemoryError UnmapPe32ImageFromGuestMemory(const PeMappedImage& image,
                                                X86GuestMemory* memory);
 
+// A cached 32-bit x86 segment descriptor as visible to the guest CPU.
+// attributes stores the descriptor access byte in bits 0-7 and descriptor
+// flags (AVL, L, D/B, G) in bits 8-11. limit is the effective byte limit.
+// A zeroed entry represents an unusable/null segment until initialized.
+struct X86SegmentRegisterState {
+    std::uint16_t selector = 0;
+    std::uint16_t attributes = 0;
+    std::uint32_t base = 0;
+    std::uint32_t limit = 0;
+};
+
+struct X86SegmentState {
+    X86SegmentRegisterState cs{};
+    X86SegmentRegisterState ds{};
+    X86SegmentRegisterState es{};
+    X86SegmentRegisterState fs{};
+    X86SegmentRegisterState gs{};
+    X86SegmentRegisterState ss{};
+};
+
 struct X86CpuState {
     std::uint32_t eax = 0;
     std::uint32_t ebx = 0;
@@ -142,6 +162,7 @@ struct X86CpuState {
     std::uint32_t esp = 0;
     std::uint32_t eip = 0;
     std::uint32_t eflags = 0;
+    X86SegmentState segments{};
 };
 
 using X86SoftwareInterruptHandler = bool (*)(
@@ -210,6 +231,9 @@ struct DllMainCallOptions {
     std::uint32_t reserved = 0U;
     X86SoftwareInterruptHandler software_interrupt_handler = nullptr;
     void* software_interrupt_user_data = nullptr;
+    // Appended to preserve the existing aggregate-initialization field order.
+    // Initial x86 segment selectors and hidden descriptor-cache state for DllMain.
+    X86SegmentState initial_segments{};
 };
 
 enum class DllEntrySetupError : std::uint8_t {
