@@ -160,6 +160,7 @@ aml_asi::PeMappedImage MakeMappablePeImage(std::uint32_t guest_base) {
     image.bytes.assign(0x4000U, 0U);
     image.guest_base = guest_base;
     image.info.machine = 0x014cU;
+    image.info.characteristics = 0x2000U;  // IMAGE_FILE_DLL.
     image.info.image_size = 0x4000U;
     image.info.headers_size = 0x400U;
     image.info.section_table_offset = 0x200U;
@@ -184,6 +185,10 @@ aml_asi::PeMappedImage MakeMappedImage(aml_asi::X86GuestMemory* memory) {
     image.bytes.assign(0x4000U, 0U);
     image.guest_base = 0x00400000U;
     image.entry_point = 0x00401000U;
+    image.info.machine = 0x014cU;  // IMAGE_FILE_MACHINE_I386.
+    image.info.characteristics = 0x2000U;  // IMAGE_FILE_DLL.
+    image.info.image_size = 0x4000U;
+    image.info.headers_size = 0x400U;
     const std::vector<std::uint8_t> code(0x1000U, 0x90U);
     memory->MapRegion(0x00401000U, code.data(), code.size(),
                       aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute);
@@ -617,6 +622,61 @@ bool TestDllMainReportsIncompleteStackCleanup() {
     return true;
 }
 
+bool TestDllMainRejectsInvalidPe32DllMetadata() {
+    const auto rejected = [](void (*mutate)(aml_asi::PeMappedImage*)) {
+        aml_asi::X86GuestMemory memory;
+        aml_asi::PeMappedImage image = MakeMappedImage(&memory);
+        mutate(&image);
+        const aml_asi::DllMainCallOptions options{};
+        RecordingBackend backend(options.stack_base + options.stack_size, 1U);
+        const aml_asi::DllEntryResult result =
+            aml_asi::RunPe32DllMain(image, &memory, &backend, options);
+        return result.status == aml_asi::DllEntryStatus::SetupFailed &&
+               result.setup_error == aml_asi::DllEntrySetupError::InvalidImage &&
+               !backend.FrameValid() &&
+               !memory.IsAddressMapped(options.stack_base, options.stack_size);
+    };
+
+    const auto wrong_machine = [](aml_asi::PeMappedImage* image) {
+        image->info.machine = 0x8664U;  // IMAGE_FILE_MACHINE_AMD64.
+    };
+    const auto not_a_dll = [](aml_asi::PeMappedImage* image) {
+        image->info.characteristics = 0U;
+    };
+    const auto truncated_image = [](aml_asi::PeMappedImage* image) {
+        --image->info.image_size;
+    };
+    const auto invalid_headers = [](aml_asi::PeMappedImage* image) {
+        image->info.headers_size = image->info.image_size + 1U;
+    };
+
+    CHECK(rejected(wrong_machine));
+    CHECK(rejected(not_a_dll));
+    CHECK(rejected(truncated_image));
+    CHECK(rejected(invalid_headers));
+    return true;
+}
+
+bool TestDllLifecycleRejectsNonDllImages() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::PeMappedImage root =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    CHECK(!root.bytes.empty());
+    root.info.characteristics = 0U;
+
+    DllLifecycleBackend backend(0x70010000U);
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+    const aml_asi::Pe32DllLifecycleResult result =
+        lifecycle.Attach(root, nullptr, 0U);
+    CHECK(result.status == aml_asi::Pe32DllLifecycleStatus::InvalidArgument);
+    CHECK(result.failed_image_index == 0U);
+    CHECK(result.attached_module_count == 0U);
+    CHECK(backend.events.empty());
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
 bool TestDllMainFalseReturnIsRejected() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappedImage(&memory);
@@ -636,6 +696,10 @@ bool TestEntryPointMustBeExecutable() {
     image.bytes.assign(0x4000U, 0U);
     image.guest_base = 0x00400000U;
     image.entry_point = 0x00401000U;
+    image.info.machine = 0x014cU;
+    image.info.characteristics = 0x2000U;
+    image.info.image_size = 0x4000U;
+    image.info.headers_size = 0x400U;
     const std::vector<std::uint8_t> data(0x1000U, 0U);
     CHECK(memory.MapRegion(0x00401000U, data.data(), data.size(),
                            aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite) ==
@@ -944,6 +1008,8 @@ int main() {
         TestDllMainUsesWindowsStdcallFrame() &&
         TestDllMainCleansSplitStackMappings() &&
         TestDllMainReportsIncompleteStackCleanup() &&
+        TestDllMainRejectsInvalidPe32DllMetadata() &&
+        TestDllLifecycleRejectsNonDllImages() &&
         TestDllMainFalseReturnIsRejected() &&
         TestEntryPointMustBeExecutable() &&
         TestDllMainForwardsSoftwareInterruptCallback() &&
@@ -956,6 +1022,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (20 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (22 cases).\n";
     return 0;
 }

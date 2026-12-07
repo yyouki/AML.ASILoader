@@ -246,8 +246,9 @@ struct DllEntryResult {
 
 // Executes the PE32 DLL entry point using the Windows x86 stdcall ABI.
 // Supports DLL_PROCESS_ATTACH and DLL_PROCESS_DETACH; the latter ignores
-// DllMain's BOOL return value. The caller must map the image and mark its
-// entry-point region executable.
+// DllMain's BOOL return value. The image must be a metadata-consistent PE32/I386
+// IMAGE_FILE_DLL. The caller must map the image and mark its entry-point region
+// executable.
 DllEntryResult RunPe32DllMain(const PeMappedImage& image,
                               X86GuestMemory* memory,
                               X86ExecutionBackend* backend,

@@ -74,11 +74,19 @@ DllEntrySetupError PrepareDllMainCall(const PeMappedImage& image,
         return DllEntrySetupError::InvalidArgument;
     }
 
-    if (image.bytes.empty() || image.guest_base == 0) {
+    constexpr std::uint16_t kPeMachineI386 = 0x014cU;
+    constexpr std::uint16_t kPeImageFileDll = 0x2000U;
+    if (image.bytes.empty() || image.guest_base == 0U ||
+        image.info.machine != kPeMachineI386 ||
+        (image.info.characteristics & kPeImageFileDll) == 0U ||
+        image.info.image_size == 0U ||
+        image.bytes.size() != static_cast<std::size_t>(image.info.image_size) ||
+        image.info.headers_size == 0U ||
+        image.info.headers_size > image.info.image_size) {
         return DllEntrySetupError::InvalidImage;
     }
     const std::uint64_t image_end =
-        static_cast<std::uint64_t>(image.guest_base) + image.bytes.size();
+        static_cast<std::uint64_t>(image.guest_base) + image.info.image_size;
     if (image_end > kGuestAddressSpaceSize) {
         return DllEntrySetupError::InvalidImage;
     }
@@ -1080,10 +1088,14 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
 
         const auto append_image = [&](const PeMappedImage* image,
                                       std::size_t source_index) -> bool {
+            constexpr std::uint16_t kPeImageFileDll = 0x2000U;
             if (image == nullptr || image->guest_base == 0U ||
                 image->info.machine != kMachineI386 ||
+                (image->info.characteristics & kPeImageFileDll) == 0U ||
                 image->info.image_size == 0U ||
-                image->bytes.size() != image->info.image_size) {
+                image->bytes.size() != image->info.image_size ||
+                image->info.headers_size == 0U ||
+                image->info.headers_size > image->info.image_size) {
                 result.failed_image_index = source_index;
                 result.status = Pe32DllLifecycleStatus::InvalidArgument;
                 return false;
