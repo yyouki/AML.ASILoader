@@ -26,6 +26,10 @@ enum class Pe32DllLoadSessionStatus : std::uint8_t {
     DependencyMappingFailed,
     DependencyRegistrationFailed,
     ImportBindingFailed,
+    InitialThreadRequired,
+    StaticTlsManagerRequired,
+    StaticTlsRegistrationFailed,
+    StaticTlsUnregistrationFailed,
     AttachFailed,
     AttachRollbackPending,
     DetachFailed,
@@ -43,6 +47,8 @@ struct Pe32DllLoadSessionResult {
         Win32DependencyPlanStatus::Success;
     Win32MappedImportBindingResult import_binding_result{};
     Pe32DllLifecycleResult lifecycle_result{};
+    Pe32DllThreadLifecycleResult thread_lifecycle_result{};
+    Win32StaticTlsStatus static_tls_status = Win32StaticTlsStatus::Success;
     GuestMemoryError cleanup_memory_error = GuestMemoryError::None;
     bool cleanup_registry_error = false;
     std::size_t failed_candidate_index = static_cast<std::size_t>(-1);
@@ -63,7 +69,21 @@ class Pe32DllLoadSession final {
 public:
     Pe32DllLoadSession(X86GuestMemory* memory,
                        Win32ModuleContext* module_context,
-                       X86ExecutionBackend* backend) noexcept;
+                       X86ExecutionBackend* backend,
+                       Win32StaticTlsManager* static_tls_manager = nullptr) noexcept;
+
+    // Must be called before LoadAndAttach when static TLS management is enabled.
+    // The process's first TEB is registered without a DLL_THREAD_ATTACH event.
+    Pe32DllThreadLifecycleResult RegisterInitialThread(
+        Win32TebContext* teb) noexcept;
+
+    Pe32DllThreadLifecycleResult AttachThread(
+        Win32TebContext* teb,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    Pe32DllThreadLifecycleResult DetachThread(
+        Win32TebContext* teb,
+        const DllMainCallOptions& options = {}) noexcept;
 
     Pe32DllLoadSessionResult LoadAndAttach(
         const char* root_module_name,
@@ -88,9 +108,11 @@ private:
         PeMappedImage* image = nullptr;
         bool mapped = false;
         bool registered = false;
+        bool static_tls_registered = false;
         std::size_t source_candidate_index = static_cast<std::size_t>(-1);
     };
 
+    bool HasImageResources() const noexcept;
     bool HasResources() const noexcept;
     bool CleanupModule(ModuleRecord* module,
                        Pe32DllLoadSessionResult* result) noexcept;
@@ -99,6 +121,9 @@ private:
 
     X86GuestMemory* memory_;
     Win32ModuleContext* module_context_;
+    Win32StaticTlsManager* static_tls_manager_;
+    Win32TebContext* initial_teb_ = nullptr;
+    bool initial_thread_registered_ = false;
     Pe32DllLifecycle lifecycle_;
     ModuleRecord root_;
     std::vector<ModuleRecord> dependencies_;
