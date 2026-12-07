@@ -69,6 +69,11 @@ static_assert(kWin32Peb32TlsExpansionBitmapBitsOffset +
                   (kWin32Peb32TlsExpansionBitmapCount / 32U) *
                       sizeof(std::uint32_t) <= kWin32Peb32Size,
               "PEB32 expansion bitmap must fit in PEB");
+static_assert(kWin32Peb32BitmapDescriptorPageOffset +
+                  2U * 8U <= kWin32Peb32MappingSize,
+              "PEB32 bitmap descriptors must fit in the owned metadata page");
+static_assert((kWin32Peb32MappingSize % kGuestMemoryPageSize) == 0U,
+              "PEB32 mapping must be page aligned");
 
 // Process-scoped identity and monotonic time source for the guest environment.
 // The tick counter begins when this context is constructed, not at Android boot.
