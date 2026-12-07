@@ -92,7 +92,7 @@ private:
     };
 
     bool HasResources() const noexcept;
-    void CleanupModule(ModuleRecord* module,
+    bool CleanupModule(ModuleRecord* module,
                        Pe32DllLoadSessionResult* result) noexcept;
     void CleanupResources(Pe32DllLoadSessionResult* result) noexcept;
     void ClearState() noexcept;
