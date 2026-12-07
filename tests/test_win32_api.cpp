@@ -1256,6 +1256,12 @@ bool TestDependencyPlannerReturnsDependencyFirstOrder() {
           aml_asi::GuestApiThunkError::None);
 
     aml_asi::PeMappedImage root{};
+    root.guest_base = 0x00400000U;
+    root.info.machine = 0x014cU;
+    root.info.characteristics = 0x2000U;
+    root.info.image_size = 0x1000U;
+    root.info.headers_size = 0x200U;
+    root.bytes.resize(root.info.image_size);
     aml_asi::PeImportSymbol root_alpha{};
     root_alpha.library_name = "ALPHA.DLL";
     root.imports.push_back(root_alpha);
@@ -1264,11 +1270,23 @@ bool TestDependencyPlannerReturnsDependencyFirstOrder() {
     root.imports.push_back(root_kernel);
 
     aml_asi::PeMappedImage alpha{};
+    alpha.guest_base = 0x10000000U;
+    alpha.info.machine = 0x014cU;
+    alpha.info.characteristics = 0x2000U;
+    alpha.info.image_size = 0x2000U;
+    alpha.info.headers_size = 0x200U;
+    alpha.bytes.resize(alpha.info.image_size);
     aml_asi::PeImportSymbol alpha_beta{};
     alpha_beta.library_name = "beta.dll";
     alpha.imports.push_back(alpha_beta);
 
     aml_asi::PeMappedImage beta{};
+    beta.guest_base = 0x11000000U;
+    beta.info.machine = 0x014cU;
+    beta.info.characteristics = 0x2000U;
+    beta.info.image_size = 0x2000U;
+    beta.info.headers_size = 0x200U;
+    beta.bytes.resize(beta.info.image_size);
     aml_asi::PeImportSymbol beta_kernel{};
     beta_kernel.library_name = "kernel32.dll";
     beta.imports.push_back(beta_kernel);
@@ -1285,7 +1303,7 @@ bool TestDependencyPlannerReturnsDependencyFirstOrder() {
     CHECK(order[0] == 1U);
     CHECK(order[1] == 0U);
 
-    // A module already registered by the host does not need a catalog entry.
+    // The built kernel32 thunk table satisfies this dependency without a catalog entry.
     CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
     return true;
 }
@@ -1295,12 +1313,30 @@ bool TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() {
     aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
 
     aml_asi::PeMappedImage root{};
+    root.guest_base = 0x00400000U;
+    root.info.machine = 0x014cU;
+    root.info.characteristics = 0x2000U;
+    root.info.image_size = 0x1000U;
+    root.info.headers_size = 0x200U;
+    root.bytes.resize(root.info.image_size);
     aml_asi::PeImportSymbol root_import{};
     root_import.library_name = "alpha.dll";
     root.imports.push_back(root_import);
 
     aml_asi::PeMappedImage alpha{};
+    alpha.guest_base = 0x10000000U;
+    alpha.info.machine = 0x014cU;
+    alpha.info.characteristics = 0x2000U;
+    alpha.info.image_size = 0x2000U;
+    alpha.info.headers_size = 0x200U;
+    alpha.bytes.resize(alpha.info.image_size);
     aml_asi::PeMappedImage beta{};
+    beta.guest_base = 0x11000000U;
+    beta.info.machine = 0x014cU;
+    beta.info.characteristics = 0x2000U;
+    beta.info.image_size = 0x2000U;
+    beta.info.headers_size = 0x200U;
+    beta.bytes.resize(beta.info.image_size);
     aml_asi::PeImportSymbol alpha_beta{};
     alpha_beta.library_name = "beta.dll";
     alpha.imports.push_back(alpha_beta);

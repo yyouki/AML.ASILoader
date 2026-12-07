@@ -940,6 +940,22 @@ Win32DependencyPlanStatus Win32ModuleContext::BuildDependencyLoadOrder(
     }
 
     try {
+
+        const auto is_valid_pe32_dll = [](const PeMappedImage& image) noexcept {
+            constexpr std::uint16_t kPeMachineI386 = 0x014cU;
+            constexpr std::uint16_t kPeImageFileDll = 0x2000U;
+            return image.guest_base != 0U &&
+                   image.info.machine == kPeMachineI386 &&
+                   (image.info.characteristics & kPeImageFileDll) != 0U &&
+                   image.info.image_size != 0U &&
+                   image.bytes.size() == image.info.image_size &&
+                   image.info.headers_size != 0U &&
+                   image.info.headers_size <= image.info.image_size;
+        };
+        if (!is_valid_pe32_dll(root_image)) {
+            return Win32DependencyPlanStatus::InvalidArgument;
+        }
+
         // Validate the supplied catalog before traversing it. Duplicate names
         // would make the dependency target ambiguous.
         for (std::size_t index = 0U; index < candidate_count; ++index) {
@@ -949,6 +965,7 @@ Win32DependencyPlanStatus Win32ModuleContext::BuildDependencyLoadOrder(
                 candidate.module_name.size() > kWin32MaximumModuleNameLength ||
                 candidate.module_name.find('\0') != std::string::npos ||
                 !IsValidModuleName(candidate.module_name.c_str()) ||
+                !is_valid_pe32_dll(*candidate.image) ||
                 candidate.image->imports.size() > kMaximumImportsPerImage) {
                 return Win32DependencyPlanStatus::InvalidArgument;
             }
