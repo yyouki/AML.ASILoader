@@ -1338,7 +1338,7 @@ bool TestDllLifecycleRejectRollsBackPreviouslyAttachedModules() {
         lifecycle.Attach(root, dependencies, 2U, options);
     CHECK(result.status == aml_asi::Pe32DllLifecycleStatus::AttachRejected);
     CHECK(result.failed_image_index == 2U);
-    CHECK(result.detached_module_count == 1U);
+    CHECK(result.detached_module_count == 2U);
     CHECK(result.attached_module_count == 0U);
     CHECK(lifecycle.GetAttachedModuleCount() == 0U);
     CHECK(backend.events.size() == 4U);
