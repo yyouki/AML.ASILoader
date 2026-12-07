@@ -1007,6 +1007,12 @@ bool Win32ModuleContext::ResolveProcedureAddress(
                 EqualsAsciiCaseInsensitive(registered_name.substr(name.size()), ".dll")) {
                 return module.guest_base;
             }
+            if (name.size() > 4U &&
+                EqualsAsciiCaseInsensitive(name.substr(name.size() - 4U), ".dll") &&
+                registered_name.size() == name.size() - 4U &&
+                EqualsAsciiCaseInsensitive(registered_name, name.substr(0U, name.size() - 4U))) {
+                return module.guest_base;
+            }
         }
         return 0U;
     };

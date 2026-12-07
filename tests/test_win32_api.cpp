@@ -764,7 +764,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
     forwarded_kernel_export.names.push_back("ForwardedKernel");
     forwarded_kernel_export.ordinal = 8U;
     forwarded_kernel_export.function_rva = 0x2028U;
-    forwarded_kernel_export.forwarder = "KERNEL32.GetLastError";
+    forwarded_kernel_export.forwarder = "KERNEL32.DLL.GetLastError";
     forwarded_kernel_export.forwarded = true;
     mapped_module.exports.push_back(forwarded_kernel_export);
 
@@ -857,7 +857,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.RegisterMappedModule("otherdll.dll", other_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
-    CHECK(module_context.GetMappedModuleCount() == 1U);
+    CHECK(module_context.GetMappedModuleCount() == 2U);
     CHECK(module_context.GetModuleHandleA("SAMPLE.DLL") == mapped_module.guest_base);
     CHECK(module_context.RegisterMappedModule("SAMPLE.DLL", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
