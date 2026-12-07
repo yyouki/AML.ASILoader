@@ -932,6 +932,30 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(read_peb_u32(initialization_head + 4U, &entry_value) &&
           entry_value == initialization_head);
 
+    const std::uint32_t sample_initialization_link =
+        sample_entry +
+        aml_asi::kWin32LdrDataTableEntry32InInitializationOrderLinksOffset;
+    CHECK(process_peb.SetLoaderModuleInitialized(
+              mapped_module.guest_base, true) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(read_peb_u32(initialization_head, &entry_value) &&
+          entry_value == sample_initialization_link);
+    CHECK(read_peb_u32(initialization_head + 4U, &entry_value) &&
+          entry_value == sample_initialization_link);
+    // Prevent image unregistration while the DLL remains initialized.
+    CHECK(!module_context.UnregisterMappedModule(mapped_module.guest_base));
+    CHECK(process_peb.SetLoaderModuleInitialized(
+              mapped_module.guest_base, true) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(process_peb.SetLoaderModuleInitialized(
+              mapped_module.guest_base, false) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(read_peb_u32(initialization_head, &entry_value) &&
+          entry_value == initialization_head);
+    CHECK(read_peb_u32(initialization_head + 4U, &entry_value) &&
+          entry_value == initialization_head);
+    module_context.SetLastError(0U);
+
     aml_asi::PeMappedImage other_module{};
     other_module.guest_base = 0x11000000U;
     other_module.info.machine = 0x014cU;
