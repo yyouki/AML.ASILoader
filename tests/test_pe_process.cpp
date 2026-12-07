@@ -557,6 +557,31 @@ bool TestLoadSessionRequiresInitialThreadForStaticTls() {
     return true;
 }
 
+bool TestLoadSessionRequiresInitialTebWhenManagerIsConfigured() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    aml_asi::Win32StaticTlsManager tls_manager(&memory);
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    ConfigureStaticTls(&root, 0x12345678U);
+    const auto options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(
+        &memory, &modules, &backend, &tls_manager);
+
+    const auto result = session.LoadAndAttach("root.dll", &root, nullptr, 0U, options);
+    CHECK(result.status == aml_asi::Pe32DllLoadSessionStatus::InitialThreadRequired);
+    CHECK(!result.resources_retained);
+    CHECK(!session.IsActive());
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(tls_manager.GetModuleCount() == 0U);
+    CHECK(tls_manager.GetThreadCount() == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    CHECK(backend.events.empty());
+    return true;
+}
+
 bool TestLoadSessionRollsBackStaticTlsRegistrationFailure() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context;
@@ -605,10 +630,11 @@ int main() {
         TestLoadSessionRetainsAndRetriesAttachRollback() &&
         TestLoadSessionRegistersStaticTlsForInitialAndWorkerThreads() &&
         TestLoadSessionRequiresInitialThreadForStaticTls() &&
+        TestLoadSessionRequiresInitialTebWhenManagerIsConfigured() &&
         TestLoadSessionRollsBackStaticTlsRegistrationFailure();
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (8 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (9 cases).\n";
     return 0;
 }
