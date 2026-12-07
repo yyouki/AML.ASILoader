@@ -146,6 +146,8 @@ public:
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
 
     std::uint32_t GetTebAddress() const noexcept;
+    // Returns the host-owned context bound to this initialized guest thread.
+    Win32ThreadContext* GetThreadContext() const noexcept;
     std::uint32_t GetStaticTlsVectorAddress() const noexcept;
     bool GetFsSegmentState(X86SegmentRegisterState* out_state) const noexcept;
     bool ApplyToDllMainOptions(DllMainCallOptions* options) const noexcept;

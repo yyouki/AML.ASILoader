@@ -11,6 +11,7 @@ namespace aml_asi {
 class Win32TebContext;
 class Win32StaticTlsManager;
 enum class Win32StaticTlsStatus : std::uint8_t;
+enum class Win32DynamicTlsStatus : std::uint8_t;
 
 using GuestMemoryPermissions = std::uint8_t;
 
@@ -376,6 +377,8 @@ enum class Pe32DllThreadLifecycleStatus : std::uint8_t {
     ThreadNotFound,
     StaticTlsRegistrationFailed,
     StaticTlsUnregistrationFailed,
+    DynamicTlsRegistrationFailed,
+    DynamicTlsUnregistrationFailed,
     TlsCallbackAttachFailed,
     DllMainAttachFailed,
     TlsCallbackDetachFailed,
@@ -388,6 +391,7 @@ struct Pe32DllThreadLifecycleResult {
     Pe32DllThreadLifecycleStatus status =
         Pe32DllThreadLifecycleStatus::InvalidArgument;
     Win32StaticTlsStatus static_tls_status{};
+    Win32DynamicTlsStatus dynamic_tls_status{};
     DllEntryResult entry_result{};
     DllEntryResult rollback_entry_result{};
     TlsCallbackResult tls_callback_result{};
@@ -398,10 +402,11 @@ struct Pe32DllThreadLifecycleResult {
 };
 
 // Coordinates process and per-thread DLL notifications. Dependencies must be
-// supplied in dependency-first order. Static TLS modules must be registered with
-// Win32StaticTlsManager before registering a TEB; images/TEBs must remain alive
-// until their respective detach/unregister operations complete. The first
-// process thread is registered without DLL_THREAD_ATTACH notifications.
+// supplied in dependency-first order. When static TLS is used, register modules
+// and TEBs with the same Win32StaticTlsManager. A null manager is permitted for
+// processes that do not use static TLS; images/TEBs must remain alive until their
+// respective detach/unregister operations complete. The first process thread is
+// registered without DLL_THREAD_ATTACH notifications.
 class Pe32DllLifecycle final {
 public:
     Pe32DllLifecycle(X86GuestMemory* memory,
