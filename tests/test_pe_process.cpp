@@ -362,13 +362,16 @@ bool TestLoadSessionRetainsAndRetriesAttachRollback() {
     CHECK(session.IsActive());
     CHECK(session.GetLoadedDependencyCount() == 1U);
     CHECK(modules.GetMappedModuleCount() == 2U);
-    CHECK(backend.events.size() == 3U);
+    CHECK(backend.events.size() == 4U);
     CHECK(backend.events[0].entry_point == dependency.entry_point);
     CHECK(backend.events[0].reason == 1U);
     CHECK(backend.events[1].entry_point == root.entry_point);
     CHECK(backend.events[1].reason == 1U);
-    CHECK(backend.events[2].entry_point == dependency.entry_point);
+    // A rejected root receives PROCESS_DETACH before dependency rollback.
+    CHECK(backend.events[2].entry_point == root.entry_point);
     CHECK(backend.events[2].reason == 0U);
+    CHECK(backend.events[3].entry_point == dependency.entry_point);
+    CHECK(backend.events[3].reason == 0U);
 
     const aml_asi::Pe32DllLoadSessionResult retry =
         session.DetachAndUnload(0U, options);
@@ -376,9 +379,9 @@ bool TestLoadSessionRetainsAndRetriesAttachRollback() {
     CHECK(!session.IsActive());
     CHECK(modules.GetMappedModuleCount() == 0U);
     CHECK(memory.GetRegionCount() == 0U);
-    CHECK(backend.events.size() == 4U);
-    CHECK(backend.events[3].entry_point == dependency.entry_point);
-    CHECK(backend.events[3].reason == 0U);
+    CHECK(backend.events.size() == 5U);
+    CHECK(backend.events[4].entry_point == dependency.entry_point);
+    CHECK(backend.events[4].reason == 0U);
     return true;
 }
 

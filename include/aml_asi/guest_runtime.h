@@ -339,7 +339,9 @@ enum class Pe32DllLifecycleStatus : std::uint8_t {
     AlreadyInitialized,
     AttachRejected,
     AttachFailed,
+    TlsCallbackAttachFailed,
     DetachFailed,
+    TlsCallbackDetachFailed,
     RollbackFailed,
     OutOfMemory,
 };
@@ -348,15 +350,19 @@ struct Pe32DllLifecycleResult {
     Pe32DllLifecycleStatus status = Pe32DllLifecycleStatus::InvalidArgument;
     DllEntryResult entry_result{};
     DllEntryResult rollback_entry_result{};
+    TlsCallbackResult tls_callback_result{};
+    TlsCallbackResult rollback_tls_callback_result{};
     std::size_t failed_image_index = static_cast<std::size_t>(-1);
     std::size_t attached_module_count = 0U;
     std::size_t detached_module_count = 0U;
 };
 
-// Coordinates process attach/detach only. Dependencies must be supplied in
-// dependency-first order; the root image is attached last and detached first.
-// The caller owns mappings/registrations; image objects and mappings must remain
-// valid until Detach completes. This class does not map, register, or bind images.
+// Coordinates process TLS callback and DllMain attach/detach. Dependencies must
+// be supplied in dependency-first order; the root is attached last and detached
+// first. TLS callbacks run in PE array order before DllMain for each module.
+// Failed callback detach operations retain per-module progress for retry.
+// The caller owns mappings/registrations; images must remain valid until Detach
+// completes. This class does not map, register, or bind images.
 class Pe32DllLifecycle final {
 public:
     Pe32DllLifecycle(X86GuestMemory* memory,
@@ -380,7 +386,16 @@ private:
     struct AttachedImage {
         const PeMappedImage* image = nullptr;
         std::size_t source_index = 0U;
+        std::size_t tls_callbacks_attached = 0U;
+        std::size_t tls_callbacks_detached = 0U;
+        bool dllmain_attached = false;
+        bool dllmain_detach_pending = false;
     };
+
+    bool DetachAttachedImage(AttachedImage* attached,
+                             const DllMainCallOptions& options,
+                             Pe32DllLifecycleResult* result,
+                             bool rollback) noexcept;
 
     X86GuestMemory* memory_;
     X86ExecutionBackend* backend_;
