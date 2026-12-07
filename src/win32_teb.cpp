@@ -394,16 +394,22 @@ bool Win32TebContext::EnsureTlsExpansionSlots(
             return false;
         }
 
+        tls_expansion_slots_address_ = static_cast<std::uint32_t>(candidate);
+        tls_expansion_slots_mapped_ = true;
+
         std::uint8_t bytes[sizeof(std::uint32_t)]{};
-        StoreU32(static_cast<std::uint32_t>(candidate), bytes);
+        StoreU32(tls_expansion_slots_address_, bytes);
         if (memory_->WriteBytes(pointer_field, bytes, sizeof(bytes)) !=
             GuestMemoryError::None) {
-            (void)memory_->UnmapRegion(static_cast<std::uint32_t>(candidate));
+            // Retain ownership if rollback itself fails so Destroy can retry.
+            if (memory_->UnmapRegion(tls_expansion_slots_address_) ==
+                GuestMemoryError::None) {
+                tls_expansion_slots_address_ = 0U;
+                tls_expansion_slots_mapped_ = false;
+            }
             return false;
         }
 
-        tls_expansion_slots_address_ = static_cast<std::uint32_t>(candidate);
-        tls_expansion_slots_mapped_ = true;
         *out_address = tls_expansion_slots_address_;
         return true;
     }
@@ -433,8 +439,9 @@ bool Win32TebContext::GetDynamicTlsValue(
             *out_value = 0U;
             return true;
         }
-        if (tls_expansion_slots_mapped_ &&
-            expansion != tls_expansion_slots_address_) {
+        if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+            (tls_expansion_slots_mapped_ &&
+             expansion != tls_expansion_slots_address_)) {
             return false;
         }
         if (!memory_->IsMapped(expansion, kWin32Teb32TlsExpansionSlotsSize,
@@ -483,8 +490,9 @@ bool Win32TebContext::SetDynamicTlsValue(
                 return false;
             }
         } else {
-            if (tls_expansion_slots_mapped_ &&
-                expansion != tls_expansion_slots_address_) {
+            if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+                (tls_expansion_slots_mapped_ &&
+                 expansion != tls_expansion_slots_address_)) {
                 return false;
             }
             if (!memory_->IsMapped(
@@ -527,8 +535,9 @@ bool Win32TebContext::ClearDynamicTlsValues() noexcept {
     if (expansion == 0U) {
         return true;
     }
-    if (tls_expansion_slots_mapped_ &&
-        expansion != tls_expansion_slots_address_) {
+    if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+        (tls_expansion_slots_mapped_ &&
+         expansion != tls_expansion_slots_address_)) {
         return false;
     }
     if (!memory_->IsMapped(expansion, kWin32Teb32TlsExpansionSlotsSize,
