@@ -1313,7 +1313,10 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     const std::uint64_t image_begin = image.guest_base;
     const std::uint64_t image_end = image_begin + image.info.image_size;
     if (image_end > 0x100000000ULL ||
-        !guest_memory->IsAddressMapped(image.guest_base, image.info.headers_size)) {
+        !guest_memory->IsAddressMapped(image.guest_base, image.info.headers_size) ||
+        (image.entry_point != 0U &&
+         (image.entry_point < image.guest_base ||
+          static_cast<std::uint64_t>(image.entry_point) >= image_end))) {
         return Win32ModuleRegistrationStatus::InvalidImage;
     }
     if (process_peb_ != nullptr) {
@@ -1427,7 +1430,8 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     if (process_peb_ != nullptr) {
         const Win32PebLoaderStatus loader_status =
             process_peb_->RegisterLoaderModule(
-                module_name, image.guest_base, image.info.image_size);
+                module_name, image.guest_base, image.info.image_size,
+                image.entry_point, image.info.timestamp);
         if (loader_status != Win32PebLoaderStatus::Success) {
             modules_.pop_back();
             switch (loader_status) {
