@@ -23,6 +23,7 @@ LOCAL_SRC_FILES := \
     src/guest_api_dispatch.cpp \
     src/win32_api.cpp \
     src/guest_runtime.cpp \
+    src/pe_process.cpp \
     external/AndroidModLoader/template_of_mod/mod/logger.cpp
 
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/include $(AML_SDK_ROOT)
