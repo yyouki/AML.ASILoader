@@ -396,7 +396,9 @@ PeMapError ReadTlsDirectory(PeMappedImage* image) {
         return PeMapError::None;
     }
     if (directory.size < kTlsDirectory32Size ||
-        !HasRange(image->bytes.size(), directory.rva, kTlsDirectory32Size)) {
+        !HasRange(image->bytes.size(), directory.rva, kTlsDirectory32Size) ||
+        !IsRvaInSectionWithFlags(*image, directory.rva,
+                                 kTlsDirectory32Size, kSectionMemRead)) {
         return PeMapError::MalformedTlsDirectory;
     }
 
