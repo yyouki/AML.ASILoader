@@ -683,6 +683,10 @@ bool TestKernel32ModuleAndProcedureLookup() {
     aml_asi::Win32VirtualMemoryContext virtual_memory_context(
         &memory, &thread_context);
     aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
+    constexpr std::uint32_t kProcessPebAddress = 0x50000000U;
+    aml_asi::Win32PebContext process_peb(&memory, kProcessPebAddress);
+    CHECK(process_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    CHECK(module_context.BindProcessPeb(&process_peb));
 
     const auto registration = aml_asi::RegisterWin32Kernel32BaseApis(
         &thunk_table, &dispatcher, &thread_context, &process_context,
@@ -855,6 +859,67 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(module_context.RegisterMappedModule("sample.dll", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
 
+    const auto read_peb_u32 = [&](std::uint32_t address,
+                                  std::uint32_t* out_value) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        if (out_value == nullptr ||
+            memory.ReadBytes(address, bytes, sizeof(bytes)) !=
+                aml_asi::GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+    const std::uint32_t loader_data = process_peb.GetLoaderDataAddress();
+    const std::uint32_t load_head =
+        loader_data + aml_asi::kWin32PebLdrData32InLoadOrderListOffset;
+    const std::uint32_t memory_head =
+        loader_data + aml_asi::kWin32PebLdrData32InMemoryOrderListOffset;
+    const std::uint32_t initialization_head =
+        loader_data +
+        aml_asi::kWin32PebLdrData32InInitializationOrderListOffset;
+    std::uint32_t load_link = 0U;
+    std::uint32_t memory_link = 0U;
+    std::uint32_t list_tail = 0U;
+    CHECK(read_peb_u32(load_head, &load_link) &&
+          load_link != load_head);
+    CHECK(read_peb_u32(load_head + 4U, &list_tail) &&
+          list_tail == load_link);
+    CHECK(read_peb_u32(memory_head, &memory_link) &&
+          memory_link != memory_head);
+    const std::uint32_t sample_entry =
+        load_link - aml_asi::kWin32LdrDataTableEntry32InLoadOrderLinksOffset;
+    CHECK(memory_link ==
+          sample_entry +
+              aml_asi::kWin32LdrDataTableEntry32InMemoryOrderLinksOffset);
+    std::uint32_t entry_value = 0U;
+    CHECK(read_peb_u32(
+              sample_entry + aml_asi::kWin32LdrDataTableEntry32DllBaseOffset,
+              &entry_value) && entry_value == mapped_module.guest_base);
+    CHECK(read_peb_u32(
+              sample_entry + aml_asi::kWin32LdrDataTableEntry32SizeOfImageOffset,
+              &entry_value) && entry_value == mapped_module.info.image_size);
+    CHECK(read_peb_u32(
+              sample_entry + aml_asi::kWin32LdrDataTableEntry32FullDllNameOffset + 4U,
+              &entry_value) &&
+          entry_value ==
+              sample_entry +
+                  aml_asi::kWin32LdrDataTableEntry32NameBufferOffset);
+    std::uint8_t sample_name_utf16[20U]{};
+    CHECK(memory.ReadBytes(entry_value, sample_name_utf16,
+                           sizeof(sample_name_utf16)) ==
+          aml_asi::GuestMemoryError::None);
+    const char* expected_sample_name = "sample.dll";
+    for (std::size_t index = 0U; index < 10U; ++index) {
+        CHECK(sample_name_utf16[index * 2U] ==
+              static_cast<std::uint8_t>(expected_sample_name[index]));
+        CHECK(sample_name_utf16[index * 2U + 1U] == 0U);
+    }
+    CHECK(read_peb_u32(initialization_head, &entry_value) &&
+          entry_value == initialization_head);
+    CHECK(read_peb_u32(initialization_head + 4U, &entry_value) &&
+          entry_value == initialization_head);
+
     aml_asi::PeMappedImage other_module{};
     other_module.guest_base = 0x11000000U;
     other_module.info.machine = 0x014cU;
@@ -892,6 +957,20 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.RegisterMappedModule("otherdll.dll", other_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
+    std::uint32_t second_load_link = 0U;
+    std::uint32_t second_memory_link = 0U;
+    CHECK(read_peb_u32(load_head + 4U, &second_load_link));
+    CHECK(read_peb_u32(memory_head + 4U, &second_memory_link));
+    const std::uint32_t other_entry =
+        second_load_link -
+        aml_asi::kWin32LdrDataTableEntry32InLoadOrderLinksOffset;
+    CHECK(second_load_link != load_link);
+    CHECK(second_memory_link ==
+          other_entry +
+              aml_asi::kWin32LdrDataTableEntry32InMemoryOrderLinksOffset);
+    std::uint32_t sample_next = 0U;
+    CHECK(read_peb_u32(load_link, &sample_next) &&
+          sample_next == second_load_link);
     CHECK(module_context.GetMappedModuleCount() == 2U);
     CHECK(module_context.GetModuleHandleA("SAMPLE.DLL") == mapped_module.guest_base);
     CHECK(module_context.RegisterMappedModule("SAMPLE.DLL", mapped_module, &memory) ==
@@ -1067,6 +1146,16 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
     CHECK(module_context.UnregisterMappedModule(mapped_module.guest_base));
     CHECK(module_context.GetMappedModuleCount() == 1U);
+    CHECK(read_peb_u32(load_head, &load_link) &&
+          load_link == second_load_link);
+    CHECK(read_peb_u32(load_head + 4U, &list_tail) &&
+          list_tail == second_load_link);
+    CHECK(read_peb_u32(second_load_link, &entry_value) &&
+          entry_value == load_head);
+    CHECK(read_peb_u32(memory_head, &memory_link) &&
+          memory_link == second_memory_link);
+    CHECK(read_peb_u32(memory_head + 4U, &entry_value) &&
+          entry_value == second_memory_link);
     CHECK(module_context.GetModuleHandleA("sample.dll") == 0U);
     CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorModuleNotFound);
     CHECK(memory.UnmapRegion(kForwardedExportNameAddress) ==
@@ -1079,6 +1168,11 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.UnregisterMappedModule(other_module.guest_base));
     CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(read_peb_u32(load_head, &entry_value) && entry_value == load_head);
+    CHECK(read_peb_u32(load_head + 4U, &entry_value) && entry_value == load_head);
+    CHECK(read_peb_u32(memory_head, &entry_value) && entry_value == memory_head);
+    CHECK(read_peb_u32(memory_head + 4U, &entry_value) && entry_value == memory_head);
+    CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.UnmapRegion(other_module.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==
