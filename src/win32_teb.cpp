@@ -568,13 +568,6 @@ bool Win32TebContext::ClearDynamicTlsValues() noexcept {
 
 namespace {
 
-std::uint32_t LoadU32(const std::uint8_t* input) noexcept {
-    return static_cast<std::uint32_t>(input[0]) |
-           (static_cast<std::uint32_t>(input[1]) << 8U) |
-           (static_cast<std::uint32_t>(input[2]) << 16U) |
-           (static_cast<std::uint32_t>(input[3]) << 24U);
-}
-
 std::uint64_t AlignUp(std::uint64_t value,
                       std::uint32_t alignment) noexcept {
     const std::uint64_t mask = static_cast<std::uint64_t>(alignment) - 1U;
