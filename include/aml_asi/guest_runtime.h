@@ -407,7 +407,8 @@ struct Pe32DllThreadLifecycleResult {
 // and TEBs with the same Win32StaticTlsManager. A null manager is permitted for
 // processes that do not use static TLS; images/TEBs must remain alive until their
 // respective detach/unregister operations complete. The first process thread is
-// registered without DLL_THREAD_ATTACH notifications.
+// registered without DLL_THREAD_ATTACH notifications. When a module registry is
+// supplied, successful process attach/detach transitions update its PEB init list.
 class Pe32DllLifecycle final {
 public:
     Pe32DllLifecycle(X86GuestMemory* memory,
