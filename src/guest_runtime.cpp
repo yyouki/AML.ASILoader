@@ -1123,9 +1123,14 @@ TlsCallbackResult RunPe32TlsCallback(
         return result;
     }
 
-    const GuestMemoryError map_error = memory->MapZeroed(
-        options.stack_base, options.stack_size,
-        kGuestMemoryRead | kGuestMemoryWrite);
+    GuestMemoryError map_error = GuestMemoryError::None;
+    try {
+        map_error = memory->MapZeroed(
+            options.stack_base, options.stack_size,
+            kGuestMemoryRead | kGuestMemoryWrite);
+    } catch (...) {
+        map_error = GuestMemoryError::OutOfMemory;
+    }
     if (map_error != GuestMemoryError::None) {
         result.status = TlsCallbackStatus::StackMappingFailed;
         result.memory_error = map_error;
