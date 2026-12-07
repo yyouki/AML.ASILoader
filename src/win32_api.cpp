@@ -324,9 +324,13 @@ bool HandleTlsAlloc(const GuestApiCallContext&,
         return true;
     }
     if (status != Win32DynamicTlsStatus::NoAvailableIndices) {
-        api->thread_context->SetLastError(
-            status == Win32DynamicTlsStatus::ThreadNotFound
-                ? kWin32ErrorInvalidParameter : kWin32ErrorNoMoreItems);
+        const std::uint32_t error =
+            (status == Win32DynamicTlsStatus::TebAccessFailed ||
+             status == Win32DynamicTlsStatus::OutOfMemory ||
+             status == Win32DynamicTlsStatus::RollbackFailed)
+                ? kWin32ErrorNotEnoughMemory
+                : kWin32ErrorInvalidParameter;
+        api->thread_context->SetLastError(error);
     }
     *out_return_value = 0xffffffffU;  // TLS_OUT_OF_INDEXES
     return true;
@@ -342,7 +346,9 @@ bool HandleTlsFree(const GuestApiCallContext& context,
     if (!context.ReadArgumentU32(0U, &index)) return false;
     const Win32DynamicTlsStatus status =
         api->manager->Free(api->thread_context, index);
-    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+    if (status == Win32DynamicTlsStatus::ThreadNotFound ||
+        status == Win32DynamicTlsStatus::PebAccessFailed ||
+        status == Win32DynamicTlsStatus::TebAccessFailed) {
         api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
     }
     *out_return_value = status == Win32DynamicTlsStatus::Success ? 1U : 0U;
@@ -360,7 +366,9 @@ bool HandleTlsGetValue(const GuestApiCallContext& context,
     std::uint32_t value = 0U;
     const Win32DynamicTlsStatus status =
         api->manager->GetValue(api->thread_context, index, &value);
-    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+    if (status == Win32DynamicTlsStatus::ThreadNotFound ||
+        status == Win32DynamicTlsStatus::PebAccessFailed ||
+        status == Win32DynamicTlsStatus::TebAccessFailed) {
         api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
     }
     *out_return_value = status == Win32DynamicTlsStatus::Success ? value : 0U;
@@ -379,7 +387,9 @@ bool HandleTlsSetValue(const GuestApiCallContext& context,
         !context.ReadArgumentU32(1U, &value)) return false;
     const Win32DynamicTlsStatus status =
         api->manager->SetValue(api->thread_context, index, value);
-    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+    if (status == Win32DynamicTlsStatus::ThreadNotFound ||
+        status == Win32DynamicTlsStatus::PebAccessFailed ||
+        status == Win32DynamicTlsStatus::TebAccessFailed) {
         api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
     }
     *out_return_value = status == Win32DynamicTlsStatus::Success ? 1U : 0U;
