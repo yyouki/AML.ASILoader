@@ -2117,6 +2117,147 @@ bool TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() {
     return true;
 }
 
+bool TestWin32TebMirrorsInlineAndExpansionTlsSlots() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context(0U, 301U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 30U, 0x51000000U, 0x51001000U,
+        0x62000000U, 0x61ff0000U);
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    const auto read_word = [&](std::uint32_t address,
+                               std::uint32_t* out_value) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        if (out_value == nullptr ||
+            memory.ReadBytes(address, bytes, sizeof(bytes)) !=
+                aml_asi::GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+
+    std::uint32_t value = 0U;
+    CHECK(teb.GetDynamicTlsValue(0U, &value) && value == 0U);
+    CHECK(teb.SetDynamicTlsValue(0U, 0x12345678U));
+    CHECK(read_word(teb.GetTebAddress() +
+                        aml_asi::kWin32Teb32TlsSlotsOffset,
+                    &value));
+    CHECK(value == 0x12345678U);
+
+    CHECK(teb.SetDynamicTlsValue(63U, 0xabcdef01U));
+    CHECK(read_word(teb.GetTebAddress() +
+                        aml_asi::kWin32Teb32TlsSlotsOffset + 63U * 4U,
+                    &value));
+    CHECK(value == 0xabcdef01U);
+
+    // The inline array is always present; expansion storage is lazy.
+    CHECK(read_word(teb.GetTebAddress() +
+                        aml_asi::kWin32Teb32TlsExpansionSlotsOffset,
+                    &value));
+    CHECK(value == 0U);
+
+    CHECK(teb.SetDynamicTlsValue(64U, 0x11223344U));
+    std::uint32_t expansion_address = 0U;
+    CHECK(read_word(teb.GetTebAddress() +
+                        aml_asi::kWin32Teb32TlsExpansionSlotsOffset,
+                    &expansion_address));
+    CHECK(expansion_address != 0U);
+    CHECK(memory.IsMapped(expansion_address,
+                          aml_asi::kWin32Teb32TlsExpansionSlotsSize,
+                          aml_asi::kGuestMemoryRead |
+                              aml_asi::kGuestMemoryWrite));
+    CHECK(read_word(expansion_address, &value));
+    CHECK(value == 0x11223344U);
+
+    CHECK(teb.SetDynamicTlsValue(1087U, 0x55667788U));
+    CHECK(read_word(expansion_address + 1023U * 4U, &value));
+    CHECK(value == 0x55667788U);
+    CHECK(teb.GetDynamicTlsValue(1087U, &value));
+    CHECK(value == 0x55667788U);
+    CHECK(!teb.GetDynamicTlsValue(1088U, &value));
+    CHECK(!teb.SetDynamicTlsValue(1088U, 1U));
+
+    CHECK(teb.ClearDynamicTlsValues());
+    CHECK(teb.GetDynamicTlsValue(0U, &value) && value == 0U);
+    CHECK(teb.GetDynamicTlsValue(64U, &value) && value == 0U);
+    CHECK(teb.GetDynamicTlsValue(1087U, &value) && value == 0U);
+
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext first_context(0U, 401U);
+    aml_asi::Win32ThreadContext second_context(0U, 402U);
+    aml_asi::Win32TebContext first_teb(
+        &memory, &first_context, 40U, 0x52000000U, 0x52001000U,
+        0x63000000U, 0x62ff0000U);
+    aml_asi::Win32TebContext second_teb(
+        &memory, &second_context, 40U, 0x52002000U, 0x52003000U,
+        0x63020000U, 0x63010000U);
+    CHECK(first_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(second_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    aml_asi::Win32DynamicTlsManager manager;
+    CHECK(manager.RegisterThread(&first_context, &first_teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.RegisterThread(&second_context, &second_teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+
+    std::uint32_t inline_index = 0xffffffffU;
+    std::uint32_t expansion_index = 0xffffffffU;
+    for (std::size_t index = 0U; index <= 64U; ++index) {
+        std::uint32_t allocated = 0xffffffffU;
+        CHECK(manager.Allocate(&first_context, &allocated) ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+        CHECK(allocated == index);
+        if (index == 0U) inline_index = allocated;
+        if (index == 64U) expansion_index = allocated;
+    }
+
+    CHECK(manager.SetValue(&first_context, inline_index, 0x11112222U) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.SetValue(&second_context, inline_index, 0x33334444U) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.SetValue(&first_context, expansion_index, 0xaabbccddU) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.SetValue(&second_context, expansion_index, 0xdeadbeefU) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+
+    std::uint32_t value = 0U;
+    CHECK(first_teb.GetDynamicTlsValue(inline_index, &value));
+    CHECK(value == 0x11112222U);
+    CHECK(second_teb.GetDynamicTlsValue(inline_index, &value));
+    CHECK(value == 0x33334444U);
+    CHECK(first_teb.GetDynamicTlsValue(expansion_index, &value));
+    CHECK(value == 0xaabbccddU);
+    CHECK(second_teb.GetDynamicTlsValue(expansion_index, &value));
+    CHECK(value == 0xdeadbeefU);
+
+    // TlsFree clears the selected slot from every registered thread.
+    CHECK(manager.Free(&first_context, expansion_index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(first_teb.GetDynamicTlsValue(expansion_index, &value) && value == 0U);
+    CHECK(second_teb.GetDynamicTlsValue(expansion_index, &value) && value == 0U);
+    CHECK(manager.GetAllocatedIndexCount() == 64U);
+
+    CHECK(manager.UnregisterThread(&first_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&second_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(first_teb.GetDynamicTlsValue(inline_index, &value) && value == 0U);
+    CHECK(second_teb.GetDynamicTlsValue(inline_index, &value) && value == 0U);
+    CHECK(manager.GetThreadCount() == 0U);
+
+    CHECK(first_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(second_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
     aml_asi::Win32ThreadContext first(0x1111U,101U), second(0x2222U,102U);
     aml_asi::Win32DynamicTlsManager manager;
@@ -2264,11 +2405,13 @@ int main() {
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
+        !TestWin32TebMirrorsInlineAndExpansionTlsSlots() ||
+        !TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() ||
         !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() ||
         !TestKernel32DynamicTlsApisDispatchThroughThunks()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (18 cases).\n";
+    std::cout << "All Win32 API tests passed (20 cases).\n";
     return 0;
 }
