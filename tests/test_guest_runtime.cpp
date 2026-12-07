@@ -103,7 +103,7 @@ aml_asi::PeMappedImage MakeMappablePeImage(std::uint32_t guest_base) {
     WriteU32(&image.bytes, 0x230U, 0x400U);
     WriteU32(&image.bytes, 0x234U, 0x2000U);
     WriteU32(&image.bytes, 0x238U, 0x400U);
-    WriteU32(&image.bytes, 0x250U, 0xc0000040U);
+    WriteU32(&image.bytes, 0x24cU, 0xc0000040U);
     return image;
 }
 
