@@ -72,12 +72,98 @@ public:
                                 std::uint32_t thread_id = 1U) noexcept;
 
     std::uint32_t GetLastError() const noexcept;
-    void SetLastError(std::uint32_t error) noexcept;
+    bool SetLastError(std::uint32_t error) noexcept;
     std::uint32_t GetThreadId() const noexcept;
 
 private:
-    std::uint32_t last_error_;
+    friend class Win32TebContext;
+
+    bool BindGuestTeb(X86GuestMemory* memory,
+                      std::uint32_t teb_address) noexcept;
+    bool UnbindGuestTeb(X86GuestMemory* memory,
+                        std::uint32_t teb_address) noexcept;
+
+    mutable std::uint32_t last_error_;
     std::uint32_t thread_id_;
+    X86GuestMemory* teb_memory_ = nullptr;
+    std::uint32_t teb_address_ = 0U;
+};
+
+// Bounded 32-bit x86 TEB prefix used by this guest runtime.
+// Windows documents the TEB as an internal, version-varying structure; this
+// compatibility layer relies only on the stable x86 thread prefix and the
+// documented FS:[0x2C] static-TLS-vector pointer.
+constexpr std::uint32_t kWin32Teb32Size = 0x1000U;
+constexpr std::uint32_t kWin32Teb32SelfOffset = 0x18U;
+constexpr std::uint32_t kWin32Teb32ClientProcessIdOffset = 0x20U;
+constexpr std::uint32_t kWin32Teb32ClientThreadIdOffset = 0x24U;
+constexpr std::uint32_t kWin32Teb32TlsVectorOffset = 0x2cU;
+constexpr std::uint32_t kWin32Teb32PebOffset = 0x30U;
+constexpr std::uint32_t kWin32Teb32LastErrorOffset = 0x34U;
+constexpr std::size_t kWin32Teb32StaticTlsCapacity = 64U;
+constexpr std::uint32_t kWin32Teb32StaticTlsVectorSize =
+    static_cast<std::uint32_t>(kWin32Teb32StaticTlsCapacity * sizeof(std::uint32_t));
+constexpr std::uint16_t kWin32Teb32DefaultFsSelector = 0x3bU;
+
+enum class Win32TebStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    AlreadyInitialized,
+    NotInitialized,
+    TebMappingFailed,
+    TlsVectorMappingFailed,
+    InitializationWriteFailed,
+    ThreadBindingFailed,
+    UnmapFailed,
+    CleanupFailed,
+};
+
+// Owns one guest TEB page and a bounded 64-entry static TLS vector.
+// It supplies metadata and a usable FS segment cache; it does not parse PE TLS
+// directories, allocate per-module TLS blocks, or run TLS callbacks.
+class Win32TebContext final {
+public:
+    Win32TebContext(X86GuestMemory* memory,
+                    Win32ThreadContext* thread_context,
+                    std::uint32_t process_id,
+                    std::uint32_t teb_address,
+                    std::uint32_t tls_vector_address,
+                    std::uint32_t stack_base,
+                    std::uint32_t stack_limit,
+                    std::uint32_t peb_address = 0U,
+                    std::uint16_t fs_selector = kWin32Teb32DefaultFsSelector) noexcept;
+    ~Win32TebContext();
+
+    Win32TebContext(const Win32TebContext&) = delete;
+    Win32TebContext& operator=(const Win32TebContext&) = delete;
+
+    Win32TebStatus Initialize() noexcept;
+    Win32TebStatus Destroy() noexcept;
+    bool IsInitialized() const noexcept;
+
+    std::uint32_t GetTebAddress() const noexcept;
+    std::uint32_t GetStaticTlsVectorAddress() const noexcept;
+    bool GetFsSegmentState(X86SegmentRegisterState* out_state) const noexcept;
+    bool ApplyToDllMainOptions(DllMainCallOptions* options) const noexcept;
+
+    bool SetStaticTlsBlock(std::size_t index,
+                           std::uint32_t guest_address) noexcept;
+    bool GetStaticTlsBlock(std::size_t index,
+                           std::uint32_t* out_guest_address) const noexcept;
+
+private:
+    X86GuestMemory* memory_;
+    Win32ThreadContext* thread_context_;
+    std::uint32_t process_id_;
+    std::uint32_t teb_address_;
+    std::uint32_t tls_vector_address_;
+    std::uint32_t stack_base_;
+    std::uint32_t stack_limit_;
+    std::uint32_t peb_address_;
+    std::uint16_t fs_selector_;
+    bool teb_mapped_ = false;
+    bool tls_vector_mapped_ = false;
+    bool initialized_ = false;
 };
 
 // Result codes for registering a host-mapped PE32 guest module.
