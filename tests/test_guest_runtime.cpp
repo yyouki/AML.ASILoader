@@ -29,6 +29,8 @@ struct DllLifecycleEvent {
     std::uint32_t reserved = 0U;
 };
 
+aml_asi::PeMappedImage MakeMappablePeImage(std::uint32_t guest_base);
+
 class DllLifecycleBackend final : public aml_asi::X86ExecutionBackend {
 public:
     explicit DllLifecycleBackend(std::uint32_t stack_top,
@@ -65,11 +67,7 @@ public:
 
         // Attach may reject; detach returns FALSE deliberately to verify Windows ignores it.
         cpu->eax = (event.reason == 1U &&
-                    event.entry_point == rejected_attach_entry_) ? 0U : 0U;
-        if (event.reason == 1U &&
-            event.entry_point != rejected_attach_entry_) {
-            cpu->eax = 1U;
-        }
+                    event.entry_point != rejected_attach_entry_) ? 1U : 0U;
         cpu->eip = options.stop_address;
         cpu->esp = stack_top_;
         return {aml_asi::X86ExecutionStatus::StopAddressReached, 5U, 0U};
