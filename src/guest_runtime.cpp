@@ -1050,6 +1050,183 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
     return result;
 }
 
+TlsCallbackResult RunPe32TlsCallback(
+    const PeMappedImage& image,
+    std::uint32_t callback_rva,
+    X86GuestMemory* memory,
+    X86ExecutionBackend* backend,
+    const TlsCallbackCallOptions& options) {
+    TlsCallbackResult result{};
+    if (memory == nullptr || backend == nullptr ||
+        options.instruction_limit == 0U || options.return_address == 0U) {
+        result.status = TlsCallbackStatus::InvalidArgument;
+        return result;
+    }
+
+    constexpr std::uint16_t kPeMachineI386 = 0x014cU;
+    constexpr std::uint16_t kPeImageFileDll = 0x2000U;
+    constexpr std::uint64_t kAddressSpaceSize = 0x100000000ULL;
+    if (image.guest_base == 0U || image.info.machine != kPeMachineI386 ||
+        image.info.image_size == 0U ||
+        image.bytes.size() != static_cast<std::size_t>(image.info.image_size) ||
+        image.info.headers_size == 0U ||
+        image.info.headers_size > image.info.image_size ||
+        image.info.tls_directory.rva == 0U ||
+        image.info.tls_directory.size < 24U ||
+        (image.info.characteristics & kPeImageFileDll) == 0U ||
+        static_cast<std::uint64_t>(image.guest_base) +
+                image.info.image_size > kAddressSpaceSize) {
+        result.status = TlsCallbackStatus::InvalidImage;
+        return result;
+    }
+
+    if (callback_rva == 0U ||
+        callback_rva >= image.info.image_size ||
+        std::find(image.tls.callback_rvas.begin(),
+                  image.tls.callback_rvas.end(), callback_rva) ==
+            image.tls.callback_rvas.end()) {
+        result.status = TlsCallbackStatus::CallbackNotRegistered;
+        return result;
+    }
+    const std::uint64_t callback_address_64 =
+        static_cast<std::uint64_t>(image.guest_base) + callback_rva;
+    if (callback_address_64 >= kAddressSpaceSize ||
+        !memory->IsMapped(static_cast<std::uint32_t>(callback_address_64),
+                          1U, kGuestMemoryExecute)) {
+        result.status = TlsCallbackStatus::CallbackNotExecutable;
+        return result;
+    }
+
+    if (options.reason != TlsCallbackReason::ProcessDetach &&
+        options.reason != TlsCallbackReason::ProcessAttach &&
+        options.reason != TlsCallbackReason::ThreadAttach &&
+        options.reason != TlsCallbackReason::ThreadDetach) {
+        result.status = TlsCallbackStatus::InvalidArgument;
+        return result;
+    }
+
+    const std::uint64_t stack_end =
+        static_cast<std::uint64_t>(options.stack_base) + options.stack_size;
+    if (options.stack_base == 0U ||
+        options.stack_size < kMinimumStackSize ||
+        options.stack_size > kMaximumStackSize ||
+        (options.stack_base & 0x0fU) != 0U ||
+        (options.stack_size & 0x0fU) != 0U ||
+        stack_end > std::numeric_limits<std::uint32_t>::max()) {
+        result.status = TlsCallbackStatus::InvalidStack;
+        return result;
+    }
+    if (memory->IsAddressMapped(options.return_address, 1U) ||
+        (options.return_address >= options.stack_base &&
+         static_cast<std::uint64_t>(options.return_address) < stack_end)) {
+        result.status = TlsCallbackStatus::ReturnAddressMapped;
+        return result;
+    }
+
+    GuestMemoryError map_error = GuestMemoryError::None;
+    try {
+        map_error = memory->MapZeroed(
+            options.stack_base, options.stack_size,
+            kGuestMemoryRead | kGuestMemoryWrite);
+    } catch (...) {
+        map_error = GuestMemoryError::OutOfMemory;
+    }
+    if (map_error != GuestMemoryError::None) {
+        result.status = TlsCallbackStatus::StackMappingFailed;
+        result.memory_error = map_error;
+        return result;
+    }
+
+    const std::uint32_t stack_top = static_cast<std::uint32_t>(stack_end);
+    const std::uint32_t stack_pointer =
+        stack_top - static_cast<std::uint32_t>(kDllMainFrameSize);
+    std::uint8_t frame[kDllMainFrameSize]{};
+    WriteU32(frame, options.return_address);
+    WriteU32(frame + 4U, image.guest_base);
+    WriteU32(frame + 8U, static_cast<std::uint32_t>(options.reason));
+    WriteU32(frame + 12U, 0U);  // IMAGE_TLS_CALLBACK Reserved must be nullptr.
+
+    const GuestMemoryError write_error =
+        memory->WriteBytes(stack_pointer, frame, sizeof(frame));
+    if (write_error != GuestMemoryError::None) {
+        result.cleanup_memory_error =
+            memory->UnmapRange(options.stack_base, options.stack_size);
+        result.memory_error = write_error;
+        result.status = result.cleanup_memory_error == GuestMemoryError::None
+                            ? TlsCallbackStatus::StackWriteFailed
+                            : TlsCallbackStatus::CleanupFailed;
+        return result;
+    }
+
+    X86CpuState cpu{};
+    cpu.segments = options.initial_segments;
+    cpu.eip = static_cast<std::uint32_t>(callback_address_64);
+    cpu.esp = stack_pointer;
+    cpu.eflags = kInitialEflags;
+
+    X86ExecutionOptions execution_options{};
+    execution_options.stop_address = options.return_address;
+    execution_options.instruction_limit = options.instruction_limit;
+    execution_options.software_interrupt_handler =
+        options.software_interrupt_handler;
+    execution_options.software_interrupt_user_data =
+        options.software_interrupt_user_data;
+
+    X86ExecutionResult execution{};
+    try {
+        execution = backend->Execute(&cpu, memory, execution_options);
+    } catch (...) {
+        result.execution_status = X86ExecutionStatus::BackendError;
+        result.cleanup_memory_error =
+            memory->UnmapRange(options.stack_base, options.stack_size);
+        result.status = result.cleanup_memory_error == GuestMemoryError::None
+                            ? TlsCallbackStatus::ExecutionFailed
+                            : TlsCallbackStatus::CleanupFailed;
+        return result;
+    }
+
+    result.execution_status = execution.status;
+    result.instructions_executed = execution.instructions_executed;
+    result.fault_address = execution.fault_address;
+    result.interrupt_vector = execution.interrupt_vector;
+    result.cleanup_memory_error =
+        memory->UnmapRange(options.stack_base, options.stack_size);
+
+    if (execution.instructions_executed > options.instruction_limit) {
+        result.execution_status = X86ExecutionStatus::InstructionLimit;
+    }
+    if (result.cleanup_memory_error != GuestMemoryError::None) {
+        result.status = TlsCallbackStatus::CleanupFailed;
+        return result;
+    }
+    if (result.execution_status != X86ExecutionStatus::StopAddressReached ||
+        cpu.eip != options.return_address || cpu.esp != stack_top) {
+        result.status = TlsCallbackStatus::ExecutionFailed;
+        return result;
+    }
+
+    // IMAGE_TLS_CALLBACK returns VOID; EAX is intentionally not interpreted.
+    result.status = TlsCallbackStatus::Success;
+    return result;
+}
+
+const char* TlsCallbackStatusName(TlsCallbackStatus status) noexcept {
+    switch (status) {
+        case TlsCallbackStatus::Success: return "success";
+        case TlsCallbackStatus::InvalidArgument: return "invalid callback argument";
+        case TlsCallbackStatus::InvalidImage: return "invalid PE32 TLS callback image";
+        case TlsCallbackStatus::CallbackNotRegistered: return "callback RVA is not in the parsed TLS callback list";
+        case TlsCallbackStatus::CallbackNotExecutable: return "TLS callback is not executable in guest memory";
+        case TlsCallbackStatus::InvalidStack: return "invalid TLS callback stack";
+        case TlsCallbackStatus::ReturnAddressMapped: return "TLS callback return sentinel must be unmapped";
+        case TlsCallbackStatus::StackMappingFailed: return "unable to map TLS callback guest stack";
+        case TlsCallbackStatus::StackWriteFailed: return "unable to initialize TLS callback guest stack";
+        case TlsCallbackStatus::ExecutionFailed: return "TLS callback execution failed";
+        case TlsCallbackStatus::CleanupFailed: return "TLS callback stack cleanup failed";
+    }
+    return "unknown TLS callback status";
+}
+
 Pe32DllLifecycle::Pe32DllLifecycle(
     X86GuestMemory* memory,
     X86ExecutionBackend* backend) noexcept
