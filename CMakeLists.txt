@@ -12,6 +12,7 @@ add_library(aml_asi_pe STATIC
     src/guest_api_dispatch.cpp
     src/win32_api.cpp
     src/guest_runtime.cpp
+    src/pe_process.cpp
 )
 target_include_directories(aml_asi_pe PUBLIC include)
 target_compile_options(aml_asi_pe PRIVATE -Wall -Wextra -Wpedantic)
@@ -42,4 +43,9 @@ if(BUILD_TESTING)
     target_link_libraries(guest_runtime_tests PRIVATE aml_asi_pe)
     target_compile_options(guest_runtime_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME guest_runtime_tests COMMAND guest_runtime_tests)
+
+    add_executable(pe_process_tests tests/test_pe_process.cpp)
+    target_link_libraries(pe_process_tests PRIVATE aml_asi_pe)
+    target_compile_options(pe_process_tests PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME pe_process_tests COMMAND pe_process_tests)
 endif()
