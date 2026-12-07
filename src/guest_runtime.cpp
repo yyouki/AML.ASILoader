@@ -1273,15 +1273,17 @@ bool Pe32DllLifecycle::DetachAttachedImage(
             return false;
         }
 
-        result->tls_callback_result = RunPe32TlsCallback(
+        const TlsCallbackResult callback_result = RunPe32TlsCallback(
             *attached->image,
             attached->image->tls.callback_rvas[callback_index],
             memory_, backend_, tls_options);
-        if (result->tls_callback_result.status !=
-            TlsCallbackStatus::Success) {
+        if (rollback) {
+            result->rollback_tls_callback_result = callback_result;
+        } else {
+            result->tls_callback_result = callback_result;
+        }
+        if (callback_result.status != TlsCallbackStatus::Success) {
             if (rollback) {
-                result->rollback_tls_callback_result =
-                    result->tls_callback_result;
                 result->status = Pe32DllLifecycleStatus::RollbackFailed;
             } else {
                 result->status =
@@ -1296,11 +1298,15 @@ bool Pe32DllLifecycle::DetachAttachedImage(
     if (attached->dllmain_attached || attached->dllmain_detach_pending) {
         DllMainCallOptions detach_options = options;
         detach_options.reason = DllMainReason::ProcessDetach;
-        result->entry_result = RunPe32DllMain(
+        const DllEntryResult detach_result = RunPe32DllMain(
             *attached->image, memory_, backend_, detach_options);
-        if (result->entry_result.status != DllEntryStatus::Accepted) {
+        if (rollback) {
+            result->rollback_entry_result = detach_result;
+        } else {
+            result->entry_result = detach_result;
+        }
+        if (detach_result.status != DllEntryStatus::Accepted) {
             if (rollback) {
-                result->rollback_entry_result = result->entry_result;
                 result->status = Pe32DllLifecycleStatus::RollbackFailed;
             } else {
                 result->status = Pe32DllLifecycleStatus::DetachFailed;
