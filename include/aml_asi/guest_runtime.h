@@ -11,6 +11,7 @@ namespace aml_asi {
 class Win32TebContext;
 class Win32StaticTlsManager;
 enum class Win32StaticTlsStatus : std::uint8_t;
+enum class Win32DynamicTlsStatus : std::uint8_t;
 
 using GuestMemoryPermissions = std::uint8_t;
 
@@ -390,7 +391,7 @@ struct Pe32DllThreadLifecycleResult {
     Pe32DllThreadLifecycleStatus status =
         Pe32DllThreadLifecycleStatus::InvalidArgument;
     Win32StaticTlsStatus static_tls_status{};
-    Win32DynamicTlsStatus dynamic_tls_status = Win32DynamicTlsStatus::Success;
+    Win32DynamicTlsStatus dynamic_tls_status{};
     DllEntryResult entry_result{};
     DllEntryResult rollback_entry_result{};
     TlsCallbackResult tls_callback_result{};
