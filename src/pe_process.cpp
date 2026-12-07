@@ -240,11 +240,11 @@ bool Pe32DllLoadSession::HasResources() const noexcept {
     return false;
 }
 
-void Pe32DllLoadSession::CleanupModule(
+bool Pe32DllLoadSession::CleanupModule(
     ModuleRecord* module,
     Pe32DllLoadSessionResult* result) noexcept {
     if (module == nullptr || result == nullptr || module->image == nullptr) {
-        return;
+        return false;
     }
 
     if (module->registered) {
@@ -253,11 +253,12 @@ void Pe32DllLoadSession::CleanupModule(
             module->registered = false;
         } else {
             result->cleanup_registry_error = true;
+            return false;
         }
     }
 
     // Never unmap an image while its export metadata is still registered.
-    if (module->mapped && !module->registered) {
+    if (module->mapped) {
         GuestMemoryError error = GuestMemoryError::None;
         try {
             error = UnmapPe32ImageFromGuestMemory(*module->image, memory_);
@@ -266,10 +267,14 @@ void Pe32DllLoadSession::CleanupModule(
         }
         if (error == GuestMemoryError::None) {
             module->mapped = false;
-        } else if (result->cleanup_memory_error == GuestMemoryError::None) {
-            result->cleanup_memory_error = error;
+        } else {
+            if (result->cleanup_memory_error == GuestMemoryError::None) {
+                result->cleanup_memory_error = error;
+            }
+            return false;
         }
     }
+    return true;
 }
 
 void Pe32DllLoadSession::CleanupResources(
@@ -282,12 +287,21 @@ void Pe32DllLoadSession::CleanupResources(
         return;
     }
 
-    // Root detaches first and is therefore released before its dependencies.
-    CleanupModule(&root_, result);
+    // Release the root first. If it cannot be removed, keep every dependency
+    // registered and mapped because the root may still contain references to them.
+    if (!CleanupModule(&root_, result)) {
+        result.resources_retained = true;
+        return;
+    }
+    // Dependencies are released in reverse load order. Stop at the first
+    // failure so modules earlier in the dependency graph remain available.
     for (auto iterator = dependencies_.rbegin();
          iterator != dependencies_.rend();
          ++iterator) {
-        CleanupModule(&*iterator, result);
+        if (!CleanupModule(&*iterator, result)) {
+            result.resources_retained = true;
+            return;
+        }
     }
 
     if (!HasResources()) {
