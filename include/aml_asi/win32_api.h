@@ -238,6 +238,8 @@ public:
 
     std::uint32_t GetTebAddress() const noexcept;
     std::uint32_t GetPebAddress() const noexcept;
+    // Checks the live guest TEB.ProcessEnvironmentBlock pointer, not only cached metadata.
+    bool ReferencesPeb(std::uint32_t peb_address) const noexcept;
     // Returns the host-owned context bound to this initialized guest thread.
     Win32ThreadContext* GetThreadContext() const noexcept;
     std::uint32_t GetStaticTlsVectorAddress() const noexcept;
@@ -414,7 +416,7 @@ private:
     ThreadRecord* FindThread(Win32ThreadContext* thread) noexcept;
     const ThreadRecord* FindThread(const Win32ThreadContext* thread) const noexcept;
     bool IsAllocated(std::uint32_t index) const noexcept;
-    bool MatchesProcessPebAllocations() const noexcept;
+    bool MatchesProcessPebState() const noexcept;
     Win32DynamicTlsStatus SetFailureLastError(
         Win32ThreadContext* thread, std::uint32_t error) noexcept;
     std::array<bool, kWin32DynamicTlsSlotCount> allocated_{};
