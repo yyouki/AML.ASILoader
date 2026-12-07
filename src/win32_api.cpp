@@ -324,9 +324,13 @@ bool HandleTlsAlloc(const GuestApiCallContext&,
         return true;
     }
     if (status != Win32DynamicTlsStatus::NoAvailableIndices) {
-        api->thread_context->SetLastError(
-            status == Win32DynamicTlsStatus::ThreadNotFound
-                ? kWin32ErrorInvalidParameter : kWin32ErrorNoMoreItems);
+        const std::uint32_t error =
+            (status == Win32DynamicTlsStatus::TebAccessFailed ||
+             status == Win32DynamicTlsStatus::OutOfMemory ||
+             status == Win32DynamicTlsStatus::RollbackFailed)
+                ? kWin32ErrorNotEnoughMemory
+                : kWin32ErrorInvalidParameter;
+        api->thread_context->SetLastError(error);
     }
     *out_return_value = 0xffffffffU;  // TLS_OUT_OF_INDEXES
     return true;
@@ -342,7 +346,9 @@ bool HandleTlsFree(const GuestApiCallContext& context,
     if (!context.ReadArgumentU32(0U, &index)) return false;
     const Win32DynamicTlsStatus status =
         api->manager->Free(api->thread_context, index);
-    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+    if (status == Win32DynamicTlsStatus::ThreadNotFound ||
+        status == Win32DynamicTlsStatus::PebAccessFailed ||
+        status == Win32DynamicTlsStatus::TebAccessFailed) {
         api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
     }
     *out_return_value = status == Win32DynamicTlsStatus::Success ? 1U : 0U;
@@ -360,7 +366,9 @@ bool HandleTlsGetValue(const GuestApiCallContext& context,
     std::uint32_t value = 0U;
     const Win32DynamicTlsStatus status =
         api->manager->GetValue(api->thread_context, index, &value);
-    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+    if (status == Win32DynamicTlsStatus::ThreadNotFound ||
+        status == Win32DynamicTlsStatus::PebAccessFailed ||
+        status == Win32DynamicTlsStatus::TebAccessFailed) {
         api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
     }
     *out_return_value = status == Win32DynamicTlsStatus::Success ? value : 0U;
@@ -379,7 +387,9 @@ bool HandleTlsSetValue(const GuestApiCallContext& context,
         !context.ReadArgumentU32(1U, &value)) return false;
     const Win32DynamicTlsStatus status =
         api->manager->SetValue(api->thread_context, index, value);
-    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+    if (status == Win32DynamicTlsStatus::ThreadNotFound ||
+        status == Win32DynamicTlsStatus::PebAccessFailed ||
+        status == Win32DynamicTlsStatus::TebAccessFailed) {
         api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
     }
     *out_return_value = status == Win32DynamicTlsStatus::Success ? 1U : 0U;
@@ -908,6 +918,39 @@ std::uint32_t Win32ThreadContext::GetThreadId() const noexcept {
     return thread_id_;
 }
 
+Win32DynamicTlsManager::Win32DynamicTlsManager() noexcept {
+    allocated_[0] = true;  // Reserve the primary PEB TLS bitmap's index zero.
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::BindProcessPeb(
+    Win32PebContext* peb) noexcept {
+    if (peb == nullptr || !peb->IsInitialized()) {
+        return Win32DynamicTlsStatus::InvalidArgument;
+    }
+    if (peb_ != nullptr) {
+        return peb_ == peb ? Win32DynamicTlsStatus::Success
+                           : Win32DynamicTlsStatus::InvalidArgument;
+    }
+    if (!threads_.empty() || GetAllocatedIndexCount() != 0U) {
+        return Win32DynamicTlsStatus::InvalidArgument;
+    }
+
+    // The PEB must be unused except for its reserved primary TLS index zero.
+    for (std::uint32_t index = 0U;
+         index < kWin32DynamicTlsSlotCount; ++index) {
+        bool allocated = false;
+        if (peb->IsTlsIndexAllocated(index, &allocated) !=
+            Win32PebTlsStatus::Success) {
+            return Win32DynamicTlsStatus::PebAccessFailed;
+        }
+        if (allocated != (index == 0U)) {
+            return Win32DynamicTlsStatus::InvalidArgument;
+        }
+    }
+    peb_ = peb;
+    return Win32DynamicTlsStatus::Success;
+}
+
 Win32DynamicTlsManager::ThreadRecord*
 Win32DynamicTlsManager::FindThread(Win32ThreadContext* thread) noexcept {
     const auto found = std::find_if(threads_.begin(), threads_.end(),
@@ -923,7 +966,21 @@ Win32DynamicTlsManager::FindThread(const Win32ThreadContext* thread) const noexc
 }
 
 bool Win32DynamicTlsManager::IsAllocated(std::uint32_t index) const noexcept {
-    return index < allocated_.size() && allocated_[index];
+    return index != 0U && index < allocated_.size() && allocated_[index];
+}
+
+bool Win32DynamicTlsManager::MatchesProcessPebAllocations() const noexcept {
+    if (peb_ == nullptr) return true;
+    for (std::uint32_t index = 0U;
+         index < kWin32DynamicTlsSlotCount; ++index) {
+        bool peb_allocated = false;
+        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
+                Win32PebTlsStatus::Success ||
+            peb_allocated != allocated_[index]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Win32DynamicTlsStatus Win32DynamicTlsManager::SetFailureLastError(
@@ -939,11 +996,24 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::RegisterThread(
         (teb != nullptr && teb->GetThreadContext() != thread)) {
         return Win32DynamicTlsStatus::InvalidArgument;
     }
+    if (peb_ != nullptr && !peb_->OwnsTeb(teb)) {
+        return Win32DynamicTlsStatus::PebAccessFailed;
+    }
     if (FindThread(thread) != nullptr) return Win32DynamicTlsStatus::DuplicateThread;
     if (threads_.size() >= kWin32MaximumDynamicTlsThreads)
         return Win32DynamicTlsStatus::CapacityExceeded;
     if (teb != nullptr && !teb->ClearDynamicTlsValues()) {
         return Win32DynamicTlsStatus::TebAccessFailed;
+    }
+    // Threads created after an expansion index was allocated must receive
+    // their own expansion array before becoming visible to the guest runtime.
+    if (teb != nullptr) {
+        for (std::size_t index = kWin32Peb32TlsBitmapCount;
+             index < allocated_.size(); ++index) {
+            if (allocated_[index] && !teb->PrepareDynamicTlsSlot(index)) {
+                return Win32DynamicTlsStatus::TebAccessFailed;
+            }
+        }
     }
     try {
         ThreadRecord record{};
@@ -971,17 +1041,61 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Allocate(
     Win32ThreadContext* thread, std::uint32_t* out_index) noexcept {
     if (thread == nullptr || out_index == nullptr)
         return Win32DynamicTlsStatus::InvalidArgument;
-    if (FindThread(thread) == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
-    for (std::size_t index=0U; index<allocated_.size(); ++index) {
-        if (!allocated_[index]) {
-            allocated_[index]=true;
-            *out_index=static_cast<std::uint32_t>(index);
-            return Win32DynamicTlsStatus::Success;
+    ThreadRecord* record = FindThread(thread);
+    if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+
+    if (!MatchesProcessPebAllocations()) {
+        return Win32DynamicTlsStatus::PebAccessFailed;
+    }
+
+    std::uint32_t index = 0xffffffffU;
+    if (peb_ != nullptr) {
+        const Win32PebTlsStatus peb_status = peb_->AllocateTlsIndex(&index);
+        if (peb_status == Win32PebTlsStatus::NoAvailableIndices) {
+            const auto error = SetFailureLastError(thread, kWin32ErrorNoMoreItems);
+            return error == Win32DynamicTlsStatus::Success
+                ? Win32DynamicTlsStatus::NoAvailableIndices : error;
+        }
+        if (peb_status != Win32PebTlsStatus::Success) {
+            return Win32DynamicTlsStatus::PebAccessFailed;
+        }
+    } else {
+        for (std::size_t candidate = 1U;
+             candidate < allocated_.size(); ++candidate) {
+            if (!allocated_[candidate]) {
+                index = static_cast<std::uint32_t>(candidate);
+                break;
+            }
+        }
+        if (index == 0xffffffffU) {
+            const auto error = SetFailureLastError(thread, kWin32ErrorNoMoreItems);
+            return error == Win32DynamicTlsStatus::Success
+                ? Win32DynamicTlsStatus::NoAvailableIndices : error;
         }
     }
-    const auto error=SetFailureLastError(thread,kWin32ErrorNoMoreItems);
-    return error==Win32DynamicTlsStatus::Success
-        ? Win32DynamicTlsStatus::NoAvailableIndices : error;
+
+    if (index == 0U || index >= allocated_.size() || allocated_[index]) {
+        if (peb_ != nullptr &&
+            peb_->FreeTlsIndex(index) != Win32PebTlsStatus::Success) {
+            return Win32DynamicTlsStatus::RollbackFailed;
+        }
+        return Win32DynamicTlsStatus::PebAccessFailed;
+    }
+
+    // Windows provides a zeroed value for the allocating thread immediately.
+    if (record->teb != nullptr &&
+        !record->teb->PrepareDynamicTlsSlot(index)) {
+        if (peb_ != nullptr &&
+            peb_->FreeTlsIndex(index) != Win32PebTlsStatus::Success) {
+            return Win32DynamicTlsStatus::RollbackFailed;
+        }
+        return Win32DynamicTlsStatus::TebAccessFailed;
+    }
+
+    allocated_[index] = true;
+    record->values[index] = 0U;
+    *out_index = index;
+    return Win32DynamicTlsStatus::Success;
 }
 
 Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
@@ -992,6 +1106,14 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
+    }
+    if (peb_ != nullptr) {
+        bool peb_allocated = false;
+        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
+                Win32PebTlsStatus::Success ||
+            !peb_allocated) {
+            return Win32DynamicTlsStatus::PebAccessFailed;
+        }
     }
 
     // Snapshot every thread's current value before changing any TEB slot.
@@ -1028,6 +1150,22 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
         }
     }
 
+    // Release the process-wide PEB allocation only after every TEB value is
+    // cleared. Restore previously cleared slots if the guest bitmap is invalid.
+    if (peb_ != nullptr &&
+        peb_->FreeTlsIndex(index) != Win32PebTlsStatus::Success) {
+        bool rollback_succeeded = true;
+        for (std::size_t restore = 0U; restore < threads_.size(); ++restore) {
+            ThreadRecord& prior = threads_[restore];
+            if (prior.teb != nullptr &&
+                !prior.teb->SetDynamicTlsValue(index, previous[restore])) {
+                rollback_succeeded = false;
+            }
+        }
+        return rollback_succeeded ? Win32DynamicTlsStatus::PebAccessFailed
+                                  : Win32DynamicTlsStatus::RollbackFailed;
+    }
+
     for (ThreadRecord& record : threads_) {
         record.values[index] = 0U;
     }
@@ -1046,6 +1184,14 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::GetValue(
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
+    }
+    if (peb_ != nullptr) {
+        bool peb_allocated = false;
+        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
+                Win32PebTlsStatus::Success ||
+            !peb_allocated) {
+            return Win32DynamicTlsStatus::PebAccessFailed;
+        }
     }
 
     std::uint32_t value = 0U;
@@ -1072,6 +1218,14 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::SetValue(
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
     }
+    if (peb_ != nullptr) {
+        bool peb_allocated = false;
+        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
+                Win32PebTlsStatus::Success ||
+            !peb_allocated) {
+            return Win32DynamicTlsStatus::PebAccessFailed;
+        }
+    }
     if (record->teb != nullptr &&
         !record->teb->SetDynamicTlsValue(index, value)) {
         return Win32DynamicTlsStatus::TebAccessFailed;
@@ -1081,7 +1235,9 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::SetValue(
 }
 
 std::size_t Win32DynamicTlsManager::GetAllocatedIndexCount() const noexcept {
-    return static_cast<std::size_t>(std::count(allocated_.begin(),allocated_.end(),true));
+    const auto count = static_cast<std::size_t>(
+        std::count(allocated_.begin(), allocated_.end(), true));
+    return count == 0U ? 0U : count - 1U;  // Exclude the permanently reserved zero bit.
 }
 std::size_t Win32DynamicTlsManager::GetThreadCount() const noexcept { return threads_.size(); }
 
@@ -1103,6 +1259,7 @@ const char* Win32DynamicTlsStatusName(Win32DynamicTlsStatus status) noexcept {
         case Win32DynamicTlsStatus::LastErrorUpdateFailed: return "failed to update guest last-error value";
         case Win32DynamicTlsStatus::TebAccessFailed: return "failed to access guest TEB TLS slots";
         case Win32DynamicTlsStatus::RollbackFailed: return "failed to restore TEB TLS slots after rollback";
+        case Win32DynamicTlsStatus::PebAccessFailed: return "failed to access the guest PEB TLS bitmaps";
     }
     return "unknown dynamic TLS status";
 }

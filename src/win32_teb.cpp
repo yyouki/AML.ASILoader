@@ -58,6 +58,278 @@ bool IsStackRangeValid(std::uint32_t stack_base,
 
 }  // namespace
 
+Win32PebContext::Win32PebContext(
+    X86GuestMemory* memory, std::uint32_t peb_address,
+    std::uint32_t image_base, bool debugger_present) noexcept
+    : memory_(memory),
+      peb_address_(peb_address),
+      image_base_(image_base),
+      debugger_present_(debugger_present) {}
+
+Win32PebContext::~Win32PebContext() {
+    // The guest memory must outlive this owning context.
+    if (mapped_ || initialized_) (void)Destroy();
+}
+
+Win32PebStatus Win32PebContext::Initialize() noexcept {
+    if (initialized_) return Win32PebStatus::AlreadyInitialized;
+    if (mapped_) return Win32PebStatus::UnmapFailed;
+    if (memory_ == nullptr || peb_address_ == 0U ||
+        (peb_address_ & (kGuestMemoryPageSize - 1U)) != 0U ||
+        static_cast<std::uint64_t>(peb_address_) +
+            kWin32Peb32MappingSize > 0x100000000ULL) {
+        return Win32PebStatus::InvalidArgument;
+    }
+
+    const auto permissions = kGuestMemoryRead | kGuestMemoryWrite;
+    if (memory_->MapZeroed(peb_address_, kWin32Peb32MappingSize,
+                           permissions) != GuestMemoryError::None) {
+        return Win32PebStatus::MappingFailed;
+    }
+    mapped_ = true;
+
+    // PEB fields point to bounded RTL_BITMAP descriptors in the owned metadata page.
+    constexpr std::uint32_t kBitmapDescriptorSize = 8U;
+    const std::uint32_t main_descriptor =
+        peb_address_ + kWin32Peb32BitmapDescriptorPageOffset;
+    const std::uint32_t expansion_descriptor =
+        main_descriptor + kBitmapDescriptorSize;
+    std::uint8_t peb_fields[4U]{};
+    const std::uint8_t being_debugged = static_cast<std::uint8_t>(
+        debugger_present_ ? 1U : 0U);
+    std::uint8_t descriptor[2U * kBitmapDescriptorSize]{};
+
+    StoreU32(static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount),
+             descriptor);
+    StoreU32(peb_address_ + kWin32Peb32TlsBitmapBitsOffset,
+             descriptor + sizeof(std::uint32_t));
+    StoreU32(static_cast<std::uint32_t>(kWin32Peb32TlsExpansionBitmapCount),
+             descriptor + kBitmapDescriptorSize);
+    StoreU32(peb_address_ + kWin32Peb32TlsExpansionBitmapBitsOffset,
+             descriptor + kBitmapDescriptorSize + sizeof(std::uint32_t));
+
+    std::uint8_t word[sizeof(std::uint32_t)]{};
+    StoreU32(1U, word);  // Reserve PEB TLS index zero in the primary bitmap.
+
+    bool write_ok =
+        memory_->WriteBytes(peb_address_ + kWin32Peb32BeingDebuggedOffset,
+                            &being_debugged, sizeof(being_debugged)) ==
+            GuestMemoryError::None;
+    StoreU32(image_base_, peb_fields);
+    write_ok = write_ok &&
+        memory_->WriteBytes(peb_address_ + kWin32Peb32ImageBaseAddressOffset,
+                            peb_fields, sizeof(peb_fields)) ==
+            GuestMemoryError::None;
+    StoreU32(0U, peb_fields);
+    write_ok = write_ok &&
+        memory_->WriteBytes(peb_address_ + kWin32Peb32TlsExpansionCounterOffset,
+                            peb_fields, sizeof(peb_fields)) ==
+            GuestMemoryError::None;
+    StoreU32(main_descriptor, peb_fields);
+    write_ok = write_ok &&
+        memory_->WriteBytes(peb_address_ + kWin32Peb32TlsBitmapOffset,
+                            peb_fields, sizeof(peb_fields)) ==
+            GuestMemoryError::None;
+    write_ok = write_ok &&
+        memory_->WriteBytes(peb_address_ + kWin32Peb32TlsBitmapBitsOffset,
+                            word, sizeof(word)) == GuestMemoryError::None;
+    StoreU32(expansion_descriptor, peb_fields);
+    write_ok = write_ok &&
+        memory_->WriteBytes(
+            peb_address_ + kWin32Peb32TlsExpansionBitmapOffset,
+            peb_fields, sizeof(peb_fields)) == GuestMemoryError::None;
+    write_ok = write_ok &&
+        memory_->WriteBytes(main_descriptor, descriptor,
+                            sizeof(descriptor)) == GuestMemoryError::None;
+
+    if (!write_ok) {
+        if (memory_->UnmapRegion(peb_address_) == GuestMemoryError::None) {
+            mapped_ = false;
+            return Win32PebStatus::InitializationWriteFailed;
+        }
+        return Win32PebStatus::UnmapFailed;
+    }
+    initialized_ = true;
+    return Win32PebStatus::Success;
+}
+
+Win32PebStatus Win32PebContext::Destroy() noexcept {
+    if (!mapped_ && !initialized_) return Win32PebStatus::NotInitialized;
+    initialized_ = false;
+    if (mapped_) {
+        if (memory_ == nullptr ||
+            memory_->UnmapRegion(peb_address_) != GuestMemoryError::None) {
+            return Win32PebStatus::UnmapFailed;
+        }
+        mapped_ = false;
+    }
+    return Win32PebStatus::Success;
+}
+
+bool Win32PebContext::IsInitialized() const noexcept {
+    return initialized_;
+}
+
+bool Win32PebContext::IsBackedBy(
+    const X86GuestMemory* memory) const noexcept {
+    return initialized_ && memory != nullptr && memory_ == memory;
+}
+
+bool Win32PebContext::OwnsTeb(const Win32TebContext* teb) const noexcept {
+    return initialized_ && teb != nullptr && teb->IsBackedBy(memory_) &&
+           teb->GetPebAddress() == peb_address_;
+}
+
+std::uint32_t Win32PebContext::GetPebAddress() const noexcept {
+    return peb_address_;
+}
+
+bool Win32PebContext::ReadTlsBit(
+    std::uint32_t index, bool* out_allocated) const noexcept {
+    if (!initialized_ || out_allocated == nullptr ||
+        index >= kWin32Teb32DynamicTlsCapacity) {
+        return false;
+    }
+
+    const bool expansion = index >= kWin32Peb32TlsBitmapCount;
+    const std::uint32_t bit_index = expansion
+        ? index - static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount)
+        : index;
+    const std::uint32_t pointer_field = peb_address_ +
+        (expansion ? kWin32Peb32TlsExpansionBitmapOffset
+                   : kWin32Peb32TlsBitmapOffset);
+    const std::uint32_t expected_descriptor =
+        peb_address_ + kWin32Peb32BitmapDescriptorPageOffset +
+        (expansion ? 8U : 0U);
+    const std::uint32_t expected_buffer = peb_address_ +
+        (expansion ? kWin32Peb32TlsExpansionBitmapBitsOffset
+                   : kWin32Peb32TlsBitmapBitsOffset);
+    std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
+    std::uint8_t descriptor[8U]{};
+    if (memory_->ReadBytes(pointer_field, pointer_bytes,
+                           sizeof(pointer_bytes)) != GuestMemoryError::None ||
+        LoadU32(pointer_bytes) != expected_descriptor ||
+        memory_->ReadBytes(expected_descriptor, descriptor,
+                           sizeof(descriptor)) != GuestMemoryError::None ||
+        LoadU32(descriptor) !=
+            (expansion ? kWin32Peb32TlsExpansionBitmapCount
+                       : kWin32Peb32TlsBitmapCount) ||
+        LoadU32(descriptor + sizeof(std::uint32_t)) != expected_buffer) {
+        return false;
+    }
+
+    const std::uint32_t word_address =
+        expected_buffer + (bit_index / 32U) * sizeof(std::uint32_t);
+    std::uint8_t word_bytes[sizeof(std::uint32_t)]{};
+    if (memory_->ReadBytes(word_address, word_bytes,
+                           sizeof(word_bytes)) != GuestMemoryError::None) {
+        return false;
+    }
+    const std::uint32_t mask = 1U << (bit_index % 32U);
+    *out_allocated = (LoadU32(word_bytes) & mask) != 0U;
+    return true;
+}
+
+bool Win32PebContext::WriteTlsBit(
+    std::uint32_t index, bool allocated) noexcept {
+    if (!initialized_ || index >= kWin32Teb32DynamicTlsCapacity) {
+        return false;
+    }
+
+    const bool expansion = index >= kWin32Peb32TlsBitmapCount;
+    const std::uint32_t bit_index = expansion
+        ? index - static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount)
+        : index;
+    const std::uint32_t pointer_field = peb_address_ +
+        (expansion ? kWin32Peb32TlsExpansionBitmapOffset
+                   : kWin32Peb32TlsBitmapOffset);
+    const std::uint32_t expected_descriptor =
+        peb_address_ + kWin32Peb32BitmapDescriptorPageOffset +
+        (expansion ? 8U : 0U);
+    const std::uint32_t expected_buffer = peb_address_ +
+        (expansion ? kWin32Peb32TlsExpansionBitmapBitsOffset
+                   : kWin32Peb32TlsBitmapBitsOffset);
+    std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
+    std::uint8_t descriptor[8U]{};
+    if (memory_->ReadBytes(pointer_field, pointer_bytes,
+                           sizeof(pointer_bytes)) != GuestMemoryError::None ||
+        LoadU32(pointer_bytes) != expected_descriptor ||
+        memory_->ReadBytes(expected_descriptor, descriptor,
+                           sizeof(descriptor)) != GuestMemoryError::None ||
+        LoadU32(descriptor) !=
+            (expansion ? kWin32Peb32TlsExpansionBitmapCount
+                       : kWin32Peb32TlsBitmapCount) ||
+        LoadU32(descriptor + sizeof(std::uint32_t)) != expected_buffer) {
+        return false;
+    }
+
+    const std::uint32_t word_address =
+        expected_buffer + (bit_index / 32U) * sizeof(std::uint32_t);
+    std::uint8_t word_bytes[sizeof(std::uint32_t)]{};
+    if (memory_->ReadBytes(word_address, word_bytes,
+                           sizeof(word_bytes)) != GuestMemoryError::None) {
+        return false;
+    }
+    std::uint32_t word = LoadU32(word_bytes);
+    const std::uint32_t mask = 1U << (bit_index % 32U);
+    word = allocated ? (word | mask) : (word & ~mask);
+    StoreU32(word, word_bytes);
+    return memory_->WriteBytes(word_address, word_bytes,
+                               sizeof(word_bytes)) == GuestMemoryError::None;
+}
+
+Win32PebTlsStatus Win32PebContext::AllocateTlsIndex(
+    std::uint32_t* out_index) noexcept {
+    if (!initialized_ || out_index == nullptr) {
+        return Win32PebTlsStatus::InvalidArgument;
+    }
+    for (std::uint32_t index = 1U;
+         index < kWin32Peb32TlsBitmapCount; ++index) {
+        bool allocated = false;
+        if (!ReadTlsBit(index, &allocated)) return Win32PebTlsStatus::AccessFailed;
+        if (!allocated) {
+            if (!WriteTlsBit(index, true)) return Win32PebTlsStatus::AccessFailed;
+            *out_index = index;
+            return Win32PebTlsStatus::Success;
+        }
+    }
+    for (std::uint32_t index =
+             static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount);
+         index < kWin32Teb32DynamicTlsCapacity; ++index) {
+        bool allocated = false;
+        if (!ReadTlsBit(index, &allocated)) return Win32PebTlsStatus::AccessFailed;
+        if (!allocated) {
+            if (!WriteTlsBit(index, true)) return Win32PebTlsStatus::AccessFailed;
+            *out_index = index;
+            return Win32PebTlsStatus::Success;
+        }
+    }
+    return Win32PebTlsStatus::NoAvailableIndices;
+}
+
+Win32PebTlsStatus Win32PebContext::FreeTlsIndex(
+    std::uint32_t index) noexcept {
+    if (!initialized_ || index >= kWin32Teb32DynamicTlsCapacity ||
+        index == 0U) {
+        return Win32PebTlsStatus::InvalidArgument;
+    }
+    bool allocated = false;
+    if (!ReadTlsBit(index, &allocated)) return Win32PebTlsStatus::AccessFailed;
+    if (!allocated) return Win32PebTlsStatus::IndexNotAllocated;
+    return WriteTlsBit(index, false) ? Win32PebTlsStatus::Success
+                                     : Win32PebTlsStatus::AccessFailed;
+}
+
+Win32PebTlsStatus Win32PebContext::IsTlsIndexAllocated(
+    std::uint32_t index, bool* out_allocated) const noexcept {
+    if (!initialized_ || out_allocated == nullptr ||
+        index >= kWin32Teb32DynamicTlsCapacity) {
+        return Win32PebTlsStatus::InvalidArgument;
+    }
+    return ReadTlsBit(index, out_allocated) ? Win32PebTlsStatus::Success
+                                            : Win32PebTlsStatus::AccessFailed;
+}
+
 Win32TebContext::Win32TebContext(
     X86GuestMemory* memory,
     Win32ThreadContext* thread_context,
@@ -261,6 +533,10 @@ bool Win32TebContext::IsBackedBy(
 
 std::uint32_t Win32TebContext::GetTebAddress() const noexcept {
     return teb_address_;
+}
+
+std::uint32_t Win32TebContext::GetPebAddress() const noexcept {
+    return peb_address_;
 }
 
 Win32ThreadContext* Win32TebContext::GetThreadContext() const noexcept {
@@ -524,6 +800,19 @@ bool Win32TebContext::SetDynamicTlsValue(
     StoreU32(value, bytes);
     return memory_->WriteBytes(slot_address, bytes, sizeof(bytes)) ==
            GuestMemoryError::None;
+}
+
+bool Win32TebContext::PrepareDynamicTlsSlot(std::size_t index) noexcept {
+    if (!initialized_ || index >= kWin32Teb32DynamicTlsCapacity) {
+        return false;
+    }
+    if (index >= kWin32Teb32TlsSlotsCount) {
+        std::uint32_t expansion_address = 0U;
+        if (!EnsureTlsExpansionSlots(&expansion_address)) {
+            return false;
+        }
+    }
+    return SetDynamicTlsValue(index, 0U);
 }
 
 bool Win32TebContext::ClearDynamicTlsValues() noexcept {
