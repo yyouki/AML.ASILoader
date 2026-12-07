@@ -752,6 +752,54 @@ bool TestKernel32ModuleAndProcedureLookup() {
     forwarded_export.forwarded = true;
     mapped_module.exports.push_back(forwarded_export);
 
+    aml_asi::PeExportSymbol forwarded_ordinal_export{};
+    forwarded_ordinal_export.names.push_back("ForwardedOrdinal");
+    forwarded_ordinal_export.ordinal = 7U;
+    forwarded_ordinal_export.function_rva = 0x2024U;
+    forwarded_ordinal_export.forwarder = "OTHERDLL.#12";
+    forwarded_ordinal_export.forwarded = true;
+    mapped_module.exports.push_back(forwarded_ordinal_export);
+
+    aml_asi::PeExportSymbol forwarded_kernel_export{};
+    forwarded_kernel_export.names.push_back("ForwardedKernel");
+    forwarded_kernel_export.ordinal = 8U;
+    forwarded_kernel_export.function_rva = 0x2028U;
+    forwarded_kernel_export.forwarder = "KERNEL32.DLL.GetLastError";
+    forwarded_kernel_export.forwarded = true;
+    mapped_module.exports.push_back(forwarded_kernel_export);
+
+    aml_asi::PeExportSymbol forwarded_chain_export{};
+    forwarded_chain_export.names.push_back("ForwardedChain");
+    forwarded_chain_export.ordinal = 10U;
+    forwarded_chain_export.function_rva = 0x202cU;
+    forwarded_chain_export.forwarder = "OTHERDLL.ForwardPaint";
+    forwarded_chain_export.forwarded = true;
+    mapped_module.exports.push_back(forwarded_chain_export);
+
+    aml_asi::PeExportSymbol forwarded_cycle_export{};
+    forwarded_cycle_export.names.push_back("ForwardedCycle");
+    forwarded_cycle_export.ordinal = 11U;
+    forwarded_cycle_export.function_rva = 0x2030U;
+    forwarded_cycle_export.forwarder = "OTHERDLL.BackToSample";
+    forwarded_cycle_export.forwarded = true;
+    mapped_module.exports.push_back(forwarded_cycle_export);
+
+    aml_asi::PeExportSymbol forwarded_missing_export{};
+    forwarded_missing_export.names.push_back("ForwardedMissing");
+    forwarded_missing_export.ordinal = 12U;
+    forwarded_missing_export.function_rva = 0x2034U;
+    forwarded_missing_export.forwarder = "MISSINGDLL.DoesNotExist";
+    forwarded_missing_export.forwarded = true;
+    mapped_module.exports.push_back(forwarded_missing_export);
+
+    aml_asi::PeExportSymbol cycle_target_export{};
+    cycle_target_export.names.push_back("CycleTarget");
+    cycle_target_export.ordinal = 15U;
+    cycle_target_export.function_rva = 0x2038U;
+    cycle_target_export.forwarder = "OTHERDLL.BackToSample";
+    cycle_target_export.forwarded = true;
+    mapped_module.exports.push_back(cycle_target_export);
+
     aml_asi::PeExportSymbol ordinal_only_export{};
     ordinal_only_export.ordinal = 9U;
     ordinal_only_export.function_rva = 0x1200U;
@@ -764,9 +812,52 @@ bool TestKernel32ModuleAndProcedureLookup() {
               mapped_module.bytes.size(),
               aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
           aml_asi::GuestMemoryError::None);
+    auto malformed_forwarder_module = mapped_module;
+    malformed_forwarder_module.exports[1].forwarder = "OTHERDLL";
+    CHECK(module_context.RegisterMappedModule(
+              "bad-forwarder.dll", malformed_forwarder_module, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
     CHECK(module_context.RegisterMappedModule("sample.dll", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
-    CHECK(module_context.GetMappedModuleCount() == 1U);
+
+    aml_asi::PeMappedImage other_module{};
+    other_module.guest_base = 0x11000000U;
+    other_module.info.machine = 0x014cU;
+    other_module.info.characteristics = 0x2000U;
+    other_module.info.image_size = 0x4000U;
+    other_module.info.headers_size = 0x200U;
+    other_module.info.export_directory = {0x2000U, 0x100U};
+    other_module.bytes.resize(other_module.info.image_size, 0U);
+
+    aml_asi::PeExportSymbol real_paint_export{};
+    real_paint_export.names.push_back("RealPaint");
+    real_paint_export.ordinal = 12U;
+    real_paint_export.function_rva = 0x1500U;
+    other_module.exports.push_back(real_paint_export);
+
+    aml_asi::PeExportSymbol forward_paint_export{};
+    forward_paint_export.names.push_back("ForwardPaint");
+    forward_paint_export.ordinal = 13U;
+    forward_paint_export.function_rva = 0x2020U;
+    forward_paint_export.forwarder = "OTHERDLL.RealPaint";
+    forward_paint_export.forwarded = true;
+    other_module.exports.push_back(forward_paint_export);
+
+    aml_asi::PeExportSymbol back_to_sample_export{};
+    back_to_sample_export.names.push_back("BackToSample");
+    back_to_sample_export.ordinal = 14U;
+    back_to_sample_export.function_rva = 0x2024U;
+    back_to_sample_export.forwarder = "SAMPLE.CycleTarget";
+    back_to_sample_export.forwarded = true;
+    other_module.exports.push_back(back_to_sample_export);
+
+    CHECK(memory.MapRegion(other_module.guest_base, other_module.bytes.data(),
+              other_module.bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule("otherdll.dll", other_module, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+    CHECK(module_context.GetMappedModuleCount() == 2U);
     CHECK(module_context.GetModuleHandleA("SAMPLE.DLL") == mapped_module.guest_base);
     CHECK(module_context.RegisterMappedModule("SAMPLE.DLL", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
@@ -852,7 +943,38 @@ bool TestKernel32ModuleAndProcedureLookup() {
     const std::uint32_t forwarded_export_args[] = {
         mapped_module.guest_base, kForwardedExportNameAddress
     };
-    CHECK(invoke(15U, forwarded_export_args, 2U, 0U));
+    CHECK(invoke(15U, forwarded_export_args, 2U,
+                 other_module.guest_base + 0x1500U));
+
+    std::uint32_t forwarded_address = 0U;
+    CHECK(module_context.ResolveProcedureAddress(
+              mapped_module.guest_base, true, 7U, nullptr,
+              &forwarded_address));
+    CHECK(forwarded_address == other_module.guest_base + 0x1500U);
+
+    aml_asi::GuestApiThunkInfo forwarded_kernel_thunk{};
+    CHECK(thunk_table.GetThunkInfo(0U, &forwarded_kernel_thunk));
+    CHECK(module_context.ResolveProcedureAddress(
+              mapped_module.guest_base, true, 8U, nullptr,
+              &forwarded_address));
+    CHECK(forwarded_address == forwarded_kernel_thunk.guest_address);
+
+    CHECK(module_context.ResolveProcedureAddress(
+              mapped_module.guest_base, true, 10U, nullptr,
+              &forwarded_address));
+    CHECK(forwarded_address == other_module.guest_base + 0x1500U);
+
+    CHECK(!module_context.ResolveProcedureAddress(
+              mapped_module.guest_base, true, 11U, nullptr,
+              &forwarded_address));
+    CHECK(forwarded_address == 0U);
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+
+    CHECK(!module_context.ResolveProcedureAddress(
+              mapped_module.guest_base, true, 12U, nullptr,
+              &forwarded_address));
+    CHECK(forwarded_address == 0U);
     CHECK(thread_context.GetLastError() ==
           aml_asi::kWin32ErrorProcedureNotFound);
 
@@ -909,7 +1031,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
 
     CHECK(module_context.UnregisterMappedModule(mapped_module.guest_base));
-    CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(module_context.GetMappedModuleCount() == 1U);
     CHECK(module_context.GetModuleHandleA("sample.dll") == 0U);
     CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorModuleNotFound);
     CHECK(memory.UnmapRegion(kForwardedExportNameAddress) ==
@@ -919,6 +1041,10 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(memory.UnmapRegion(kSampleModuleNameAddress) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(mapped_module.guest_base) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.UnregisterMappedModule(other_module.guest_base));
+    CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(memory.UnmapRegion(other_module.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==
           aml_asi::GuestMemoryError::None);
@@ -969,12 +1095,48 @@ bool TestModuleRegistryBindsImportsAtomically() {
     ordinal_export.function_rva = 0x1200U;
     dependency.exports.push_back(ordinal_export);
 
+    aml_asi::PeExportSymbol forwarded_named_export{};
+    forwarded_named_export.names.push_back("ForwardedPaint");
+    forwarded_named_export.ordinal = 10U;
+    forwarded_named_export.function_rva = 0x2020U;
+    forwarded_named_export.forwarder = "paintdep.Paint";
+    forwarded_named_export.forwarded = true;
+    dependency.exports.push_back(forwarded_named_export);
+
+    aml_asi::PeExportSymbol forwarded_ordinal_export{};
+    forwarded_ordinal_export.ordinal = 11U;
+    forwarded_ordinal_export.function_rva = 0x2024U;
+    forwarded_ordinal_export.forwarder = "paintdep.#12";
+    forwarded_ordinal_export.forwarded = true;
+    dependency.exports.push_back(forwarded_ordinal_export);
+
+    aml_asi::PeMappedImage paint_dependency{};
+    paint_dependency.guest_base = 0x11000000U;
+    paint_dependency.info.machine = 0x014cU;
+    paint_dependency.info.characteristics = 0x2000U;
+    paint_dependency.info.image_size = 0x4000U;
+    paint_dependency.info.headers_size = 0x200U;
+    paint_dependency.info.export_directory = {0x2000U, 0x100U};
+    paint_dependency.bytes.resize(paint_dependency.info.image_size, 0U);
+    aml_asi::PeExportSymbol paint_target{};
+    paint_target.names.push_back("Paint");
+    paint_target.ordinal = 12U;
+    paint_target.function_rva = 0x1500U;
+    paint_dependency.exports.push_back(paint_target);
+
     CHECK(memory.MapRegion(dependency.guest_base, dependency.bytes.data(),
               dependency.bytes.size(),
               aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.RegisterMappedModule(
               "sample.dll", dependency, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+    CHECK(memory.MapRegion(paint_dependency.guest_base,
+              paint_dependency.bytes.data(), paint_dependency.bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule(
+              "paintdep.dll", paint_dependency, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
 
     aml_asi::GuestApiThunkInfo kernel_thunk{};
@@ -1002,6 +1164,19 @@ bool TestModuleRegistryBindsImportsAtomically() {
     kernel_import.iat_rva = 0x308U;
     importing_image.imports.push_back(kernel_import);
 
+    aml_asi::PeImportSymbol forwarded_named_import{};
+    forwarded_named_import.library_name = "sample.dll";
+    forwarded_named_import.function_name = "ForwardedPaint";
+    forwarded_named_import.iat_rva = 0x30cU;
+    importing_image.imports.push_back(forwarded_named_import);
+
+    aml_asi::PeImportSymbol forwarded_ordinal_import{};
+    forwarded_ordinal_import.library_name = "sample.dll";
+    forwarded_ordinal_import.by_ordinal = true;
+    forwarded_ordinal_import.ordinal = 11U;
+    forwarded_ordinal_import.iat_rva = 0x310U;
+    importing_image.imports.push_back(forwarded_ordinal_import);
+
     CHECK(module_context.BindImports(&importing_image, &memory) ==
           aml_asi::PeMapError::None);
     CHECK(LoadU32(importing_image.bytes.data() + 0x300U) ==
@@ -1010,6 +1185,10 @@ bool TestModuleRegistryBindsImportsAtomically() {
           dependency.guest_base + 0x1200U);
     CHECK(LoadU32(importing_image.bytes.data() + 0x308U) ==
           kernel_thunk.guest_address);
+    CHECK(LoadU32(importing_image.bytes.data() + 0x30cU) ==
+          paint_dependency.guest_base + 0x1500U);
+    CHECK(LoadU32(importing_image.bytes.data() + 0x310U) ==
+          paint_dependency.guest_base + 0x1500U);
 
     // A later unresolved import must not leave the earlier IAT slot modified.
     aml_asi::PeMappedImage failed_image{};
@@ -1030,13 +1209,35 @@ bool TestModuleRegistryBindsImportsAtomically() {
     CHECK(thread_context.GetLastError() ==
           aml_asi::kWin32ErrorProcedureNotFound);
 
+    // A forwarded target is rechecked after resolution, even if its registry
+    // metadata remains present after an owner violates unregister-before-unmap.
+    aml_asi::PeMappedImage forwarded_only_image{};
+    forwarded_only_image.bytes.resize(0x1000U, 0U);
+    aml_asi::PeImportSymbol forwarded_only_import = forwarded_named_import;
+    forwarded_only_import.iat_rva = 0x300U;
+    forwarded_only_image.imports.push_back(forwarded_only_import);
+    CHECK(module_context.BindImports(&forwarded_only_image, &memory) ==
+          aml_asi::PeMapError::None);
+    CHECK(LoadU32(forwarded_only_image.bytes.data() + 0x300U) ==
+          paint_dependency.guest_base + 0x1500U);
+
+    CHECK(memory.UnmapRegion(paint_dependency.guest_base) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.BindImports(&forwarded_only_image, &memory) ==
+          aml_asi::PeMapError::ImportResolutionFailed);
+    // Failed rebind must preserve the IAT value written by the earlier success.
+    CHECK(LoadU32(forwarded_only_image.bytes.data() + 0x300U) ==
+          paint_dependency.guest_base + 0x1500U);
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+    CHECK(module_context.UnregisterMappedModule(paint_dependency.guest_base));
+
     // Rebinding after dependency unmapping is refused rather than using a stale RVA.
     CHECK(module_context.UnregisterMappedModule(dependency.guest_base));
     CHECK(memory.UnmapRegion(dependency.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.BindImports(&importing_image, &memory) ==
           aml_asi::PeMapError::ImportResolutionFailed);
-
     CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
     return true;
 }
