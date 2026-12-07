@@ -140,6 +140,8 @@ public:
     Win32TebStatus Initialize() noexcept;
     Win32TebStatus Destroy() noexcept;
     bool IsInitialized() const noexcept;
+    // Confirms this initialized TEB belongs to the supplied shared guest address space.
+    bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
 
     std::uint32_t GetTebAddress() const noexcept;
     std::uint32_t GetStaticTlsVectorAddress() const noexcept;
@@ -165,6 +167,95 @@ private:
     bool tls_vector_mapped_ = false;
     bool initialized_ = false;
 };
+
+// Process-wide static TLS allocator for one shared guest address space.
+// All registered TEBs must belong to the same X86GuestMemory instance.
+// Calls are host-serialized; unregister modules/threads before unmapping their
+// images or destroying their TEBs. This context does not execute TLS callbacks.
+constexpr std::size_t kWin32MaximumStaticTlsThreads = 64U;
+constexpr std::size_t kWin32MaximumStaticTlsBlockSize =
+    64U * 1024U * 1024U;
+
+enum class Win32StaticTlsStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    InvalidImage,
+    DuplicateModule,
+    DuplicateThread,
+    ModuleNotFound,
+    ThreadNotFound,
+    CapacityExceeded,
+    TlsSlotUnavailable,
+    InvalidTlsIndexAddress,
+    GuestMemoryAccessFailed,
+    GuestMemoryWriteFailed,
+    AllocationFailed,
+    AddressSpaceExhausted,
+    OutOfMemory,
+    RollbackFailed,
+};
+
+class Win32StaticTlsManager final {
+public:
+    explicit Win32StaticTlsManager(
+        X86GuestMemory* memory,
+        std::uint32_t arena_base = 0x68000000U,
+        std::uint32_t arena_end = 0x70000000U) noexcept;
+
+    // Registers an initialized TEB. Existing static-TLS modules are allocated
+    // and copied into the new thread before it becomes visible to the manager.
+    Win32StaticTlsStatus RegisterThread(Win32TebContext* teb) noexcept;
+    Win32StaticTlsStatus UnregisterThread(Win32TebContext* teb) noexcept;
+
+    // Assigns a free TLS index, writes AddressOfIndex, and creates one private
+    // initialized block for every registered thread. The image must be mapped.
+    Win32StaticTlsStatus RegisterModule(
+        const PeMappedImage& image,
+        std::uint32_t* out_tls_index) noexcept;
+
+    // Clears each thread's vector slot, restores the previous AddressOfIndex
+    // value, and releases all owned blocks. The image must still be mapped.
+    Win32StaticTlsStatus UnregisterModule(
+        std::uint32_t guest_image_base) noexcept;
+
+    bool GetModuleIndex(std::uint32_t guest_image_base,
+                        std::uint32_t* out_tls_index) const noexcept;
+    std::size_t GetModuleCount() const noexcept;
+    std::size_t GetThreadCount() const noexcept;
+
+private:
+    struct ModuleRecord {
+        bool active = false;
+        std::uint32_t guest_image_base = 0U;
+        std::uint32_t index_address = 0U;
+        std::uint32_t previous_index_value = 0U;
+        std::uint32_t template_address = 0U;
+        std::uint32_t template_size = 0U;
+        std::uint32_t block_size = 0U;
+        std::uint32_t alignment = 4U;
+    };
+
+    struct ThreadRecord {
+        Win32TebContext* teb = nullptr;
+        std::array<std::uint32_t, kWin32Teb32StaticTlsCapacity> blocks{};
+    };
+
+    bool FindFreeAddress(std::uint32_t size,
+                         std::uint32_t alignment,
+                         std::uint32_t* out_address) const noexcept;
+    Win32StaticTlsStatus AllocateBlock(const ModuleRecord& module,
+                                       std::uint32_t* out_address) noexcept;
+    bool IsExactOwnedRegion(std::uint32_t address,
+                            std::uint32_t size) const noexcept;
+
+    X86GuestMemory* memory_;
+    std::uint32_t arena_base_;
+    std::uint32_t arena_end_;
+    std::array<ModuleRecord, kWin32Teb32StaticTlsCapacity> modules_{};
+    std::vector<ThreadRecord> threads_;
+};
+
+const char* Win32StaticTlsStatusName(Win32StaticTlsStatus status) noexcept;
 
 // Result codes for registering a host-mapped PE32 guest module.
 enum class Win32ModuleRegistrationStatus : std::uint8_t {
