@@ -56,12 +56,18 @@ struct Pe32DllLoadSessionResult {
     bool resources_retained = false;
 };
 
-// Owns the guest mappings and module registrations for one loaded DLL set.
-// It maps/registers the root first, loads catalog dependencies in dependency-
-// first order, binds all IATs as one transaction, and then invokes DllMain.
+// Owns the guest mappings, module registrations, and optional static-TLS
+// registrations for one loaded DLL set. It maps/registers the root, loads
+// dependencies in dependency-first order, binds all IATs transactionally,
+// registers TLS-bearing images, and invokes process lifecycle notifications.
+// When a Win32StaticTlsManager is supplied, RegisterInitialThread must be
+// called before LoadAndAttach. AttachThread/DetachThread coordinate worker
+// TEBs with that same manager. DetachAndUnload refuses to unload while workers
+// remain attached and releases TLS before unmapping its owning image.
 // Call DetachAndUnload explicitly; this class does not run guest code from its
-// destructor. The caller must keep every supplied PeMappedImage alive and must
-// not independently unmap or unregister images while the session owns them.
+// destructor. The caller must keep supplied images, TEBs, contexts, and the
+// optional static-TLS manager alive for the session and must not independently
+// unmap/unregister resources while the session owns them.
 //
 // This coordinator uses X86ExecutionBackend through the existing backend
 // contract. It does not provide an emulator or GTA SA PC API compatibility.
