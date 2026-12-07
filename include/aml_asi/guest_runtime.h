@@ -10,6 +10,7 @@ namespace aml_asi {
 
 class Win32TebContext;
 class Win32StaticTlsManager;
+class Win32ModuleContext;
 enum class Win32StaticTlsStatus : std::uint8_t;
 enum class Win32DynamicTlsStatus : std::uint8_t;
 
@@ -410,7 +411,8 @@ struct Pe32DllThreadLifecycleResult {
 class Pe32DllLifecycle final {
 public:
     Pe32DllLifecycle(X86GuestMemory* memory,
-                     X86ExecutionBackend* backend) noexcept;
+                     X86ExecutionBackend* backend,
+                     Win32ModuleContext* module_context = nullptr) noexcept;
 
     Pe32DllLifecycleResult Attach(
         const PeMappedImage& root_image,
@@ -454,6 +456,7 @@ private:
         std::size_t tls_callbacks_detached = 0U;
         bool dllmain_attached = false;
         bool dllmain_detach_pending = false;
+        bool loader_initialized = false;
     };
 
     struct ThreadImageProgress {
@@ -481,6 +484,7 @@ private:
 
     X86GuestMemory* memory_;
     X86ExecutionBackend* backend_;
+    Win32ModuleContext* module_context_;
     std::vector<AttachedImage> attached_images_;
     std::vector<AttachedThread> attached_threads_;
 };
