@@ -1839,7 +1839,7 @@ bool TestWin32TebInitializesGuestLayoutTlsAndFsState() {
     CHECK(thread_context.GetLastError() == 0xdeadbeefU);
     CHECK(!memory.IsAddressMapped(0x7ffde000U, aml_asi::kWin32Teb32Size));
     CHECK(!memory.IsAddressMapped(
-        0x7ffdd000U, aml_asi::kWin32GuestMemoryPageSize));
+        0x7ffdd000U, aml_asi::kGuestMemoryPageSize));
     CHECK(memory.IsAddressMapped(0x71000000U, 0x10000U));
     CHECK(memory.IsAddressMapped(0x7ffdc000U, 0x1000U));
     CHECK(memory.IsAddressMapped(0x6ff00000U, 0x1000U));
