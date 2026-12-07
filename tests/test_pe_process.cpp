@@ -728,6 +728,112 @@ bool TestLoadSessionManagesDynamicTlsWithoutStaticManager() {
     return true;
 }
 
+bool TestLoadSessionBindsProcessPebForDynamicTls() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t peb_address = 0x48000000U;
+    aml_asi::Win32PebContext peb(&memory, peb_address, 0x00400000U);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+
+    aml_asi::Win32ThreadContext primary_context(0U, 31U);
+    aml_asi::Win32TebContext primary_teb(
+        &memory, &primary_context, 31U, 0x50000000U, 0x50001000U,
+        0x61000000U, 0x60ff0000U, peb_address);
+    CHECK(primary_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    aml_asi::Win32ModuleContext modules(nullptr, &primary_context);
+    aml_asi::Win32DynamicTlsManager dynamic_tls_manager;
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    const auto options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(
+        &memory, &modules, &backend, nullptr, &dynamic_tls_manager, &peb);
+
+    // The load session binds the manager to its PEB before registering the first TEB.
+    const auto initial = session.RegisterInitialThread(&primary_teb);
+    CHECK(initial.status == aml_asi::Pe32DllThreadLifecycleStatus::Success);
+    CHECK(initial.dynamic_tls_status ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(dynamic_tls_manager.GetThreadCount() == 1U);
+    CHECK(dynamic_tls_manager.IsThreadRegistered(&primary_context));
+
+    aml_asi::Win32DynamicTlsApiContext primary_api{};
+    CHECK(session.CreateDynamicTlsApiContext(&primary_teb, &primary_api));
+    std::uint32_t tls_index = aml_asi::kWin32DynamicTlsSlotCount;
+    CHECK(primary_api.manager->Allocate(primary_api.thread_context,
+                                         &tls_index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(tls_index == 1U);
+    bool allocated = false;
+    CHECK(peb.IsTlsIndexAllocated(tls_index, &allocated) ==
+          aml_asi::Win32PebTlsStatus::Success && allocated);
+    CHECK(primary_api.manager->SetValue(
+              primary_api.thread_context, tls_index, 0x12345678U) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+
+    const auto loaded =
+        session.LoadAndAttach("root.dll", &root, nullptr, 0U, options);
+    CHECK(loaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+
+    // A TEB attached to another PEB must not enter this process session.
+    constexpr std::uint32_t other_peb_address = 0x49000000U;
+    aml_asi::Win32PebContext other_peb(&memory, other_peb_address);
+    CHECK(other_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    aml_asi::Win32ThreadContext wrong_context(0U, 32U);
+    aml_asi::Win32TebContext wrong_teb(
+        &memory, &wrong_context, 31U, 0x50002000U, 0x50003000U,
+        0x61020000U, 0x61010000U, other_peb_address);
+    CHECK(wrong_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    const auto wrong_attach = session.AttachThread(&wrong_teb, options);
+    CHECK(wrong_attach.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::DynamicTlsRegistrationFailed);
+    CHECK(wrong_attach.dynamic_tls_status ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(dynamic_tls_manager.GetThreadCount() == 1U);
+
+    aml_asi::Win32ThreadContext worker_context(0U, 33U);
+    aml_asi::Win32TebContext worker_teb(
+        &memory, &worker_context, 31U, 0x50004000U, 0x50005000U,
+        0x61040000U, 0x61030000U, peb_address);
+    CHECK(worker_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    const auto worker_attach = session.AttachThread(&worker_teb, options);
+    CHECK(worker_attach.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::Success);
+    CHECK(dynamic_tls_manager.GetThreadCount() == 2U);
+
+    std::uint32_t tls_value = 0U;
+    CHECK(dynamic_tls_manager.GetValue(
+              &worker_context, tls_index, &tls_value) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(tls_value == 0U);
+    CHECK(dynamic_tls_manager.GetValue(
+              &primary_context, tls_index, &tls_value) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(tls_value == 0x12345678U);
+
+    const auto worker_detach = session.DetachThread(&worker_teb, options);
+    CHECK(worker_detach.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::Success);
+    CHECK(dynamic_tls_manager.GetThreadCount() == 1U);
+
+    CHECK(dynamic_tls_manager.Free(&primary_context, tls_index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(peb.IsTlsIndexAllocated(tls_index, &allocated) ==
+          aml_asi::Win32PebTlsStatus::Success && !allocated);
+    const auto unloaded = session.DetachAndUnload(0U, options);
+    CHECK(unloaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+    CHECK(dynamic_tls_manager.GetThreadCount() == 0U);
+    CHECK(modules.GetMappedModuleCount() == 0U);
+
+    CHECK(worker_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(wrong_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(primary_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(other_peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestLoadSessionRequiresInitialThreadForDynamicTls() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context(0U, 21U);
@@ -810,11 +916,12 @@ int main() {
         TestLoadSessionRequiresInitialTebWhenManagerIsConfigured() &&
         TestLoadSessionRollsBackStaticTlsRegistrationFailure() &&
         TestLoadSessionManagesDynamicTlsWithoutStaticManager() &&
+        TestLoadSessionBindsProcessPebForDynamicTls() &&
         TestLoadSessionRequiresInitialThreadForDynamicTls() &&
         TestLoadSessionReportsDynamicTlsThreadCapacityFailure();
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (12 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (13 cases).\n";
     return 0;
 }

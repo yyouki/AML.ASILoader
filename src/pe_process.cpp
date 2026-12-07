@@ -9,11 +9,13 @@ Pe32DllLoadSession::Pe32DllLoadSession(
     Win32ModuleContext* module_context,
     X86ExecutionBackend* backend,
     Win32StaticTlsManager* static_tls_manager,
-    Win32DynamicTlsManager* dynamic_tls_manager) noexcept
+    Win32DynamicTlsManager* dynamic_tls_manager,
+    Win32PebContext* process_peb) noexcept
     : memory_(memory),
       module_context_(module_context),
       static_tls_manager_(static_tls_manager),
       dynamic_tls_manager_(dynamic_tls_manager),
+      process_peb_(process_peb),
       lifecycle_(memory, backend) {}
 
 Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
@@ -32,6 +34,23 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
     }
 
     Win32ThreadContext* thread_context = teb->GetThreadContext();
+    if (process_peb_ != nullptr) {
+        if (dynamic_tls_manager_ == nullptr ||
+            !process_peb_->OwnsTeb(teb)) {
+            result.dynamic_tls_status =
+                Win32DynamicTlsStatus::PebAccessFailed;
+            result.status =
+                Pe32DllThreadLifecycleStatus::DynamicTlsRegistrationFailed;
+            return result;
+        }
+        result.dynamic_tls_status =
+            dynamic_tls_manager_->BindProcessPeb(process_peb_);
+        if (result.dynamic_tls_status != Win32DynamicTlsStatus::Success) {
+            result.status =
+                Pe32DllThreadLifecycleStatus::DynamicTlsRegistrationFailed;
+            return result;
+        }
+    }
     if (dynamic_tls_manager_ != nullptr) {
         result.dynamic_tls_status =
             dynamic_tls_manager_->RegisterThread(thread_context, teb);
