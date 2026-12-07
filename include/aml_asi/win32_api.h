@@ -289,7 +289,8 @@ private:
 };
 
 // Process-scoped Win32 dynamic TLS index allocator.
-// Values are kept in host-owned per-thread records, not in guessed TEB offsets.
+// A TEB may be supplied per thread to mirror values into the PE32 x86
+// TlsSlots/TlsExpansionSlots fields; the null-TEB path remains host-backed.
 // Register every guest thread before using this manager and unregister it only
 // after that thread has completed all guest TLS API calls. Calls are host-serialized.
 constexpr std::size_t kWin32DynamicTlsSlotCount =
