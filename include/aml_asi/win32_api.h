@@ -212,7 +212,7 @@ private:
     bool debugger_present_;
     bool mapped_ = false;
     bool initialized_ = false;
-    std::array<LoaderModuleRecord, kWin32MaximumMappedModules> loader_modules_{};
+    std::array<LoaderModuleRecord, kWin32Peb32LoaderEntryCapacity> loader_modules_{};
 };
 
 class Win32ThreadContext final {
