@@ -19,6 +19,10 @@ constexpr std::uint32_t kWin32Teb32EnvironmentPointerOffset = 0x1cU;
 constexpr std::uint32_t kWin32Teb32ActiveRpcHandleOffset = 0x28U;
 constexpr std::size_t kWin32Teb32PrefixSize = 0x38U;
 constexpr std::uint16_t kWin32Teb32FsAttributes = 0x04f3U;
+// Reserve a bounded guest address range for lazily allocated expansion arrays.
+// Existing image/stack/heap mappings are skipped by MapZeroed's overlap check.
+constexpr std::uint32_t kTlsExpansionArenaBase = 0x7E000000U;
+constexpr std::uint32_t kTlsExpansionArenaEnd = 0x7F000000U;
 
 bool IsValidGuestRange(std::uint32_t base, std::uint32_t size) noexcept {
     return base != 0U && size != 0U &&
@@ -37,6 +41,13 @@ void StoreU32(std::uint32_t value, std::uint8_t* output) noexcept {
     output[1] = static_cast<std::uint8_t>((value >> 8U) & 0xffU);
     output[2] = static_cast<std::uint8_t>((value >> 16U) & 0xffU);
     output[3] = static_cast<std::uint8_t>((value >> 24U) & 0xffU);
+}
+
+std::uint32_t LoadU32(const std::uint8_t* input) noexcept {
+    return static_cast<std::uint32_t>(input[0]) |
+           (static_cast<std::uint32_t>(input[1]) << 8U) |
+           (static_cast<std::uint32_t>(input[2]) << 16U) |
+           (static_cast<std::uint32_t>(input[3]) << 24U);
 }
 
 bool IsStackRangeValid(std::uint32_t stack_base,
@@ -69,7 +80,8 @@ Win32TebContext::Win32TebContext(
 
 Win32TebContext::~Win32TebContext() {
     // The guest memory and thread context must outlive this owner.
-    if (teb_mapped_ || tls_vector_mapped_ || initialized_) {
+    if (teb_mapped_ || tls_vector_mapped_ ||
+        tls_expansion_slots_mapped_ || initialized_) {
         (void)Destroy();
     }
 }
@@ -78,7 +90,7 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
     if (initialized_) {
         return Win32TebStatus::AlreadyInitialized;
     }
-    if (teb_mapped_ || tls_vector_mapped_) {
+    if (teb_mapped_ || tls_vector_mapped_ || tls_expansion_slots_mapped_) {
         // A prior cleanup was incomplete; let the caller retry Destroy first.
         return Win32TebStatus::CleanupFailed;
     }
@@ -189,7 +201,8 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
 }
 
 Win32TebStatus Win32TebContext::Destroy() noexcept {
-    if (!initialized_ && !teb_mapped_ && !tls_vector_mapped_) {
+    if (!initialized_ && !teb_mapped_ && !tls_vector_mapped_ &&
+        !tls_expansion_slots_mapped_) {
         return Win32TebStatus::NotInitialized;
     }
     if (initialized_) {
@@ -213,6 +226,17 @@ Win32TebStatus Win32TebContext::Destroy() noexcept {
             return Win32TebStatus::CleanupFailed;
         }
         teb_mapped_ = false;
+    }
+
+    if (tls_expansion_slots_mapped_) {
+        // UnmapRange also handles a page split by a guest VirtualProtect call.
+        const GuestMemoryError error = memory_->UnmapRange(
+            tls_expansion_slots_address_, kWin32Teb32TlsExpansionSlotsSize);
+        if (error != GuestMemoryError::None) {
+            return Win32TebStatus::UnmapFailed;
+        }
+        tls_expansion_slots_mapped_ = false;
+        tls_expansion_slots_address_ = 0U;
     }
 
     if (tls_vector_mapped_) {
@@ -314,14 +338,235 @@ bool Win32TebContext::GetStaticTlsBlock(
 }
 
 
-namespace {
+bool Win32TebContext::EnsureTlsExpansionSlots(
+    std::uint32_t* out_address) noexcept {
+    if (!initialized_ || out_address == nullptr || memory_ == nullptr) {
+        return false;
+    }
 
-std::uint32_t LoadU32(const std::uint8_t* input) noexcept {
-    return static_cast<std::uint32_t>(input[0]) |
-           (static_cast<std::uint32_t>(input[1]) << 8U) |
-           (static_cast<std::uint32_t>(input[2]) << 16U) |
-           (static_cast<std::uint32_t>(input[3]) << 24U);
+    std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
+    const std::uint32_t pointer_field =
+        teb_address_ + kWin32Teb32TlsExpansionSlotsOffset;
+    if (memory_->ReadBytes(pointer_field, pointer_bytes,
+                           sizeof(pointer_bytes)) != GuestMemoryError::None) {
+        return false;
+    }
+
+    const std::uint32_t existing = LoadU32(pointer_bytes);
+    if (existing != 0U) {
+        if ((existing & (kGuestMemoryPageSize - 1U)) != 0U ||
+            !memory_->IsMapped(existing, kWin32Teb32TlsExpansionSlotsSize,
+                               kGuestMemoryRead | kGuestMemoryWrite)) {
+            return false;
+        }
+        if (tls_expansion_slots_mapped_ &&
+            existing != tls_expansion_slots_address_) {
+            return false;
+        }
+        *out_address = existing;
+        return true;
+    }
+
+    if (tls_expansion_slots_mapped_) {
+        // Restore the TEB pointer if guest code cleared it, reusing our page.
+        if (tls_expansion_slots_address_ == 0U ||
+            !memory_->IsMapped(tls_expansion_slots_address_,
+                               kWin32Teb32TlsExpansionSlotsSize,
+                               kGuestMemoryRead | kGuestMemoryWrite)) {
+            return false;
+        }
+        StoreU32(tls_expansion_slots_address_, pointer_bytes);
+        if (memory_->WriteBytes(pointer_field, pointer_bytes,
+                                sizeof(pointer_bytes)) !=
+            GuestMemoryError::None) {
+            return false;
+        }
+        *out_address = tls_expansion_slots_address_;
+        return true;
+    }
+
+    const std::uint64_t stack_begin = stack_limit_;
+    const std::uint64_t stack_end = stack_base_;
+    for (std::uint64_t candidate = kTlsExpansionArenaBase;
+         candidate + kWin32Teb32TlsExpansionSlotsSize <=
+             kTlsExpansionArenaEnd;
+         candidate += kGuestMemoryPageSize) {
+        const std::uint64_t candidate_end =
+            candidate + kWin32Teb32TlsExpansionSlotsSize;
+        if (RangesOverlap(candidate, candidate_end, stack_begin, stack_end)) {
+            continue;
+        }
+
+        const GuestMemoryError mapped = memory_->MapZeroed(
+            static_cast<std::uint32_t>(candidate),
+            kWin32Teb32TlsExpansionSlotsSize,
+            kGuestMemoryRead | kGuestMemoryWrite);
+        if (mapped == GuestMemoryError::Overlap) {
+            continue;
+        }
+        if (mapped != GuestMemoryError::None) {
+            return false;
+        }
+
+        tls_expansion_slots_address_ = static_cast<std::uint32_t>(candidate);
+        tls_expansion_slots_mapped_ = true;
+
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        StoreU32(tls_expansion_slots_address_, bytes);
+        if (memory_->WriteBytes(pointer_field, bytes, sizeof(bytes)) !=
+            GuestMemoryError::None) {
+            // Retain ownership if rollback itself fails so Destroy can retry.
+            if (memory_->UnmapRegion(tls_expansion_slots_address_) ==
+                GuestMemoryError::None) {
+                tls_expansion_slots_address_ = 0U;
+                tls_expansion_slots_mapped_ = false;
+            }
+            return false;
+        }
+
+        *out_address = tls_expansion_slots_address_;
+        return true;
+    }
+    return false;
 }
+
+bool Win32TebContext::GetDynamicTlsValue(
+    std::size_t index, std::uint32_t* out_value) const noexcept {
+    if (!initialized_ || out_value == nullptr ||
+        index >= kWin32Teb32DynamicTlsCapacity) {
+        return false;
+    }
+
+    std::uint32_t slot_address = 0U;
+    if (index < kWin32Teb32TlsSlotsCount) {
+        slot_address = teb_address_ + kWin32Teb32TlsSlotsOffset +
+            static_cast<std::uint32_t>(index * sizeof(std::uint32_t));
+    } else {
+        std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
+        if (memory_->ReadBytes(
+                teb_address_ + kWin32Teb32TlsExpansionSlotsOffset,
+                pointer_bytes, sizeof(pointer_bytes)) != GuestMemoryError::None) {
+            return false;
+        }
+        const std::uint32_t expansion = LoadU32(pointer_bytes);
+        if (expansion == 0U) {
+            *out_value = 0U;
+            return true;
+        }
+        if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+            (tls_expansion_slots_mapped_ &&
+             expansion != tls_expansion_slots_address_)) {
+            return false;
+        }
+        if (!memory_->IsMapped(expansion, kWin32Teb32TlsExpansionSlotsSize,
+                               kGuestMemoryRead)) {
+            return false;
+        }
+        slot_address = expansion +
+            static_cast<std::uint32_t>(
+                (index - kWin32Teb32TlsSlotsCount) * sizeof(std::uint32_t));
+    }
+
+    std::uint8_t bytes[sizeof(std::uint32_t)]{};
+    if (memory_->ReadBytes(slot_address, bytes, sizeof(bytes)) !=
+        GuestMemoryError::None) {
+        return false;
+    }
+    *out_value = LoadU32(bytes);
+    return true;
+}
+
+bool Win32TebContext::SetDynamicTlsValue(
+    std::size_t index, std::uint32_t value) noexcept {
+    if (!initialized_ || index >= kWin32Teb32DynamicTlsCapacity) {
+        return false;
+    }
+
+    std::uint32_t slot_address = 0U;
+    if (index < kWin32Teb32TlsSlotsCount) {
+        slot_address = teb_address_ + kWin32Teb32TlsSlotsOffset +
+            static_cast<std::uint32_t>(index * sizeof(std::uint32_t));
+    } else {
+        std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
+        if (memory_->ReadBytes(
+                teb_address_ + kWin32Teb32TlsExpansionSlotsOffset,
+                pointer_bytes, sizeof(pointer_bytes)) != GuestMemoryError::None) {
+            return false;
+        }
+        std::uint32_t expansion = LoadU32(pointer_bytes);
+        if (expansion == 0U) {
+            // Windows allocates expansion storage lazily; writing NULL does
+            // not needlessly create the 1,024-slot backing page.
+            if (value == 0U) {
+                return true;
+            }
+            if (!EnsureTlsExpansionSlots(&expansion)) {
+                return false;
+            }
+        } else {
+            if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+                (tls_expansion_slots_mapped_ &&
+                 expansion != tls_expansion_slots_address_)) {
+                return false;
+            }
+            if (!memory_->IsMapped(
+                    expansion, kWin32Teb32TlsExpansionSlotsSize,
+                    kGuestMemoryRead | kGuestMemoryWrite)) {
+                return false;
+            }
+        }
+        slot_address = expansion +
+            static_cast<std::uint32_t>(
+                (index - kWin32Teb32TlsSlotsCount) * sizeof(std::uint32_t));
+    }
+
+    std::uint8_t bytes[sizeof(std::uint32_t)]{};
+    StoreU32(value, bytes);
+    return memory_->WriteBytes(slot_address, bytes, sizeof(bytes)) ==
+           GuestMemoryError::None;
+}
+
+bool Win32TebContext::ClearDynamicTlsValues() noexcept {
+    if (!initialized_) {
+        return false;
+    }
+
+    std::array<std::uint8_t,
+               kWin32Teb32TlsSlotsCount * sizeof(std::uint32_t)> inline_slots{};
+    if (memory_->WriteBytes(teb_address_ + kWin32Teb32TlsSlotsOffset,
+                            inline_slots.data(), inline_slots.size()) !=
+        GuestMemoryError::None) {
+        return false;
+    }
+
+    std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
+    if (memory_->ReadBytes(
+            teb_address_ + kWin32Teb32TlsExpansionSlotsOffset,
+            pointer_bytes, sizeof(pointer_bytes)) != GuestMemoryError::None) {
+        return false;
+    }
+    const std::uint32_t expansion = LoadU32(pointer_bytes);
+    if (expansion == 0U) {
+        return true;
+    }
+    if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+        (tls_expansion_slots_mapped_ &&
+         expansion != tls_expansion_slots_address_)) {
+        return false;
+    }
+    if (!memory_->IsMapped(expansion, kWin32Teb32TlsExpansionSlotsSize,
+                           kGuestMemoryWrite)) {
+        return false;
+    }
+
+    std::array<std::uint8_t, kWin32Teb32TlsExpansionSlotsSize> expansion_slots{};
+    return memory_->WriteBytes(expansion, expansion_slots.data(),
+                               expansion_slots.size()) ==
+           GuestMemoryError::None;
+}
+
+
+namespace {
 
 std::uint64_t AlignUp(std::uint64_t value,
                       std::uint32_t alignment) noexcept {
