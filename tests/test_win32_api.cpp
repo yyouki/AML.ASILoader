@@ -1209,16 +1209,35 @@ bool TestModuleRegistryBindsImportsAtomically() {
     CHECK(thread_context.GetLastError() ==
           aml_asi::kWin32ErrorProcedureNotFound);
 
+    // A forwarded target is rechecked after resolution, even if its registry
+    // metadata remains present after an owner violates unregister-before-unmap.
+    aml_asi::PeMappedImage forwarded_only_image{};
+    forwarded_only_image.bytes.resize(0x1000U, 0U);
+    aml_asi::PeImportSymbol forwarded_only_import = forwarded_named_import;
+    forwarded_only_import.iat_rva = 0x300U;
+    forwarded_only_image.imports.push_back(forwarded_only_import);
+    CHECK(module_context.BindImports(&forwarded_only_image, &memory) ==
+          aml_asi::PeMapError::None);
+    CHECK(LoadU32(forwarded_only_image.bytes.data() + 0x300U) ==
+          paint_dependency.guest_base + 0x1500U);
+
+    CHECK(memory.UnmapRegion(paint_dependency.guest_base) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.BindImports(&forwarded_only_image, &memory) ==
+          aml_asi::PeMapError::ImportResolutionFailed);
+    // Failed rebind must preserve the IAT value written by the earlier success.
+    CHECK(LoadU32(forwarded_only_image.bytes.data() + 0x300U) ==
+          paint_dependency.guest_base + 0x1500U);
+    CHECK(thread_context.GetLastError() ==
+          aml_asi::kWin32ErrorProcedureNotFound);
+    CHECK(module_context.UnregisterMappedModule(paint_dependency.guest_base));
+
     // Rebinding after dependency unmapping is refused rather than using a stale RVA.
     CHECK(module_context.UnregisterMappedModule(dependency.guest_base));
     CHECK(memory.UnmapRegion(dependency.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.BindImports(&importing_image, &memory) ==
           aml_asi::PeMapError::ImportResolutionFailed);
-
-    CHECK(module_context.UnregisterMappedModule(paint_dependency.guest_base));
-    CHECK(memory.UnmapRegion(paint_dependency.guest_base) ==
-          aml_asi::GuestMemoryError::None);
     CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
     return true;
 }
