@@ -293,7 +293,7 @@ void Pe32DllLoadSession::CleanupResources(
     // Release the root first. If it cannot be removed, keep every dependency
     // registered and mapped because the root may still contain references to them.
     if (!CleanupModule(&root_, result)) {
-        result.resources_retained = true;
+        result->resources_retained = true;
         return;
     }
     // Dependencies are released in reverse load order. Stop at the first
@@ -302,7 +302,7 @@ void Pe32DllLoadSession::CleanupResources(
          iterator != dependencies_.rend();
          ++iterator) {
         if (!CleanupModule(&*iterator, result)) {
-            result.resources_retained = true;
+            result->resources_retained = true;
             return;
         }
     }
