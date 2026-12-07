@@ -122,3 +122,20 @@ References:
 7. Once a backend is approved, implement it behind the existing `X86ExecutionBackend` interface and test register round-trips, PE guest execution, section memory protection, stop-address handling, instruction budgets, and guest faults on both Android ABIs.
 
 A CPU backend alone does not make arbitrary PC ASIs compatible. Plugins that expect Windows APIs, fixed PC executable addresses, DirectX/RenderWare, TLS, or other loader behavior still need separate adapters.
+
+### Cpueaxh — MIT, but currently x86-64-focused and Windows-toolchain-oriented
+
+Cpueaxh is a small, dependency-free CPU emulation project that publishes an MIT license and a C/C++ interface. Its current README describes an x86-64 execution core, common x64 instruction extensions, and a development/build workflow centered on Windows and Visual Studio 2022. It does not establish support for the required 32-bit x86 guest mode or Android NDK builds on both ARM ABIs.
+
+**Assessment:** do not select it as the PE32/I386 backend based on its current documented feature set. Re-evaluate only if upstream adds a documented 32-bit guest mode and reproducible Android ARMv7/ARM64 builds.
+
+Reference: https://github.com/saileaxh/cpueaxh
+
+### v86 — BSD-2-Clause, but browser-oriented
+
+v86 is an x86 PC emulator implemented for browser environments using JavaScript and WebAssembly. Its BSD-2-Clause license is permissive, but its architecture and integration surface are aimed at browser execution rather than a native Android AML plugin. It also models a PC environment, while this project needs a controlled in-process PE32 guest CPU core with explicit memory and interrupt hooks.
+
+**Assessment:** useful as an educational/reference implementation, not a drop-in native AML backend.
+
+Reference: https://github.com/copy/v86
+
