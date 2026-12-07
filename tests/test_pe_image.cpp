@@ -190,6 +190,37 @@ std::vector<std::uint8_t> MakePeWithTls() {
     return image;
 }
 
+std::vector<std::uint8_t> MakePeWithUnterminatedTlsCallbacks() {
+    auto image = MakePeWithTls();
+    image.resize(0xa00U, 0U);
+
+    // Expand .idata's raw data to hold 129 callback pointers, move .reloc to
+    // a non-overlapping file range, and leave the image's virtual ranges intact.
+    for (std::size_t index = 0U; index < 0x200U; ++index) {
+        image[0x800U + index] = image[0x600U + index];
+    }
+    WriteU32(&image, kSectionTable + 40U + 16U, 0x400U);
+    WriteU32(&image, kSectionTable + 80U + 20U, 0x800U);
+
+    // This test image has no imports; use the first .idata bytes as the callback array.
+    WriteU32(&image, kOptionalHeader + 96U + 1U * 8U, 0U);
+    WriteU32(&image, kOptionalHeader + 96U + 1U * 8U + 4U, 0U);
+    for (std::size_t index = 0U; index < 129U; ++index) {
+        WriteU32(&image, 0x440U + index * sizeof(std::uint32_t), 0x00401000U);
+    }
+
+    // Place TLS directory and its index/template after the oversized callback array.
+    WriteU32(&image, kOptionalHeader + 96U + 9U * 8U, 0x2300U);
+    WriteU32(&image, kOptionalHeader + 96U + 9U * 8U + 4U, 24U);
+    WriteU32(&image, 0x700U, 0x00402380U);
+    WriteU32(&image, 0x704U, 0x00402388U);
+    WriteU32(&image, 0x708U, 0x00402390U);
+    WriteU32(&image, 0x70cU, 0x00402040U);
+    WriteU32(&image, 0x710U, 0U);
+    WriteU32(&image, 0x714U, 0U);
+    return image;
+}
+
 
 std::vector<std::uint8_t> MakePeWithExports() {
     auto image = MakeValidPe32();
@@ -419,13 +450,10 @@ bool TestMapperRejectsTlsCallbackOutsideExecutableSection() {
 }
 
 bool TestMapperRejectsUnterminatedTlsCallbackArray() {
-    auto file = MakePeWithTls();
-    // Point callbacks to the final DWORD of the image. There is no room for a
-    // complete, null-terminated function-pointer array.
-    WriteU32(&file, 0x50cU, 0x00403ffcU);
+    const auto file = MakePeWithUnterminatedTlsCallbacks();
     aml_asi::PeMappedImage image{};
     CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
-          aml_asi::PeMapError::InvalidTlsAddress);
+          aml_asi::PeMapError::TooManyTlsCallbacks);
     return true;
 }
 
