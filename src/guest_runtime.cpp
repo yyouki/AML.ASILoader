@@ -1262,6 +1262,7 @@ bool Pe32DllLifecycle::DetachAttachedImage(
         if (callback_index >= attached->image->tls.callback_rvas.size()) {
             TlsCallbackResult failure{};
             failure.status = TlsCallbackStatus::CallbackNotRegistered;
+            result->failed_image_index = attached->source_index;
             if (rollback) {
                 result->rollback_tls_callback_result = failure;
                 result->status = Pe32DllLifecycleStatus::RollbackFailed;
@@ -1283,6 +1284,7 @@ bool Pe32DllLifecycle::DetachAttachedImage(
             result->tls_callback_result = callback_result;
         }
         if (callback_result.status != TlsCallbackStatus::Success) {
+            result->failed_image_index = attached->source_index;
             if (rollback) {
                 result->status = Pe32DllLifecycleStatus::RollbackFailed;
             } else {
@@ -1306,6 +1308,7 @@ bool Pe32DllLifecycle::DetachAttachedImage(
             result->entry_result = detach_result;
         }
         if (detach_result.status != DllEntryStatus::Accepted) {
+            result->failed_image_index = attached->source_index;
             if (rollback) {
                 result->status = Pe32DllLifecycleStatus::RollbackFailed;
             } else {
