@@ -11,6 +11,9 @@ It must expose x86-32 register state, execute from controlled guest memory, supp
 
 The CPU core is only one component. The project still needs a PE loader lifecycle, a Win32 API subset, and a GTA SA PC API bridge.
 
+
+The normative adapter requirements and conformance matrix are maintained in [the x86 execution backend contract](x86-execution-backend-contract.md). This contract clarifies the current API boundary; it does not select or integrate an emulator.
+
 ## Candidates
 
 ### Unicorn Engine 2.1.4 — best technical fit, GPLv2 integration gate
