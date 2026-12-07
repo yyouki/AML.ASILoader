@@ -86,6 +86,7 @@ constexpr std::uint32_t kWin32LdrDataTableEntry32TlsIndexOffset = 0x3aU;
 constexpr std::uint32_t kWin32LdrDataTableEntry32HashLinksOffset = 0x3cU;
 constexpr std::uint32_t kWin32LdrDataTableEntry32TimeDateStampOffset = 0x44U;
 constexpr std::uint32_t kWin32LdrDataTableEntry32Size = 0x48U;
+constexpr std::uint32_t kWin32LdrDataTableEntry32ImageIsDllFlag = 0x00000004U;
 constexpr std::uint32_t kWin32Peb32LoaderEntryTableOffset = 0x3000U;
 constexpr std::uint32_t kWin32Peb32LoaderEntrySlotSize = 0x300U;
 constexpr std::uint32_t kWin32Peb32LoaderEntryCapacity = 256U;
