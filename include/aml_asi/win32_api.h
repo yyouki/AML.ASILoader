@@ -4,6 +4,7 @@
 #include "aml_asi/guest_runtime.h"
 #include "aml_asi/pe_mapper.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -119,8 +120,8 @@ enum class Win32TebStatus : std::uint8_t {
 };
 
 // Owns one guest TEB page and a bounded 64-entry static TLS vector.
-// It supplies metadata and a usable FS segment cache; it does not parse PE TLS
-// directories, allocate per-module TLS blocks, or run TLS callbacks.
+// Per-module indices and per-thread blocks are managed separately by
+// Win32StaticTlsManager; this class does not run TLS callbacks.
 class Win32TebContext final {
 public:
     Win32TebContext(X86GuestMemory* memory,
