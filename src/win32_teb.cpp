@@ -239,6 +239,10 @@ std::uint32_t Win32TebContext::GetTebAddress() const noexcept {
     return teb_address_;
 }
 
+Win32ThreadContext* Win32TebContext::GetThreadContext() const noexcept {
+    return initialized_ ? thread_context_ : nullptr;
+}
+
 std::uint32_t Win32TebContext::GetStaticTlsVectorAddress() const noexcept {
     return tls_vector_address_;
 }
