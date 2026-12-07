@@ -177,6 +177,9 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context;
     aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    constexpr std::uint32_t kProcessPebAddress = 0x50000000U;
+    aml_asi::Win32PebContext process_peb(&memory, kProcessPebAddress);
+    CHECK(process_peb.Initialize() == aml_asi::Win32PebStatus::Success);
     aml_asi::PeMappedImage root = MakeDll(0x00400000U);
     aml_asi::PeMappedImage dependency = MakeDll(0x10000000U);
     AddImport(&root, "dependency.dll", "DependencyEntry", 0x2010U);
@@ -189,7 +192,8 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     ProcessTestBackend backend(
         options.stack_base + static_cast<std::uint32_t>(options.stack_size),
         0U, root.entry_point);
-    aml_asi::Pe32DllLoadSession session(&memory, &modules, &backend);
+    aml_asi::Pe32DllLoadSession session(
+        &memory, &modules, &backend, nullptr, nullptr, &process_peb);
 
     const aml_asi::Pe32DllLoadSessionResult loaded =
         session.LoadAndAttach("root.dll", &root, candidates, 1U, options);
@@ -208,6 +212,32 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     CHECK(backend.events[1].entry_point == root.entry_point);
     CHECK(backend.events[1].reason == 1U);
 
+    const std::uint32_t initialization_head =
+        process_peb.GetLoaderDataAddress() +
+        aml_asi::kWin32PebLdrData32InInitializationOrderListOffset;
+    const std::uint32_t first_initialization_link =
+        ReadGuestU32(memory, initialization_head);
+    const std::uint32_t second_initialization_link =
+        ReadGuestU32(memory, first_initialization_link);
+    const std::uint32_t first_initialization_entry =
+        first_initialization_link -
+        aml_asi::kWin32LdrDataTableEntry32InInitializationOrderLinksOffset;
+    const std::uint32_t second_initialization_entry =
+        second_initialization_link -
+        aml_asi::kWin32LdrDataTableEntry32InInitializationOrderLinksOffset;
+    CHECK(first_initialization_link != initialization_head);
+    CHECK(second_initialization_link != initialization_head);
+    CHECK(ReadGuestU32(memory, first_initialization_entry +
+              aml_asi::kWin32LdrDataTableEntry32DllBaseOffset) ==
+          dependency.guest_base);
+    CHECK(ReadGuestU32(memory, second_initialization_entry +
+              aml_asi::kWin32LdrDataTableEntry32DllBaseOffset) ==
+          root.guest_base);
+    CHECK(ReadGuestU32(memory, initialization_head + 4U) ==
+          second_initialization_link);
+    CHECK(ReadGuestU32(memory, second_initialization_link + 4U) ==
+          first_initialization_link);
+
     const aml_asi::Pe32DllLoadSessionResult failed_detach =
         session.DetachAndUnload(0U, options);
     CHECK(failed_detach.status == aml_asi::Pe32DllLoadSessionStatus::DetachFailed);
@@ -216,6 +246,11 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     CHECK(memory.IsAddressMapped(root.guest_base, root.info.headers_size));
     CHECK(memory.IsAddressMapped(dependency.guest_base,
                                  dependency.info.headers_size));
+    // A failed PROCESS_DETACH must leave still-attached modules in init order.
+    CHECK(ReadGuestU32(memory, initialization_head) ==
+          first_initialization_link);
+    CHECK(ReadGuestU32(memory, initialization_head + 4U) ==
+          second_initialization_link);
 
     const aml_asi::Pe32DllLoadSessionResult unloaded =
         session.DetachAndUnload(0U, options);
@@ -223,6 +258,9 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     CHECK(!session.IsActive());
     CHECK(session.GetLoadedDependencyCount() == 0U);
     CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(ReadGuestU32(memory, initialization_head) == initialization_head);
+    CHECK(ReadGuestU32(memory, initialization_head + 4U) == initialization_head);
+    CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     CHECK(backend.events.size() == 5U);
     CHECK(backend.events[2].entry_point == root.entry_point);
