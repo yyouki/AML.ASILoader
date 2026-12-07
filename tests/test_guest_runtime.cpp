@@ -1,5 +1,6 @@
 #include "aml_asi/guest_runtime.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -101,6 +102,92 @@ private:
     std::uint32_t expected_stack_top_;
     bool fail_;
 };
+
+struct IntegratedTlsLifecycleEvent {
+    std::uint32_t address = 0U;
+    std::uint32_t module_handle = 0U;
+    std::uint32_t reason = 0U;
+    std::uint32_t reserved = 0U;
+    bool is_tls_callback = false;
+};
+
+class IntegratedTlsLifecycleBackend final
+    : public aml_asi::X86ExecutionBackend {
+public:
+    IntegratedTlsLifecycleBackend(
+        std::uint32_t expected_stack_top,
+        std::vector<std::uint32_t> callback_addresses,
+        std::uint32_t rejected_dllmain_attach = 0U,
+        std::uint32_t failed_callback_address = 0U,
+        std::uint32_t failed_callback_reason = 0U)
+        : expected_stack_top_(expected_stack_top),
+          callback_addresses_(std::move(callback_addresses)),
+          rejected_dllmain_attach_(rejected_dllmain_attach),
+          failed_callback_address_(failed_callback_address),
+          failed_callback_reason_(failed_callback_reason) {}
+
+    aml_asi::X86ExecutionResult Execute(
+        aml_asi::X86CpuState* cpu,
+        aml_asi::X86GuestMemory* memory,
+        const aml_asi::X86ExecutionOptions& options) override {
+        if (cpu == nullptr || memory == nullptr) {
+            return {aml_asi::X86ExecutionStatus::InvalidState, 0U, 0U};
+        }
+
+        std::uint8_t frame[16U]{};
+        if (memory->ReadBytes(cpu->esp, frame, sizeof(frame)) !=
+            aml_asi::GuestMemoryError::None) {
+            return {aml_asi::X86ExecutionStatus::MemoryFault, 0U, cpu->esp};
+        }
+
+        const bool is_callback =
+            std::find(callback_addresses_.begin(),
+                      callback_addresses_.end(), cpu->eip) !=
+            callback_addresses_.end();
+        const IntegratedTlsLifecycleEvent event{
+            cpu->eip, ReadU32(frame + 4U), ReadU32(frame + 8U),
+            ReadU32(frame + 12U), is_callback
+        };
+        events.push_back(event);
+        frame_valid = ReadU32(frame) == options.stop_address &&
+                      event.module_handle != 0U &&
+                      (!is_callback || event.reserved == 0U);
+
+        if (is_callback && cpu->eip == failed_callback_address_ &&
+            event.reason == failed_callback_reason_ &&
+            !callback_failure_used_) {
+            callback_failure_used_ = true;
+            return {aml_asi::X86ExecutionStatus::BackendError, 4U, cpu->eip};
+        }
+
+        // TLS callbacks return VOID; only DllMain's attach BOOL is meaningful.
+        cpu->eax = (!is_callback && event.reason == 1U &&
+                    cpu->eip != rejected_dllmain_attach_) ? 1U : 0U;
+        cpu->eip = options.stop_address;
+        cpu->esp = expected_stack_top_;
+        return {aml_asi::X86ExecutionStatus::StopAddressReached, 8U, 0U};
+    }
+
+    std::vector<IntegratedTlsLifecycleEvent> events;
+    bool frame_valid = false;
+
+private:
+    std::uint32_t expected_stack_top_;
+    std::vector<std::uint32_t> callback_addresses_;
+    std::uint32_t rejected_dllmain_attach_;
+    std::uint32_t failed_callback_address_;
+    std::uint32_t failed_callback_reason_;
+    bool callback_failure_used_ = false;
+};
+
+void ConfigureLifecycleTls(
+    aml_asi::PeMappedImage* image,
+    std::initializer_list<std::uint32_t> callback_rvas) {
+    image->info.tls_directory.rva = 0x2080U;
+    image->info.tls_directory.size = 24U;
+    image->tls.callback_rvas.assign(callback_rvas.begin(),
+                                    callback_rvas.end());
+}
 
 class DllLifecycleBackend final : public aml_asi::X86ExecutionBackend {
 public:
@@ -998,6 +1085,180 @@ bool TestPeTlsCallbackUsesStdcallArgumentsAndValidatesMetadata() {
     return true;
 }
 
+bool TestDllLifecycleIntegratesTlsCallbacksAroundDllMain() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::DllMainCallOptions options{};
+    const std::uint32_t stack_top =
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size);
+
+    aml_asi::PeMappedImage root =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    aml_asi::PeMappedImage first =
+        MakeLifecycleMappedImage(&memory, 0x10000000U);
+    aml_asi::PeMappedImage second =
+        MakeLifecycleMappedImage(&memory, 0x11000000U);
+    CHECK(!root.bytes.empty() && !first.bytes.empty() && !second.bytes.empty());
+    ConfigureLifecycleTls(&root, {0x1100U, 0x1200U});
+    ConfigureLifecycleTls(&first, {0x1100U, 0x1200U});
+    ConfigureLifecycleTls(&second, {0x1100U, 0x1200U});
+
+    const std::vector<std::uint32_t> callback_addresses = {
+        first.guest_base + 0x1100U, first.guest_base + 0x1200U,
+        second.guest_base + 0x1100U, second.guest_base + 0x1200U,
+        root.guest_base + 0x1100U, root.guest_base + 0x1200U
+    };
+    IntegratedTlsLifecycleBackend backend(stack_top, callback_addresses);
+    const aml_asi::PeMappedImage* dependencies[] = {&first, &second};
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+
+    const auto attach = lifecycle.Attach(root, dependencies, 2U, options);
+    CHECK(attach.status == aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(attach.attached_module_count == 3U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 3U);
+    CHECK(backend.events.size() == 9U);
+
+    const std::uint32_t attach_order[] = {
+        first.guest_base + 0x1100U, first.guest_base + 0x1200U,
+        first.entry_point,
+        second.guest_base + 0x1100U, second.guest_base + 0x1200U,
+        second.entry_point,
+        root.guest_base + 0x1100U, root.guest_base + 0x1200U,
+        root.entry_point
+    };
+    for (std::size_t index = 0U; index < 9U; ++index) {
+        CHECK(backend.events[index].address == attach_order[index]);
+        CHECK(backend.events[index].reason == 1U);
+        CHECK(backend.events[index].is_tls_callback == (index % 3U != 2U));
+        CHECK(backend.events[index].reserved == 0U);
+    }
+
+    const auto detach = lifecycle.Detach(1U, options);
+    CHECK(detach.status == aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(detach.detached_module_count == 3U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 0U);
+    CHECK(backend.events.size() == 18U);
+
+    const std::uint32_t detach_order[] = {
+        root.guest_base + 0x1100U, root.guest_base + 0x1200U,
+        root.entry_point,
+        second.guest_base + 0x1100U, second.guest_base + 0x1200U,
+        second.entry_point,
+        first.guest_base + 0x1100U, first.guest_base + 0x1200U,
+        first.entry_point
+    };
+    for (std::size_t index = 0U; index < 9U; ++index) {
+        const auto& event = backend.events[index + 9U];
+        CHECK(event.address == detach_order[index]);
+        CHECK(event.reason == 0U);
+        CHECK(event.is_tls_callback == (index % 3U != 2U));
+        CHECK(event.reserved == (event.is_tls_callback ? 0U : 1U));
+    }
+    CHECK(backend.frame_valid);
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(first, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(second, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+bool TestDllLifecycleRollsBackCallbacksWhenAttachCallbackFails() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::DllMainCallOptions options{};
+    const std::uint32_t stack_top =
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size);
+    aml_asi::PeMappedImage image =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    CHECK(!image.bytes.empty());
+    ConfigureLifecycleTls(&image, {0x1100U, 0x1200U});
+
+    const std::uint32_t first_callback = image.guest_base + 0x1100U;
+    const std::uint32_t failing_callback = image.guest_base + 0x1200U;
+    IntegratedTlsLifecycleBackend backend(
+        stack_top, {first_callback, failing_callback},
+        0U, failing_callback, 1U);
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+    const auto result = lifecycle.Attach(image, nullptr, 0U, options);
+
+    CHECK(result.status ==
+          aml_asi::Pe32DllLifecycleStatus::TlsCallbackAttachFailed);
+    CHECK(result.failed_image_index == 0U);
+    CHECK(result.tls_callback_result.status ==
+          aml_asi::TlsCallbackStatus::ExecutionFailed);
+    CHECK(result.rollback_tls_callback_result.status ==
+          aml_asi::TlsCallbackStatus::Success);
+    CHECK(result.attached_module_count == 0U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 0U);
+    CHECK(backend.events.size() == 3U);
+    CHECK(backend.events[0].address == first_callback);
+    CHECK(backend.events[0].reason == 1U);
+    CHECK(backend.events[1].address == failing_callback);
+    CHECK(backend.events[1].reason == 1U);
+    CHECK(backend.events[2].address == first_callback);
+    CHECK(backend.events[2].reason == 0U);
+    CHECK(!backend.events[2].is_tls_callback == false);
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+bool TestDllLifecycleRetriesTlsCallbackDetachAtFailedIndex() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::DllMainCallOptions options{};
+    const std::uint32_t stack_top =
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size);
+    aml_asi::PeMappedImage image =
+        MakeLifecycleMappedImage(&memory, 0x00400000U);
+    CHECK(!image.bytes.empty());
+    ConfigureLifecycleTls(&image, {0x1100U, 0x1200U});
+
+    const std::uint32_t first_callback = image.guest_base + 0x1100U;
+    const std::uint32_t second_callback = image.guest_base + 0x1200U;
+    IntegratedTlsLifecycleBackend backend(
+        stack_top, {first_callback, second_callback},
+        0U, second_callback, 0U);
+    aml_asi::Pe32DllLifecycle lifecycle(&memory, &backend);
+
+    CHECK(lifecycle.Attach(image, nullptr, 0U, options).status ==
+          aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(backend.events.size() == 3U);
+    CHECK(backend.events[0].address == first_callback);
+    CHECK(backend.events[1].address == second_callback);
+    CHECK(backend.events[2].address == image.entry_point);
+
+    const auto failed_detach = lifecycle.Detach(0U, options);
+    CHECK(failed_detach.status ==
+          aml_asi::Pe32DllLifecycleStatus::TlsCallbackDetachFailed);
+    CHECK(failed_detach.failed_image_index == 0U);
+    CHECK(failed_detach.tls_callback_result.status ==
+          aml_asi::TlsCallbackStatus::ExecutionFailed);
+    CHECK(failed_detach.attached_module_count == 1U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 1U);
+    CHECK(backend.events.size() == 5U);
+    CHECK(backend.events[3].address == first_callback);
+    CHECK(backend.events[3].reason == 0U);
+    CHECK(backend.events[4].address == second_callback);
+    CHECK(backend.events[4].reason == 0U);
+
+    const auto retry = lifecycle.Detach(0U, options);
+    CHECK(retry.status == aml_asi::Pe32DllLifecycleStatus::Success);
+    CHECK(retry.detached_module_count == 1U);
+    CHECK(lifecycle.GetAttachedModuleCount() == 0U);
+    CHECK(backend.events.size() == 7U);
+    // The first callback is not sent a second detach after its prior success.
+    CHECK(backend.events[5].address == second_callback);
+    CHECK(backend.events[5].reason == 0U);
+    CHECK(backend.events[6].address == image.entry_point);
+    CHECK(backend.events[6].reason == 0U);
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
 bool TestDllLifecycleAttachesDependencyFirstAndDetachesReverse() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::DllMainCallOptions options{};
@@ -1079,13 +1340,17 @@ bool TestDllLifecycleRejectRollsBackPreviouslyAttachedModules() {
     CHECK(result.detached_module_count == 1U);
     CHECK(result.attached_module_count == 0U);
     CHECK(lifecycle.GetAttachedModuleCount() == 0U);
-    CHECK(backend.events.size() == 3U);
+    CHECK(backend.events.size() == 4U);
     CHECK(backend.events[0].entry_point == first.entry_point);
     CHECK(backend.events[0].reason == 1U);
     CHECK(backend.events[1].entry_point == rejected.entry_point);
     CHECK(backend.events[1].reason == 1U);
-    CHECK(backend.events[2].entry_point == first.entry_point);
+    // Windows notifies the rejected module with PROCESS_DETACH before
+    // rolling back modules that had previously attached successfully.
+    CHECK(backend.events[2].entry_point == rejected.entry_point);
     CHECK(backend.events[2].reason == 0U);
+    CHECK(backend.events[3].entry_point == first.entry_point);
+    CHECK(backend.events[3].reason == 0U);
 
     CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
           aml_asi::GuestMemoryError::None);
@@ -1168,6 +1433,9 @@ int main() {
         TestDllMainFailsWhenSoftwareInterruptIsRejected() &&
         TestBackendFailureDoesNotReportDllSuccess() &&
         TestPeTlsCallbackUsesStdcallArgumentsAndValidatesMetadata() &&
+        TestDllLifecycleIntegratesTlsCallbacksAroundDllMain() &&
+        TestDllLifecycleRollsBackCallbacksWhenAttachCallbackFails() &&
+        TestDllLifecycleRetriesTlsCallbackDetachAtFailedIndex() &&
         TestDllLifecycleAttachesDependencyFirstAndDetachesReverse() &&
         TestDllLifecycleRejectRollsBackPreviouslyAttachedModules() &&
         TestDllLifecycleDetachFailureRetainsRetryableState();
@@ -1175,6 +1443,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (23 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (26 cases).\n";
     return 0;
 }
