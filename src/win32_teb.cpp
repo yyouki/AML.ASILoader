@@ -95,8 +95,8 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
     const std::uint32_t expansion_descriptor =
         main_descriptor + kBitmapDescriptorSize;
     std::uint8_t peb_fields[4U]{};
-    std::uint8_t being_debugged =
-        debugger_present_ ? 1U : 0U;
+    const std::uint8_t being_debugged = static_cast<std::uint8_t>(
+        debugger_present_ ? 1U : 0U);
     std::uint8_t descriptor[2U * kBitmapDescriptorSize]{};
 
     StoreU32(static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount),
