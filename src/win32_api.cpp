@@ -922,6 +922,177 @@ std::size_t Win32ModuleContext::GetMappedModuleCount() const noexcept {
     return modules_.size();
 }
 
+
+Win32DependencyPlanStatus Win32ModuleContext::BuildDependencyLoadOrder(
+    const PeMappedImage& root_image,
+    const Win32DependencyImage* candidates,
+    std::size_t candidate_count,
+    std::vector<std::size_t>* out_load_order) const noexcept {
+    constexpr std::size_t kMaximumImportsPerImage = 8192U;
+    constexpr std::size_t kMaximumDependencyEdges = 65536U;
+    if (out_load_order == nullptr ||
+        (candidate_count != 0U && candidates == nullptr)) {
+        return Win32DependencyPlanStatus::InvalidArgument;
+    }
+    if (candidate_count > kWin32MaximumDependencyCandidates ||
+        root_image.imports.size() > kMaximumImportsPerImage) {
+        return Win32DependencyPlanStatus::CapacityExceeded;
+    }
+
+    try {
+
+        const auto is_valid_pe32_dll = [](const PeMappedImage& image) noexcept {
+            constexpr std::uint16_t kPeMachineI386 = 0x014cU;
+            constexpr std::uint16_t kPeImageFileDll = 0x2000U;
+            return image.guest_base != 0U &&
+                   image.info.machine == kPeMachineI386 &&
+                   (image.info.characteristics & kPeImageFileDll) != 0U &&
+                   image.info.image_size != 0U &&
+                   image.bytes.size() == image.info.image_size &&
+                   image.info.headers_size != 0U &&
+                   image.info.headers_size <= image.info.image_size;
+        };
+        if (!is_valid_pe32_dll(root_image)) {
+            return Win32DependencyPlanStatus::InvalidArgument;
+        }
+
+        // Validate the supplied catalog before traversing it. Duplicate names
+        // would make the dependency target ambiguous.
+        for (std::size_t index = 0U; index < candidate_count; ++index) {
+            const Win32DependencyImage& candidate = candidates[index];
+            if (candidate.image == nullptr ||
+                candidate.module_name.empty() ||
+                candidate.module_name.size() > kWin32MaximumModuleNameLength ||
+                candidate.module_name.find('\0') != std::string::npos ||
+                !IsValidModuleName(candidate.module_name.c_str()) ||
+                !is_valid_pe32_dll(*candidate.image) ||
+                candidate.image->imports.size() > kMaximumImportsPerImage) {
+                return Win32DependencyPlanStatus::InvalidArgument;
+            }
+            if (EqualsAsciiCaseInsensitive(candidate.module_name.c_str(),
+                                            kWin32Kernel32LibraryName)) {
+                return Win32DependencyPlanStatus::DuplicateModule;
+            }
+            for (std::size_t previous = 0U; previous < index; ++previous) {
+                if (EqualsAsciiCaseInsensitive(
+                        candidates[previous].module_name,
+                        candidate.module_name)) {
+                    return Win32DependencyPlanStatus::DuplicateModule;
+                }
+            }
+        }
+
+        const auto is_registered = [this](const std::string& name) noexcept {
+            if (thunk_table_ != nullptr && thunk_table_->IsBuilt() &&
+                EqualsAsciiCaseInsensitive(name.c_str(),
+                                           kWin32Kernel32LibraryName)) {
+                return true;
+            }
+            for (const RegisteredModule& module : modules_) {
+                if (EqualsAsciiCaseInsensitive(module.name, name)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const auto find_candidate = [candidates, candidate_count](
+                                        const std::string& name) noexcept {
+            for (std::size_t index = 0U; index < candidate_count; ++index) {
+                if (EqualsAsciiCaseInsensitive(
+                        candidates[index].module_name, name)) {
+                    return index;
+                }
+            }
+            return candidate_count;
+        };
+
+        // 0 = unseen, 1 = currently visiting, 2 = fully planned.
+        std::vector<std::uint8_t> visit_state(candidate_count, 0U);
+        std::vector<std::size_t> planned_order;
+        planned_order.reserve(candidate_count);
+        std::size_t dependency_edges = 0U;
+
+        const auto visit = [&](auto&& self,
+                               std::size_t candidate_index)
+            -> Win32DependencyPlanStatus {
+            if (visit_state[candidate_index] == 1U) {
+                return Win32DependencyPlanStatus::CyclicDependency;
+            }
+            if (visit_state[candidate_index] == 2U) {
+                return Win32DependencyPlanStatus::Success;
+            }
+
+            visit_state[candidate_index] = 1U;
+            const PeMappedImage& image = *candidates[candidate_index].image;
+            for (const PeImportSymbol& import : image.imports) {
+                if (import.library_name.empty() ||
+                    import.library_name.size() > kWin32MaximumModuleNameLength ||
+                    import.library_name.find('\0') != std::string::npos ||
+                    !IsValidModuleName(import.library_name.c_str())) {
+                    return Win32DependencyPlanStatus::InvalidArgument;
+                }
+                if (is_registered(import.library_name)) {
+                    continue;
+                }
+
+                if (++dependency_edges > kMaximumDependencyEdges) {
+                    return Win32DependencyPlanStatus::CapacityExceeded;
+                }
+                const std::size_t dependency_index =
+                    find_candidate(import.library_name);
+                if (dependency_index == candidate_count) {
+                    return Win32DependencyPlanStatus::MissingModule;
+                }
+
+                const Win32DependencyPlanStatus dependency_status =
+                    self(self, dependency_index);
+                if (dependency_status != Win32DependencyPlanStatus::Success) {
+                    return dependency_status;
+                }
+            }
+
+            visit_state[candidate_index] = 2U;
+            planned_order.push_back(candidate_index);
+            return Win32DependencyPlanStatus::Success;
+        };
+
+        for (const PeImportSymbol& import : root_image.imports) {
+            if (import.library_name.empty() ||
+                import.library_name.size() > kWin32MaximumModuleNameLength ||
+                import.library_name.find('\0') != std::string::npos ||
+                !IsValidModuleName(import.library_name.c_str())) {
+                return Win32DependencyPlanStatus::InvalidArgument;
+            }
+            if (is_registered(import.library_name)) {
+                continue;
+            }
+
+            if (++dependency_edges > kMaximumDependencyEdges) {
+                return Win32DependencyPlanStatus::CapacityExceeded;
+            }
+            const std::size_t dependency_index =
+                find_candidate(import.library_name);
+            if (dependency_index == candidate_count) {
+                return Win32DependencyPlanStatus::MissingModule;
+            }
+
+            const Win32DependencyPlanStatus dependency_status =
+                visit(visit, dependency_index);
+            if (dependency_status != Win32DependencyPlanStatus::Success) {
+                return dependency_status;
+            }
+        }
+
+        // Preserve the caller's previous plan on all failure paths.
+        out_load_order->swap(planned_order);
+        return Win32DependencyPlanStatus::Success;
+    } catch (...) {
+        return Win32DependencyPlanStatus::OutOfMemory;
+    }
+}
+
+
 std::uint32_t Win32ModuleContext::GetModuleHandleA(
     const char* module_name) noexcept {
     if (module_name == nullptr || module_name[0] == '\0') {
@@ -1150,6 +1321,21 @@ const char* Win32ModuleRegistrationStatusName(
         case Win32ModuleRegistrationStatus::OutOfMemory: return "unable to allocate module registry metadata";
     }
     return "unknown module registration status";
+}
+
+
+const char* Win32DependencyPlanStatusName(
+    Win32DependencyPlanStatus status) noexcept {
+    switch (status) {
+        case Win32DependencyPlanStatus::Success: return "success";
+        case Win32DependencyPlanStatus::InvalidArgument: return "invalid dependency plan argument";
+        case Win32DependencyPlanStatus::DuplicateModule: return "duplicate dependency module";
+        case Win32DependencyPlanStatus::MissingModule: return "dependency module is missing";
+        case Win32DependencyPlanStatus::CyclicDependency: return "cyclic DLL dependency is unsupported";
+        case Win32DependencyPlanStatus::CapacityExceeded: return "dependency plan capacity exceeded";
+        case Win32DependencyPlanStatus::OutOfMemory: return "unable to allocate dependency plan";
+    }
+    return "unknown dependency plan status";
 }
 
 Win32VirtualMemoryContext::Win32VirtualMemoryContext(

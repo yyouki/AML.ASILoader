@@ -42,6 +42,10 @@ A host dlopen() cannot load a Windows PE file. Renaming .asi to .so does not cha
 18. The `DispatchGuestApiSoftwareInterrupt` adapter connects the generic runtime callback to `GuestApiDispatcher` and preserves the full dispatch result in caller-owned context. An unhandled callback returns control to the backend as `SoftwareInterruptUnhandled`; the runner does not claim DLL success.
 19. No concrete CPU backend is implemented, and no GTA SA PC API bridge is implemented. The AML plugin does not invoke the guest runtime and still performs inspection only.
 
+## Dependency preflight
+
+The Win32 module context can preflight a root PE32/I386 DLL against a bounded catalog of parsed dependency images. It traverses import-library references, skips dependencies that are already registered (including the generated kernel32 thunk table), and returns the required candidate indices in dependency-first order. Candidate names are case-insensitive and must be unique. Missing dependencies, malformed candidates, dependency cycles, and catalogs larger than 256 candidates are rejected without modifying the caller's previous plan. This planner does not access the filesystem, choose guest base addresses, map or register modules, bind import tables, call DLL entry points, or implement dynamic LoadLibrary; the host is responsible for those stages and for rolling back partial mapping/registration work. Dependency cycles remain unsupported.
+
 ## Compatibility roadmap
 
 | Stage | Scope | Exit condition |
