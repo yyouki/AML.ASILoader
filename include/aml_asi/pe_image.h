@@ -47,6 +47,7 @@ struct PeImageInfo {
     PeDataDirectory export_directory{};
     PeDataDirectory import_directory{};
     PeDataDirectory relocation_directory{};
+    PeDataDirectory tls_directory{};
 };
 
 // Parses and validates PE32/x86 metadata without mapping or executing code.
