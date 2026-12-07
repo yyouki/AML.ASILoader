@@ -58,6 +58,18 @@ aml_asi::PeMappedImage MakeDll(std::uint32_t guest_base) {
     return image;
 }
 
+void ConfigureStaticTls(aml_asi::PeMappedImage* image,
+                         std::uint32_t template_value,
+                         std::uint32_t previous_index = 0xccccccccU) {
+    image->info.tls_directory = {0x2080U, 24U};
+    image->tls.template_start_rva = 0x2100U;
+    image->tls.template_end_rva = 0x2104U;
+    image->tls.index_rva = 0x20f0U;
+    image->tls.size_of_zero_fill = 4U;
+    WriteImageU32(&image->bytes, 0x20f0U, previous_index);
+    WriteImageU32(&image->bytes, 0x2100U, template_value);
+}
+
 void AddImport(aml_asi::PeMappedImage* image,
                const char* library_name,
                const char* function_name,
@@ -96,6 +108,7 @@ struct DllEvent {
     std::uint32_t module_handle = 0U;
     std::uint32_t reason = 0U;
     std::uint32_t reserved = 0U;
+    std::uint32_t fs_base = 0U;
 };
 
 class ProcessTestBackend final : public aml_asi::X86ExecutionBackend {
@@ -123,7 +136,8 @@ public:
 
         const DllEvent event{
             cpu->eip, ReadU32(frame + 4U),
-            ReadU32(frame + 8U), ReadU32(frame + 12U)};
+            ReadU32(frame + 8U), ReadU32(frame + 12U),
+            cpu->segments.fs.base};
         events.push_back(event);
 
         if (event.reason == 0U &&
@@ -385,6 +399,201 @@ bool TestLoadSessionRetainsAndRetriesAttachRollback() {
     return true;
 }
 
+bool TestLoadSessionRegistersStaticTlsForInitialAndWorkerThreads() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext primary_context(0U, 1U);
+    aml_asi::Win32TebContext primary_teb(
+        &memory, &primary_context, 1U, 0x50000000U, 0x50001000U,
+        0x61000000U, 0x60ff0000U);
+    CHECK(primary_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    aml_asi::Win32ModuleContext modules(nullptr, &primary_context);
+    aml_asi::Win32StaticTlsManager tls_manager(&memory);
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    aml_asi::PeMappedImage dependency = MakeDll(0x10000000U);
+    ConfigureStaticTls(&root, 0xa1b2c3d4U);
+    ConfigureStaticTls(&dependency, 0x11223344U);
+    AddImport(&root, "dependency.dll", "DependencyEntry", 0x2010U);
+    AddNamedExport(&dependency, "DependencyEntry", 7U, 0x1100U);
+
+    const aml_asi::Pe32DllDependencyCandidate candidates[] = {
+        {"dependency.dll", &dependency},
+    };
+    const aml_asi::DllMainCallOptions options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(
+        &memory, &modules, &backend, &tls_manager);
+
+    const auto initial_registration = session.RegisterInitialThread(&primary_teb);
+    CHECK(initial_registration.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::Success);
+    CHECK(tls_manager.GetThreadCount() == 1U);
+
+    const auto loaded = session.LoadAndAttach(
+        "root.dll", &root, candidates, 1U, options);
+    CHECK(loaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+    CHECK(tls_manager.GetModuleCount() == 2U);
+    CHECK(tls_manager.GetThreadCount() == 1U);
+    CHECK(ReadGuestU32(memory, dependency.guest_base + 0x20f0U) == 0U);
+    CHECK(ReadGuestU32(memory, root.guest_base + 0x20f0U) == 1U);
+
+    std::uint32_t primary_dependency_block = 0U;
+    std::uint32_t primary_root_block = 0U;
+    CHECK(primary_teb.GetStaticTlsBlock(0U, &primary_dependency_block));
+    CHECK(primary_teb.GetStaticTlsBlock(1U, &primary_root_block));
+    CHECK(primary_dependency_block != 0U && primary_root_block != 0U);
+    std::uint8_t tls_bytes[8U]{};
+    CHECK(memory.ReadBytes(primary_dependency_block, tls_bytes,
+                           sizeof(tls_bytes)) == aml_asi::GuestMemoryError::None);
+    CHECK(ReadU32(tls_bytes) == 0x11223344U);
+    CHECK(ReadU32(tls_bytes + 4U) == 0U);
+    CHECK(memory.ReadBytes(primary_root_block, tls_bytes, sizeof(tls_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(ReadU32(tls_bytes) == 0xa1b2c3d4U);
+    CHECK(ReadU32(tls_bytes + 4U) == 0U);
+
+    // The initial thread gets PROCESS_ATTACH only; no duplicate THREAD_ATTACH.
+    CHECK(backend.events.size() == 2U);
+    CHECK(backend.events[0].entry_point == dependency.entry_point);
+    CHECK(backend.events[0].reason == 1U);
+    CHECK(backend.events[0].fs_base == primary_teb.GetTebAddress());
+    CHECK(backend.events[1].entry_point == root.entry_point);
+    CHECK(backend.events[1].reason == 1U);
+    CHECK(backend.events[1].fs_base == primary_teb.GetTebAddress());
+
+    aml_asi::Win32ThreadContext worker_context(0U, 2U);
+    aml_asi::Win32TebContext worker_teb(
+        &memory, &worker_context, 1U, 0x50002000U, 0x50003000U,
+        0x61020000U, 0x61010000U);
+    CHECK(worker_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    const auto thread_attach = session.AttachThread(&worker_teb, options);
+    CHECK(thread_attach.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::Success);
+    CHECK(tls_manager.GetThreadCount() == 2U);
+    std::uint32_t worker_dependency_block = 0U;
+    std::uint32_t worker_root_block = 0U;
+    CHECK(worker_teb.GetStaticTlsBlock(0U, &worker_dependency_block));
+    CHECK(worker_teb.GetStaticTlsBlock(1U, &worker_root_block));
+    CHECK(worker_dependency_block != 0U && worker_root_block != 0U);
+    CHECK(worker_dependency_block != primary_dependency_block);
+    CHECK(worker_root_block != primary_root_block);
+    CHECK(memory.ReadBytes(worker_dependency_block, tls_bytes,
+                           sizeof(tls_bytes)) == aml_asi::GuestMemoryError::None);
+    CHECK(ReadU32(tls_bytes) == 0x11223344U);
+    CHECK(ReadU32(tls_bytes + 4U) == 0U);
+    CHECK(memory.ReadBytes(worker_root_block, tls_bytes, sizeof(tls_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(ReadU32(tls_bytes) == 0xa1b2c3d4U);
+    CHECK(ReadU32(tls_bytes + 4U) == 0U);
+    CHECK(backend.events.size() == 4U);
+    CHECK(backend.events[2].entry_point == dependency.entry_point);
+    CHECK(backend.events[2].reason == 2U);
+    CHECK(backend.events[2].fs_base == worker_teb.GetTebAddress());
+    CHECK(backend.events[3].entry_point == root.entry_point);
+    CHECK(backend.events[3].reason == 2U);
+    CHECK(backend.events[3].fs_base == worker_teb.GetTebAddress());
+
+    const auto blocked_unload = session.DetachAndUnload(0U, options);
+    CHECK(blocked_unload.status == aml_asi::Pe32DllLoadSessionStatus::DetachFailed);
+    CHECK(blocked_unload.lifecycle_result.status ==
+          aml_asi::Pe32DllLifecycleStatus::ThreadStillAttached);
+    CHECK(tls_manager.GetModuleCount() == 2U);
+    CHECK(tls_manager.GetThreadCount() == 2U);
+    CHECK(modules.GetMappedModuleCount() == 2U);
+
+    const auto worker_detach = session.DetachThread(&worker_teb, options);
+    CHECK(worker_detach.status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::Success);
+    CHECK(tls_manager.GetThreadCount() == 1U);
+    CHECK(backend.events.size() == 6U);
+    CHECK(backend.events[4].entry_point == root.entry_point);
+    CHECK(backend.events[4].reason == 3U);
+    CHECK(backend.events[4].fs_base == worker_teb.GetTebAddress());
+    CHECK(backend.events[5].entry_point == dependency.entry_point);
+    CHECK(backend.events[5].reason == 3U);
+    CHECK(backend.events[5].fs_base == worker_teb.GetTebAddress());
+
+    const auto unloaded = session.DetachAndUnload(0U, options);
+    CHECK(unloaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+    CHECK(!session.IsActive());
+    CHECK(tls_manager.GetModuleCount() == 0U);
+    CHECK(tls_manager.GetThreadCount() == 0U);
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(memory.GetRegionCount() == 2U);
+    CHECK(backend.events.size() == 8U);
+    CHECK(backend.events[6].entry_point == root.entry_point);
+    CHECK(backend.events[6].reason == 0U);
+    CHECK(backend.events[6].fs_base == primary_teb.GetTebAddress());
+    CHECK(backend.events[7].entry_point == dependency.entry_point);
+    CHECK(backend.events[7].reason == 0U);
+    CHECK(backend.events[7].fs_base == primary_teb.GetTebAddress());
+
+    CHECK(worker_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(primary_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestLoadSessionRequiresInitialThreadForStaticTls() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    ConfigureStaticTls(&root, 0x12345678U);
+    const auto options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(&memory, &modules, &backend);
+
+    const auto result = session.LoadAndAttach("root.dll", &root, nullptr, 0U, options);
+    CHECK(result.status == aml_asi::Pe32DllLoadSessionStatus::StaticTlsManagerRequired);
+    CHECK(!result.resources_retained);
+    CHECK(!session.IsActive());
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    CHECK(backend.events.empty());
+    return true;
+}
+
+bool TestLoadSessionRollsBackStaticTlsRegistrationFailure() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 1U, 0x50000000U, 0x50001000U,
+        0x61000000U, 0x60ff0000U);
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    aml_asi::Win32StaticTlsManager tls_manager(&memory, 0x68000000U,
+                                               0x68000004U);
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    ConfigureStaticTls(&root, 0x12345678U);
+    const auto options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(
+        &memory, &modules, &backend, &tls_manager);
+    CHECK(session.RegisterInitialThread(&teb).status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::Success);
+
+    const auto result = session.LoadAndAttach("root.dll", &root, nullptr, 0U, options);
+    CHECK(result.status ==
+          aml_asi::Pe32DllLoadSessionStatus::StaticTlsRegistrationFailed);
+    CHECK(result.static_tls_status ==
+          aml_asi::Win32StaticTlsStatus::AddressSpaceExhausted);
+    CHECK(!result.resources_retained);
+    CHECK(!session.IsActive());
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(tls_manager.GetModuleCount() == 0U);
+    CHECK(tls_manager.GetThreadCount() == 0U);
+    CHECK(memory.GetRegionCount() == 2U);
+    CHECK(backend.events.empty());
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -393,10 +602,13 @@ int main() {
         TestLoadSessionCleansRootWhenDependencyPlanningFails() &&
         TestLoadSessionCleansAllImagesWhenImportBindingFails() &&
         TestLoadSessionStopsCleanupAtFirstFailedImageAndRetries() &&
-        TestLoadSessionRetainsAndRetriesAttachRollback();
+        TestLoadSessionRetainsAndRetriesAttachRollback() &&
+        TestLoadSessionRegistersStaticTlsForInitialAndWorkerThreads() &&
+        TestLoadSessionRequiresInitialThreadForStaticTls() &&
+        TestLoadSessionRollsBackStaticTlsRegistrationFailure();
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (5 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (8 cases).\n";
     return 0;
 }
