@@ -1012,6 +1012,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
     auto thunk_overlap_module = mapped_module;
     thunk_overlap_module.guest_base = kThunkBase;
+    thunk_overlap_module.entry_point = 0U;  // Isolate the thunk-range overlap check.
     CHECK(module_context.RegisterMappedModule("thunk-overlap.dll", thunk_overlap_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::AddressConflict);
 
