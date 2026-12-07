@@ -662,6 +662,8 @@ bool TestLoadSessionManagesDynamicTlsWithoutStaticManager() {
               &primary_context, tls_index, &tls_value) ==
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(tls_value == 0x11223344U);
+    CHECK(primary_teb.GetDynamicTlsValue(tls_index, &tls_value));
+    CHECK(tls_value == 0x11223344U);
 
     const auto loaded =
         session.LoadAndAttach("root.dll", &root, nullptr, 0U, options);
@@ -689,9 +691,13 @@ bool TestLoadSessionManagesDynamicTlsWithoutStaticManager() {
               &worker_context, tls_index, &tls_value) ==
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(tls_value == 0U);
+    CHECK(worker_teb.GetDynamicTlsValue(tls_index, &tls_value));
+    CHECK(tls_value == 0U);
     CHECK(dynamic_tls_manager.SetValue(
               &worker_context, tls_index, 0xaabbccddU) ==
           aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(worker_teb.GetDynamicTlsValue(tls_index, &tls_value));
+    CHECK(tls_value == 0xaabbccddU);
     CHECK(dynamic_tls_manager.GetValue(
               &primary_context, tls_index, &tls_value) ==
           aml_asi::Win32DynamicTlsStatus::Success);
@@ -702,10 +708,14 @@ bool TestLoadSessionManagesDynamicTlsWithoutStaticManager() {
           aml_asi::Pe32DllThreadLifecycleStatus::Success);
     CHECK(dynamic_tls_manager.GetThreadCount() == 1U);
     CHECK(!dynamic_tls_manager.IsThreadRegistered(&worker_context));
+    CHECK(worker_teb.GetDynamicTlsValue(tls_index, &tls_value));
+    CHECK(tls_value == 0U);
     CHECK(!session.CreateDynamicTlsApiContext(&worker_teb, &worker_api_context));
 
     CHECK(dynamic_tls_manager.Free(&primary_context, tls_index) ==
           aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(primary_teb.GetDynamicTlsValue(tls_index, &tls_value));
+    CHECK(tls_value == 0U);
     const auto unloaded = session.DetachAndUnload(0U, options);
     CHECK(unloaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
     CHECK(!session.IsActive());
