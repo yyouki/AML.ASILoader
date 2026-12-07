@@ -34,7 +34,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
     Win32ThreadContext* thread_context = teb->GetThreadContext();
     if (dynamic_tls_manager_ != nullptr) {
         result.dynamic_tls_status =
-            dynamic_tls_manager_->RegisterThread(thread_context);
+            dynamic_tls_manager_->RegisterThread(thread_context, teb);
         if (result.dynamic_tls_status != Win32DynamicTlsStatus::Success) {
             result.status =
                 Pe32DllThreadLifecycleStatus::DynamicTlsRegistrationFailed;
@@ -86,7 +86,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::AttachThread(
     const std::size_t attached_before = lifecycle_.GetAttachedThreadCount();
     if (dynamic_tls_manager_ != nullptr) {
         result.dynamic_tls_status =
-            dynamic_tls_manager_->RegisterThread(thread_context);
+            dynamic_tls_manager_->RegisterThread(thread_context, teb);
         if (result.dynamic_tls_status != Win32DynamicTlsStatus::Success) {
             result.status =
                 Pe32DllThreadLifecycleStatus::DynamicTlsRegistrationFailed;
