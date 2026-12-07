@@ -2209,13 +2209,16 @@ bool TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() {
 
     std::uint32_t inline_index = 0xffffffffU;
     std::uint32_t expansion_index = 0xffffffffU;
-    for (std::size_t index = 0U; index <= 64U; ++index) {
+    for (std::size_t allocation = 0U; allocation < 64U; ++allocation) {
         std::uint32_t allocated = 0xffffffffU;
         CHECK(manager.Allocate(&first_context, &allocated) ==
               aml_asi::Win32DynamicTlsStatus::Success);
-        CHECK(allocated == index);
-        if (index == 0U) inline_index = allocated;
-        if (index == 64U) expansion_index = allocated;
+        const std::uint32_t expected =
+            allocation < 63U ? static_cast<std::uint32_t>(allocation + 1U)
+                             : 64U;
+        CHECK(allocated == expected);
+        if (allocation == 0U) inline_index = allocated;
+        if (allocation == 63U) expansion_index = allocated;
     }
 
     CHECK(manager.SetValue(&first_context, inline_index, 0x11112222U) ==
@@ -2242,7 +2245,7 @@ bool TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() {
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(first_teb.GetDynamicTlsValue(expansion_index, &value) && value == 0U);
     CHECK(second_teb.GetDynamicTlsValue(expansion_index, &value) && value == 0U);
-    CHECK(manager.GetAllocatedIndexCount() == 64U);
+    CHECK(manager.GetAllocatedIndexCount() == 63U);
 
     CHECK(manager.UnregisterThread(&first_context) ==
           aml_asi::Win32DynamicTlsStatus::Success);
@@ -2258,6 +2261,162 @@ bool TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() {
     return true;
 }
 
+bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t peb_address = 0x50000000U;
+    constexpr std::uint32_t image_base = 0x00400000U;
+    aml_asi::Win32PebContext peb(&memory, peb_address, image_base, true);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    CHECK(peb.IsInitialized() && peb.IsBackedBy(&memory));
+
+    const auto read_u32 = [&](std::uint32_t address,
+                              std::uint32_t* out_value) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        if (out_value == nullptr ||
+            memory.ReadBytes(address, bytes, sizeof(bytes)) !=
+                aml_asi::GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+
+    std::uint8_t being_debugged = 0U;
+    CHECK(memory.ReadBytes(peb_address +
+              aml_asi::kWin32Peb32BeingDebuggedOffset,
+              &being_debugged, sizeof(being_debugged)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(being_debugged == 1U);
+
+    std::uint32_t value = 0U;
+    CHECK(read_u32(peb_address + aml_asi::kWin32Peb32ImageBaseAddressOffset,
+                   &value) && value == image_base);
+    CHECK(read_u32(peb_address + aml_asi::kWin32Peb32TlsBitmapOffset,
+                   &value) &&
+          value == peb_address +
+              aml_asi::kWin32Peb32BitmapDescriptorPageOffset);
+    CHECK(read_u32(peb_address +
+                       aml_asi::kWin32Peb32BitmapDescriptorPageOffset,
+                   &value) && value == aml_asi::kWin32Peb32TlsBitmapCount);
+    CHECK(read_u32(peb_address +
+                       aml_asi::kWin32Peb32BitmapDescriptorPageOffset + 4U,
+                   &value) &&
+          value == peb_address + aml_asi::kWin32Peb32TlsBitmapBitsOffset);
+    CHECK(read_u32(peb_address + aml_asi::kWin32Peb32TlsBitmapBitsOffset,
+                   &value) && value == 1U);  // Primary index zero is reserved.
+
+    CHECK(read_u32(peb_address +
+                       aml_asi::kWin32Peb32TlsExpansionBitmapOffset,
+                   &value) &&
+          value == peb_address +
+              aml_asi::kWin32Peb32BitmapDescriptorPageOffset + 8U);
+    CHECK(read_u32(peb_address +
+                       aml_asi::kWin32Peb32BitmapDescriptorPageOffset + 8U,
+                   &value) &&
+          value == aml_asi::kWin32Peb32TlsExpansionBitmapCount);
+    CHECK(read_u32(peb_address +
+                       aml_asi::kWin32Peb32BitmapDescriptorPageOffset + 12U,
+                   &value) &&
+          value == peb_address +
+              aml_asi::kWin32Peb32TlsExpansionBitmapBitsOffset);
+    CHECK(read_u32(peb_address +
+                       aml_asi::kWin32Peb32TlsExpansionBitmapBitsOffset,
+                   &value) && value == 0U);
+
+    aml_asi::Win32ThreadContext first_context(0U, 501U);
+    aml_asi::Win32ThreadContext second_context(0U, 502U);
+    aml_asi::Win32TebContext first_teb(
+        &memory, &first_context, 50U, 0x52000000U, 0x52001000U,
+        0x63010000U, 0x63000000U, peb.GetPebAddress());
+    aml_asi::Win32TebContext second_teb(
+        &memory, &second_context, 50U, 0x52002000U, 0x52003000U,
+        0x63030000U, 0x63020000U, peb.GetPebAddress());
+    CHECK(first_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(second_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(read_u32(first_teb.GetTebAddress() +
+                       aml_asi::kWin32Teb32PebOffset,
+                   &value) && value == peb_address);
+
+    aml_asi::Win32DynamicTlsManager manager;
+    CHECK(manager.BindProcessPeb(&peb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.RegisterThread(&first_context) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(manager.RegisterThread(&first_context, &second_teb) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(manager.RegisterThread(&first_context, &first_teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.RegisterThread(&second_context, &second_teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+
+    std::uint32_t first_index = 0xffffffffU;
+    CHECK(manager.Allocate(&first_context, &first_index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(first_index == 1U);
+    bool allocated = false;
+    CHECK(peb.IsTlsIndexAllocated(first_index, &allocated) ==
+          aml_asi::Win32PebTlsStatus::Success && allocated);
+    CHECK(first_teb.GetDynamicTlsValue(first_index, &value) && value == 0U);
+    CHECK(second_teb.GetDynamicTlsValue(first_index, &value) && value == 0U);
+
+    // Fill all remaining primary indices; the next one comes from the expansion bitmap.
+    for (std::uint32_t expected = 2U; expected < 64U; ++expected) {
+        std::uint32_t index = 0xffffffffU;
+        CHECK(manager.Allocate(&first_context, &index) ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+        CHECK(index == expected);
+    }
+    std::uint32_t expansion_index = 0xffffffffU;
+    CHECK(manager.Allocate(&first_context, &expansion_index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(expansion_index == 64U);
+    CHECK(peb.IsTlsIndexAllocated(expansion_index, &allocated) ==
+          aml_asi::Win32PebTlsStatus::Success && allocated);
+
+    // TlsAlloc provisions the caller's expansion storage before returning.
+    CHECK(read_u32(first_teb.GetTebAddress() +
+                       aml_asi::kWin32Teb32TlsExpansionSlotsOffset,
+                   &value) && value != 0U);
+    CHECK(read_u32(second_teb.GetTebAddress() +
+                       aml_asi::kWin32Teb32TlsExpansionSlotsOffset,
+                   &value) && value == 0U);
+
+    CHECK(manager.SetValue(&first_context, expansion_index, 0x11112222U) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.SetValue(&second_context, expansion_index, 0x33334444U) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(read_u32(second_teb.GetTebAddress() +
+                       aml_asi::kWin32Teb32TlsExpansionSlotsOffset,
+                   &value) && value != 0U);
+    CHECK(first_teb.GetDynamicTlsValue(expansion_index, &value) &&
+          value == 0x11112222U);
+    CHECK(second_teb.GetDynamicTlsValue(expansion_index, &value) &&
+          value == 0x33334444U);
+
+    CHECK(manager.Free(&first_context, expansion_index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(peb.IsTlsIndexAllocated(expansion_index, &allocated) ==
+          aml_asi::Win32PebTlsStatus::Success && !allocated);
+    CHECK(first_teb.GetDynamicTlsValue(expansion_index, &value) && value == 0U);
+    CHECK(second_teb.GetDynamicTlsValue(expansion_index, &value) && value == 0U);
+
+    for (std::uint32_t index = 1U; index < 64U; ++index) {
+        CHECK(manager.Free(&first_context, index) ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+    }
+    CHECK(manager.GetAllocatedIndexCount() == 0U);
+    CHECK(manager.UnregisterThread(&first_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&second_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+
+    CHECK(first_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(second_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
     aml_asi::Win32ThreadContext first(0x1111U,101U), second(0x2222U,102U);
     aml_asi::Win32DynamicTlsManager manager;
@@ -2266,7 +2425,7 @@ bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
     CHECK(manager.RegisterThread(&first)==aml_asi::Win32DynamicTlsStatus::DuplicateThread);
     std::uint32_t index=0xffffffffU;
     CHECK(manager.Allocate(&first,&index)==aml_asi::Win32DynamicTlsStatus::Success);
-    CHECK(index==0U && manager.GetAllocatedIndexCount()==1U);
+    CHECK(index==1U && manager.GetAllocatedIndexCount()==1U);
     CHECK(manager.SetValue(&first,index,0x12345678U)==aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(manager.SetValue(&second,index,0x87654321U)==aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(first.SetLastError(0xabcdef01U));
@@ -2285,7 +2444,7 @@ bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
     CHECK(manager.GetValue(&second,index,&value)==aml_asi::Win32DynamicTlsStatus::IndexNotAllocated);
     CHECK(second.GetLastError()==aml_asi::kWin32ErrorInvalidParameter);
     CHECK(manager.Allocate(&second,&index)==aml_asi::Win32DynamicTlsStatus::Success);
-    CHECK(index==0U);
+    CHECK(index==1U);
     CHECK(manager.UnregisterThread(&first)==aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(manager.UnregisterThread(&second)==aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(manager.GetThreadCount()==0U);
@@ -2372,7 +2531,7 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
     CHECK(invoke(19U,zero_args,2U,0U));
     CHECK(thread_context.GetLastError()==aml_asi::kWin32ErrorInvalidParameter);
 
-    while(tls_manager.GetAllocatedIndexCount()<aml_asi::kWin32DynamicTlsSlotCount){
+    while(tls_manager.GetAllocatedIndexCount()<aml_asi::kWin32DynamicTlsAvailableSlotCount){
         std::uint32_t allocated=0xffffffffU;
         CHECK(tls_manager.Allocate(&thread_context,&allocated)==aml_asi::Win32DynamicTlsStatus::Success);
     }
@@ -2407,11 +2566,12 @@ int main() {
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
         !TestWin32TebMirrorsInlineAndExpansionTlsSlots() ||
         !TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() ||
+        !TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() ||
         !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() ||
         !TestKernel32DynamicTlsApisDispatchThroughThunks()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (20 cases).\n";
+    std::cout << "All Win32 API tests passed (21 cases).\n";
     return 0;
 }
