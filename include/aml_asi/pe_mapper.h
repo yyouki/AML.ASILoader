@@ -25,6 +25,9 @@ enum class PeMapError : std::uint8_t {
     InvalidExportName,
     InvalidExportOrdinal,
     TooManyExports,
+    MalformedTlsDirectory,
+    InvalidTlsAddress,
+    TooManyTlsCallbacks,
 };
 
 struct PeImportSymbol {
@@ -45,12 +48,25 @@ struct PeExportSymbol {
     bool forwarded = false;
 };
 
+// TLS metadata normalized to guest-image RVAs after base relocations are applied.
+// TLS callback addresses are recorded in array order; they are not executed here.
+struct PeTlsDirectoryInfo {
+    std::uint32_t template_start_rva = 0U;
+    std::uint32_t template_end_rva = 0U;
+    std::uint32_t index_rva = 0U;
+    std::uint32_t callbacks_array_rva = 0U;
+    std::uint32_t size_of_zero_fill = 0U;
+    std::uint32_t characteristics = 0U;
+    std::vector<std::uint32_t> callback_rvas;
+};
+
 // This buffer represents a 32-bit guest address space. It is not executable
 // host memory and must never be cast to a host function pointer.
 struct PeMappedImage {
     std::vector<std::uint8_t> bytes;
     std::vector<PeImportSymbol> imports;
     std::vector<PeExportSymbol> exports;
+    PeTlsDirectoryInfo tls{};
     PeImageInfo info{};
     std::uint32_t guest_base = 0;
     std::uint32_t entry_point = 0;
