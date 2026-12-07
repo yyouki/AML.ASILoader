@@ -1263,12 +1263,30 @@ bool Win32ModuleContext::IsBoundTo(
            thunk_table_ != nullptr && thread_context_ != nullptr;
 }
 
+bool Win32ModuleContext::BindProcessPeb(
+    Win32PebContext* process_peb) noexcept {
+    if (process_peb == nullptr || !process_peb->IsInitialized() ||
+        (!modules_.empty() && process_peb_ != process_peb)) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
+        return false;
+    }
+    process_peb_ = process_peb;
+    return true;
+}
+
 Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     const char* module_name,
     const PeMappedImage& image,
     const X86GuestMemory* guest_memory) noexcept {
     if (thread_context_ == nullptr || guest_memory == nullptr ||
         !IsValidModuleName(module_name)) {
+        return Win32ModuleRegistrationStatus::InvalidArgument;
+    }
+    if (process_peb_ != nullptr &&
+        (!process_peb_->IsInitialized() ||
+         !process_peb_->IsBackedBy(guest_memory))) {
         return Win32ModuleRegistrationStatus::InvalidArgument;
     }
     if (EqualsAsciiCaseInsensitive(module_name, kWin32Kernel32LibraryName)) {
@@ -1297,6 +1315,13 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     if (image_end > 0x100000000ULL ||
         !guest_memory->IsAddressMapped(image.guest_base, image.info.headers_size)) {
         return Win32ModuleRegistrationStatus::InvalidImage;
+    }
+    if (process_peb_ != nullptr) {
+        const std::uint64_t peb_begin = process_peb_->GetPebAddress();
+        const std::uint64_t peb_end = peb_begin + kWin32Peb32MappingSize;
+        if (RangesOverlap(image_begin, image_end, peb_begin, peb_end)) {
+            return Win32ModuleRegistrationStatus::AddressConflict;
+        }
     }
 
     if (modules_.size() >= kWin32MaximumMappedModules) {
@@ -1399,6 +1424,27 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
         return Win32ModuleRegistrationStatus::OutOfMemory;
     }
 
+    if (process_peb_ != nullptr) {
+        const Win32PebLoaderStatus loader_status =
+            process_peb_->RegisterLoaderModule(
+                module_name, image.guest_base, image.info.image_size);
+        if (loader_status != Win32PebLoaderStatus::Success) {
+            modules_.pop_back();
+            switch (loader_status) {
+                case Win32PebLoaderStatus::CapacityExceeded:
+                    return Win32ModuleRegistrationStatus::CapacityExceeded;
+                case Win32PebLoaderStatus::AddressConflict:
+                    return Win32ModuleRegistrationStatus::AddressConflict;
+                case Win32PebLoaderStatus::Success:
+                    break;
+                case Win32PebLoaderStatus::InvalidArgument:
+                case Win32PebLoaderStatus::NotInitialized:
+                case Win32PebLoaderStatus::AccessFailed:
+                    return Win32ModuleRegistrationStatus::LoaderRegistryFailed;
+            }
+            return Win32ModuleRegistrationStatus::LoaderRegistryFailed;
+        }
+    }
     return Win32ModuleRegistrationStatus::Success;
 }
 
@@ -1410,6 +1456,14 @@ bool Win32ModuleContext::UnregisterMappedModule(
             return item.guest_base == module_handle;
         });
     if (module == modules_.end()) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
+    if (process_peb_ != nullptr && process_peb_->IsInitialized() &&
+        process_peb_->UnregisterLoaderModule(module_handle) !=
+            Win32PebLoaderStatus::Success) {
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorInvalidAddress);
         }
@@ -2137,6 +2191,7 @@ const char* Win32ModuleRegistrationStatusName(
         case Win32ModuleRegistrationStatus::AddressConflict: return "module guest address range conflicts with another mapping";
         case Win32ModuleRegistrationStatus::CapacityExceeded: return "mapped module registry capacity exceeded";
         case Win32ModuleRegistrationStatus::OutOfMemory: return "unable to allocate module registry metadata";
+        case Win32ModuleRegistrationStatus::LoaderRegistryFailed: return "unable to update the process PEB loader registry";
     }
     return "unknown module registration status";
 }
