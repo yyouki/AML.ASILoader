@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -28,6 +29,40 @@ std::uint32_t LoadU32(const std::uint8_t* input) {
            (static_cast<std::uint32_t>(input[1]) << 8U) |
            (static_cast<std::uint32_t>(input[2]) << 16U) |
            (static_cast<std::uint32_t>(input[3]) << 24U);
+}
+
+void StoreImageU32(std::vector<std::uint8_t>* bytes,
+                   std::size_t offset,
+                   std::uint32_t value) {
+    for (std::size_t index = 0U; index < sizeof(value); ++index) {
+        (*bytes)[offset + index] = static_cast<std::uint8_t>(
+            (value >> (index * 8U)) & 0xffU);
+    }
+}
+
+aml_asi::PeMappedImage MakeMappableDependencyDll(std::uint32_t guest_base) {
+    aml_asi::PeMappedImage image{};
+    image.bytes.assign(0x4000U, 0U);
+    image.guest_base = guest_base;
+    image.info.machine = 0x014cU;
+    image.info.characteristics = 0x2000U;  // IMAGE_FILE_DLL.
+    image.info.image_size = 0x4000U;
+    image.info.headers_size = 0x400U;
+    image.info.section_table_offset = 0x200U;
+    image.info.section_count = 2U;
+
+    // .text: read/execute at RVA 0x1000.
+    StoreImageU32(&image.bytes, 0x208U, 0x800U);
+    StoreImageU32(&image.bytes, 0x20cU, 0x1000U);
+    StoreImageU32(&image.bytes, 0x210U, 0x800U);
+    StoreImageU32(&image.bytes, 0x224U, 0x60000020U);
+
+    // .data: read/write at RVA 0x2000.
+    StoreImageU32(&image.bytes, 0x230U, 0x400U);
+    StoreImageU32(&image.bytes, 0x234U, 0x2000U);
+    StoreImageU32(&image.bytes, 0x238U, 0x400U);
+    StoreImageU32(&image.bytes, 0x24cU, 0xc0000040U);
+    return image;
 }
 
 bool HandleOrdinalTestExport(const aml_asi::GuestApiCallContext&,
@@ -1329,6 +1364,143 @@ bool TestDependencyPlannerReturnsDependencyFirstOrder() {
     return true;
 }
 
+bool TestDependencyLoaderMapsAndRegistersInDependencyOrder() {
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
+    aml_asi::X86GuestMemory memory;
+
+    aml_asi::PeMappedImage root{};
+    root.guest_base = 0x00400000U;
+    root.info.machine = 0x014cU;
+    root.info.characteristics = 0x2000U;
+    root.info.image_size = 0x1000U;
+    root.info.headers_size = 0x200U;
+    root.bytes.resize(root.info.image_size);
+    aml_asi::PeImportSymbol root_alpha{};
+    root_alpha.library_name = "alpha.dll";
+    root.imports.push_back(root_alpha);
+
+    aml_asi::PeMappedImage alpha = MakeMappableDependencyDll(0x10000000U);
+    aml_asi::PeImportSymbol alpha_beta{};
+    alpha_beta.library_name = "beta.dll";
+    alpha.imports.push_back(alpha_beta);
+    aml_asi::PeMappedImage beta = MakeMappableDependencyDll(0x11000000U);
+    const aml_asi::Win32DependencyImage candidates[] = {
+        {"alpha.dll", &alpha},
+        {"beta.dll", &beta},
+    };
+
+    const aml_asi::Win32DependencyLoadResult result =
+        module_context.MapAndRegisterDependencies(root, candidates, 2U, &memory);
+    CHECK(result.status == aml_asi::Win32DependencyLoadStatus::Success);
+    CHECK(result.plan_status == aml_asi::Win32DependencyPlanStatus::Success);
+    CHECK(result.loaded_module_count == 2U);
+    CHECK(module_context.GetMappedModuleCount() == 2U);
+    CHECK(module_context.GetModuleHandleA("beta.dll") == beta.guest_base);
+    CHECK(module_context.GetModuleHandleA("ALPHA.DLL") == alpha.guest_base);
+    CHECK(memory.GetRegionCount() == 6U);
+
+    // Explicit cleanup follows the required unregister-before-unmap order.
+    CHECK(module_context.UnregisterMappedModule(alpha.guest_base));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(alpha, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.UnregisterMappedModule(beta.guest_base));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(beta, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestDependencyLoaderRollsBackAfterMappingFailure() {
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
+    aml_asi::X86GuestMemory memory;
+
+    aml_asi::PeMappedImage root{};
+    root.guest_base = 0x00400000U;
+    root.info.machine = 0x014cU;
+    root.info.characteristics = 0x2000U;
+    root.info.image_size = 0x1000U;
+    root.info.headers_size = 0x200U;
+    root.bytes.resize(root.info.image_size);
+    aml_asi::PeImportSymbol root_alpha{};
+    root_alpha.library_name = "alpha.dll";
+    root.imports.push_back(root_alpha);
+
+    aml_asi::PeMappedImage alpha = MakeMappableDependencyDll(0x10000000U);
+    aml_asi::PeImportSymbol alpha_beta{};
+    alpha_beta.library_name = "beta.dll";
+    alpha.imports.push_back(alpha_beta);
+    aml_asi::PeMappedImage beta = MakeMappableDependencyDll(0x11000000U);
+    const aml_asi::Win32DependencyImage candidates[] = {
+        {"alpha.dll", &alpha},
+        {"beta.dll", &beta},
+    };
+
+    // An unrelated mapping blocks alpha; beta must be removed during rollback.
+    CHECK(memory.MapZeroed(alpha.guest_base, 0x400U,
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    const aml_asi::Win32DependencyLoadResult result =
+        module_context.MapAndRegisterDependencies(root, candidates, 2U, &memory);
+    CHECK(result.status == aml_asi::Win32DependencyLoadStatus::ImageMappingFailed);
+    CHECK(result.memory_error == aml_asi::GuestMemoryError::Overlap);
+    CHECK(result.loaded_module_count == 1U);
+    CHECK(result.rollback_memory_error == aml_asi::GuestMemoryError::None);
+    CHECK(!result.rollback_registry_error);
+    CHECK(result.failed_candidate_index == 0U);
+    CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(memory.GetRegionCount() == 1U);
+    aml_asi::GuestMemoryRegionInfo remaining{};
+    CHECK(memory.GetRegionInfo(0U, &remaining));
+    CHECK(remaining.base == alpha.guest_base);
+    return true;
+}
+
+bool TestDependencyLoaderRollsBackAfterRegistrationFailure() {
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
+    aml_asi::X86GuestMemory memory;
+
+    aml_asi::PeMappedImage root{};
+    root.guest_base = 0x00400000U;
+    root.info.machine = 0x014cU;
+    root.info.characteristics = 0x2000U;
+    root.info.image_size = 0x1000U;
+    root.info.headers_size = 0x200U;
+    root.bytes.resize(root.info.image_size);
+    aml_asi::PeImportSymbol root_alpha{};
+    root_alpha.library_name = "alpha.dll";
+    root.imports.push_back(root_alpha);
+
+    aml_asi::PeMappedImage alpha = MakeMappableDependencyDll(0x10000000U);
+    aml_asi::PeImportSymbol alpha_beta{};
+    alpha_beta.library_name = "beta.dll";
+    alpha.imports.push_back(alpha_beta);
+    // Export metadata without an export directory is rejected by the registry.
+    alpha.exports.push_back(aml_asi::PeExportSymbol{});
+    aml_asi::PeMappedImage beta = MakeMappableDependencyDll(0x11000000U);
+    const aml_asi::Win32DependencyImage candidates[] = {
+        {"alpha.dll", &alpha},
+        {"beta.dll", &beta},
+    };
+
+    const aml_asi::Win32DependencyLoadResult result =
+        module_context.MapAndRegisterDependencies(root, candidates, 2U, &memory);
+    CHECK(result.status ==
+          aml_asi::Win32DependencyLoadStatus::ModuleRegistrationFailed);
+    CHECK(result.registration_status ==
+          aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
+    CHECK(result.loaded_module_count == 1U);
+    CHECK(result.rollback_memory_error == aml_asi::GuestMemoryError::None);
+    CHECK(!result.rollback_registry_error);
+    CHECK(result.failed_candidate_index == 0U);
+    CHECK(module_context.GetMappedModuleCount() == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() {
     aml_asi::Win32ThreadContext thread_context;
     aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
@@ -1430,10 +1602,13 @@ int main() {
         !TestKernel32ModuleAndProcedureLookup() ||
         !TestModuleRegistryBindsImportsAtomically() ||
         !TestDependencyPlannerReturnsDependencyFirstOrder() ||
+        !TestDependencyLoaderMapsAndRegistersInDependencyOrder() ||
+        !TestDependencyLoaderRollsBackAfterMappingFailure() ||
+        !TestDependencyLoaderRollsBackAfterRegistrationFailure() ||
         !TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (7 cases).\n";
+    std::cout << "All Win32 API tests passed (10 cases).\n";
     return 0;
 }

@@ -71,6 +71,7 @@ For host-side tests:
 - The guest API dispatcher requires explicit host-registered handlers. It does not automatically provide Windows API functions.
 - The guest runtime is an execution contract only. It provides no CPU emulator or instruction decoder.
 - PE32+ / x86-64, delay imports, TLS callbacks, exception/unwind registration, activation contexts, and other advanced loader behaviors are not implemented.
+- The host can map and register a bounded dependency catalog in dependency-first order. The operation rolls back successfully registered dependencies in reverse order if mapping or registration fails; import binding and DLL entry-point execution remain separate caller-controlled steps.
 - A valid PE file is not necessarily a compatible GTA plugin. Game-specific addresses, calling conventions, hooks, DirectX/RenderWare assumptions, and plugin dependencies require separate compatibility work.
 
 No GTA SA game files or third-party ASI binaries are included.
