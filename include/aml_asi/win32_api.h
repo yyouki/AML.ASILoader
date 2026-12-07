@@ -414,6 +414,7 @@ private:
     ThreadRecord* FindThread(Win32ThreadContext* thread) noexcept;
     const ThreadRecord* FindThread(const Win32ThreadContext* thread) const noexcept;
     bool IsAllocated(std::uint32_t index) const noexcept;
+    bool MatchesProcessPebAllocations() const noexcept;
     Win32DynamicTlsStatus SetFailureLastError(
         Win32ThreadContext* thread, std::uint32_t error) noexcept;
     std::array<bool, kWin32DynamicTlsSlotCount> allocated_{};
