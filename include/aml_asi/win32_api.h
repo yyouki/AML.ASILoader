@@ -128,7 +128,8 @@ public:
     std::uint32_t GetModuleHandleA(const char* module_name) noexcept;
 
     // Returns guest thunk addresses for kernel32, or base+RVA for registered
-    // PE exports. Forwarded exports are reported as not found, not executed.
+    // PE exports. Forwarders are resolved only through already-registered
+    // modules (including kernel32 thunks), with cycle and depth protection.
     bool ResolveProcedureAddress(std::uint32_t module_handle,
                                  bool by_ordinal,
                                  std::uint16_t ordinal,

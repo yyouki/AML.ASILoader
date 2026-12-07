@@ -1,9 +1,11 @@
 #include "aml_asi/win32_api.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <set>
 #include <string>
+#include <string_view>
 
 namespace aml_asi {
 namespace {
@@ -52,15 +54,115 @@ bool IsValidModuleName(const char* name) noexcept {
     return false;
 }
 
-bool IsValidExportName(const std::string& name) noexcept {
+bool IsValidExportName(std::string_view name) noexcept {
     if (name.empty() || name.size() > kWin32MaximumExportNameLength) {
         return false;
     }
     for (unsigned char value : name) {
-        if (value == 0U || value < 0x20U || value > 0x7eU) {
+        if (value < 0x20U || value > 0x7eU) {
             return false;
         }
     }
+    return true;
+}
+
+bool EqualsAsciiCaseInsensitive(std::string_view left,
+                                std::string_view right) noexcept {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t index = 0U; index < left.size(); ++index) {
+        const auto fold = [](unsigned char value) noexcept {
+            return (value >= 'A' && value <= 'Z')
+                       ? static_cast<unsigned char>(value - 'A' + 'a')
+                       : value;
+        };
+        if (fold(static_cast<unsigned char>(left[index])) !=
+            fold(static_cast<unsigned char>(right[index]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct ParsedForwarder {
+    std::string_view module_name;
+    std::string_view function_name;
+    std::uint16_t ordinal = 0U;
+    bool by_ordinal = false;
+};
+
+bool IsValidForwarderModuleName(std::string_view name) noexcept {
+    if (name.empty() || name.size() > kWin32MaximumModuleNameLength) {
+        return false;
+    }
+    for (unsigned char value : name) {
+        if (value < 0x21U || value > 0x7eU ||
+            value == '/' || value == '\\' || value == ':') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseForwarder(const std::string& value,
+                    ParsedForwarder* out_forwarder) noexcept {
+    if (out_forwarder == nullptr || value.empty() ||
+        value.size() > kWin32MaximumModuleNameLength +
+                           kWin32MaximumExportNameLength + 5U) {
+        return false;
+    }
+
+    const std::string_view text(value);
+    const std::size_t first_dot = text.find('.');
+    if (first_dot == std::string_view::npos || first_dot == 0U ||
+        first_dot + 1U >= text.size()) {
+        return false;
+    }
+
+    // PE forwarders usually omit ".dll"; accept it when explicitly present.
+    std::size_t module_end = first_dot;
+    std::size_t symbol_begin = first_dot + 1U;
+    const std::size_t second_dot = text.find('.', first_dot + 1U);
+    if (second_dot != std::string_view::npos &&
+        second_dot - first_dot - 1U == 3U &&
+        EqualsAsciiCaseInsensitive(text.substr(first_dot + 1U, 3U), "dll")) {
+        module_end = second_dot;
+        symbol_begin = second_dot + 1U;
+    }
+
+    ParsedForwarder parsed{};
+    parsed.module_name = text.substr(0U, module_end);
+    parsed.function_name = text.substr(symbol_begin);
+    if (!IsValidForwarderModuleName(parsed.module_name) ||
+        parsed.function_name.empty()) {
+        return false;
+    }
+
+    if (parsed.function_name.front() == '#') {
+        if (parsed.function_name.size() == 1U) {
+            return false;
+        }
+        std::uint32_t ordinal_value = 0U;
+        for (std::size_t index = 1U; index < parsed.function_name.size(); ++index) {
+            const unsigned char digit =
+                static_cast<unsigned char>(parsed.function_name[index]);
+            if (digit < '0' || digit > '9') {
+                return false;
+            }
+            ordinal_value = ordinal_value * 10U +
+                            static_cast<std::uint32_t>(digit - '0');
+            if (ordinal_value > 0xffffU) {
+                return false;
+            }
+        }
+        parsed.ordinal = static_cast<std::uint16_t>(ordinal_value);
+        parsed.by_ordinal = true;
+    } else if (!IsValidExportName(parsed.function_name)) {
+        return false;
+    }
+
+    *out_forwarder = parsed;
     return true;
 }
 
@@ -758,7 +860,13 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
                 if (symbol.forwarder.empty() ||
                     symbol.function_rva < forwarder_begin ||
                     symbol.function_rva >= forwarder_end ||
-                    symbol.forwarder.size() > kWin32MaximumExportNameLength) {
+                    symbol.forwarder.size() >
+                        kWin32MaximumModuleNameLength +
+                            kWin32MaximumExportNameLength + 5U) {
+                    return Win32ModuleRegistrationStatus::InvalidImage;
+                }
+                ParsedForwarder parsed_forwarder{};
+                if (!ParseForwarder(symbol.forwarder, &parsed_forwarder)) {
                     return Win32ModuleRegistrationStatus::InvalidImage;
                 }
             } else if (!symbol.forwarder.empty()) {
@@ -855,75 +963,150 @@ bool Win32ModuleContext::ResolveProcedureAddress(
     }
     *out_guest_address = 0U;
 
-    if (thunk_table_ != nullptr && thunk_table_->IsBuilt() &&
-        module_handle == thunk_table_->GetGuestBase()) {
-        const bool resolved = by_ordinal
-            ? thunk_table_->ResolveByOrdinal(
-                  kWin32Kernel32LibraryName, ordinal, out_guest_address)
-            : thunk_table_->ResolveByName(
-                  kWin32Kernel32LibraryName, function_name, out_guest_address);
-        if (!resolved) {
-            *out_guest_address = 0U;
-            if (thread_context_ != nullptr) {
-                thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
-            }
-            return false;
-        }
-        return true;
-    }
+    constexpr std::size_t kMaximumForwarderDepth = 16U;
+    struct ForwarderVisit {
+        std::uint32_t module_handle = 0U;
+        std::uint32_t ordinal = 0U;
+    };
+    std::array<ForwarderVisit, kMaximumForwarderDepth> visited{};
+    std::size_t visited_count = 0U;
 
-    const auto module = std::find_if(
-        modules_.begin(), modules_.end(),
-        [module_handle](const RegisteredModule& item) {
-            return item.guest_base == module_handle;
-        });
-    if (module == modules_.end()) {
+    std::uint32_t current_module_handle = module_handle;
+    bool current_by_ordinal = by_ordinal;
+    std::uint16_t current_ordinal = ordinal;
+    std::string_view current_name =
+        function_name != nullptr ? std::string_view(function_name)
+                                 : std::string_view();
+
+    const auto fail = [this, out_guest_address]() noexcept {
+        *out_guest_address = 0U;
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
         }
         return false;
-    }
+    };
 
-    const PeExportSymbol* resolved_symbol = nullptr;
-    for (const PeExportSymbol& symbol : module->exports) {
-        if (by_ordinal) {
-            if (symbol.ordinal == ordinal) {
-                resolved_symbol = &symbol;
-                break;
+    // Only modules already registered by the host are eligible forwarder targets.
+    const auto find_forwarded_module = [this](std::string_view name) noexcept {
+        if (thunk_table_ != nullptr && thunk_table_->IsBuilt() &&
+            (EqualsAsciiCaseInsensitive(name, kWin32Kernel32LibraryName) ||
+             EqualsAsciiCaseInsensitive(name, "kernel32"))) {
+            return thunk_table_->GetGuestBase();
+        }
+
+        for (const RegisteredModule& module : modules_) {
+            const std::string_view registered_name(module.name);
+            if (EqualsAsciiCaseInsensitive(registered_name, name)) {
+                return module.guest_base;
             }
-        } else {
-            for (const std::string& name : symbol.names) {
-                if (function_name != nullptr && name == function_name) {
-                    resolved_symbol = &symbol;
-                    break;
+
+            // Standard PE forwarders commonly omit the ".dll" suffix.
+            if (name.find('.') == std::string_view::npos &&
+                registered_name.size() == name.size() + 4U &&
+                EqualsAsciiCaseInsensitive(registered_name.substr(0U, name.size()), name) &&
+                EqualsAsciiCaseInsensitive(registered_name.substr(name.size()), ".dll")) {
+                return module.guest_base;
+            }
+        }
+        return 0U;
+    };
+
+    try {
+        for (;;) {
+            // kernel32 is represented by generated guest thunks, never host pointers.
+            if (thunk_table_ != nullptr && thunk_table_->IsBuilt() &&
+                current_module_handle == thunk_table_->GetGuestBase()) {
+                const std::string terminated_name(current_name);
+                const bool resolved = current_by_ordinal
+                    ? thunk_table_->ResolveByOrdinal(
+                          kWin32Kernel32LibraryName, current_ordinal,
+                          out_guest_address)
+                    : thunk_table_->ResolveByName(
+                          kWin32Kernel32LibraryName, terminated_name.c_str(),
+                          out_guest_address);
+                if (!resolved || *out_guest_address == 0U) {
+                    return fail();
+                }
+                return true;
+            }
+
+            const auto module = std::find_if(
+                modules_.begin(), modules_.end(),
+                [current_module_handle](const RegisteredModule& item) {
+                    return item.guest_base == current_module_handle;
+                });
+            if (module == modules_.end()) {
+                return fail();
+            }
+
+            const PeExportSymbol* resolved_symbol = nullptr;
+            for (const PeExportSymbol& symbol : module->exports) {
+                if (current_by_ordinal) {
+                    if (symbol.ordinal == current_ordinal) {
+                        resolved_symbol = &symbol;
+                        break;
+                    }
+                } else {
+                    for (const std::string& name : symbol.names) {
+                        if (std::string_view(name) == current_name) {
+                            resolved_symbol = &symbol;
+                            break;
+                        }
+                    }
+                    if (resolved_symbol != nullptr) {
+                        break;
+                    }
                 }
             }
-            if (resolved_symbol != nullptr) {
-                break;
+
+            if (resolved_symbol == nullptr) {
+                return fail();
             }
-        }
-    }
 
-    if (resolved_symbol == nullptr || resolved_symbol->forwarded) {
-        if (thread_context_ != nullptr) {
-            thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
-        }
-        return false;
-    }
+            if (!resolved_symbol->forwarded) {
+                const std::uint64_t guest_address =
+                    static_cast<std::uint64_t>(module->guest_base) +
+                    resolved_symbol->function_rva;
+                if (guest_address == 0U ||
+                    guest_address > std::numeric_limits<std::uint32_t>::max()) {
+                    return fail();
+                }
+                *out_guest_address = static_cast<std::uint32_t>(guest_address);
+                return true;
+            }
 
-    const std::uint64_t guest_address =
-        static_cast<std::uint64_t>(module->guest_base) +
-        resolved_symbol->function_rva;
-    if (guest_address == 0U ||
-        guest_address > std::numeric_limits<std::uint32_t>::max()) {
-        if (thread_context_ != nullptr) {
-            thread_context_->SetLastError(kWin32ErrorProcedureNotFound);
-        }
-        return false;
-    }
+            // Repeated (module, ordinal) pairs indicate a forwarding cycle.
+            for (std::size_t index = 0U; index < visited_count; ++index) {
+                if (visited[index].module_handle == current_module_handle &&
+                    visited[index].ordinal == resolved_symbol->ordinal) {
+                    return fail();
+                }
+            }
+            if (visited_count >= kMaximumForwarderDepth) {
+                return fail();
+            }
+            visited[visited_count++] =
+                ForwarderVisit{current_module_handle, resolved_symbol->ordinal};
 
-    *out_guest_address = static_cast<std::uint32_t>(guest_address);
-    return true;
+            ParsedForwarder forwarder{};
+            if (!ParseForwarder(resolved_symbol->forwarder, &forwarder)) {
+                return fail();
+            }
+
+            const std::uint32_t forwarded_module =
+                find_forwarded_module(forwarder.module_name);
+            if (forwarded_module == 0U) {
+                return fail();
+            }
+
+            current_module_handle = forwarded_module;
+            current_by_ordinal = forwarder.by_ordinal;
+            current_ordinal = forwarder.ordinal;
+            current_name = forwarder.function_name;
+        }
+    } catch (...) {
+        return fail();
+    }
 }
 
 
