@@ -222,7 +222,9 @@ std::uint32_t Win32PebContext::GetLoaderDataAddress() const noexcept {
 Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
     const char* module_name,
     std::uint32_t image_base,
-    std::uint32_t image_size) noexcept {
+    std::uint32_t image_size,
+    std::uint32_t entry_point,
+    std::uint32_t time_date_stamp) noexcept {
     if (!initialized_ || memory_ == nullptr || module_name == nullptr ||
         image_base == 0U || image_size == 0U) {
         return initialized_ ? Win32PebLoaderStatus::InvalidArgument
@@ -281,6 +283,10 @@ Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
              entry_bytes.data() + kWin32LdrDataTableEntry32DllBaseOffset);
     StoreU32(image_size,
              entry_bytes.data() + kWin32LdrDataTableEntry32SizeOfImageOffset);
+    StoreU32(entry_point,
+             entry_bytes.data() + kWin32LdrDataTableEntry32EntryPointOffset);
+    StoreU32(time_date_stamp,
+             entry_bytes.data() + kWin32LdrDataTableEntry32TimeDateStampOffset);
 
     const std::uint16_t name_length_bytes =
         static_cast<std::uint16_t>(name_length * sizeof(std::uint16_t));
@@ -530,7 +536,24 @@ Win32PebLoaderStatus Win32PebContext::UnregisterLoaderModule(
         }
         return true;
     };
-    if (!unlink(load_state) || !unlink(memory_state)) {
+    if (!unlink(load_state)) {
+        return Win32PebLoaderStatus::AccessFailed;
+    }
+    if (!unlink(memory_state)) {
+        // Restore the first list position so a failed second unlink is retryable.
+        const auto restore_link = [&](const LinkState& state) noexcept {
+            std::uint8_t links[2U * sizeof(std::uint32_t)]{};
+            StoreU32(state.forward, links);
+            StoreU32(state.backward, links + sizeof(std::uint32_t));
+            if (memory_->WriteBytes(state.node, links, sizeof(links)) !=
+                GuestMemoryError::None) {
+                return false;
+            }
+            if (!write_u32(state.backward, state.node)) return false;
+            return write_u32(state.forward + sizeof(std::uint32_t),
+                             state.node);
+        };
+        (void)restore_link(load_state);
         return Win32PebLoaderStatus::AccessFailed;
     }
 
