@@ -1000,6 +1000,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
     auto peb_overlap_module = mapped_module;
     peb_overlap_module.guest_base = kProcessPebAddress + 0x1000U;
+    peb_overlap_module.entry_point = 0U;  // Keep the copied PE entry point inside the test image.
     CHECK(module_context.RegisterMappedModule(
               "peb-overlap.dll", peb_overlap_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::AddressConflict);
