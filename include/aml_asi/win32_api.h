@@ -184,7 +184,9 @@ public:
     Win32PebLoaderStatus RegisterLoaderModule(
         const char* module_name,
         std::uint32_t image_base,
-        std::uint32_t image_size) noexcept;
+        std::uint32_t image_size,
+        std::uint32_t entry_point,
+        std::uint32_t time_date_stamp) noexcept;
     Win32PebLoaderStatus UnregisterLoaderModule(
         std::uint32_t image_base) noexcept;
     Win32PebTlsStatus AllocateTlsIndex(std::uint32_t* out_index) noexcept;
