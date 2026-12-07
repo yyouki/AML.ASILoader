@@ -196,8 +196,9 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
                 result.status = Pe32DllLoadSessionStatus::StaticTlsManagerRequired;
                 return false;
             }
+            std::uint32_t tls_index = 0U;
             result.static_tls_status = static_tls_manager_->RegisterModule(
-                *module->image, nullptr);
+                *module->image, &tls_index);
             if (result.static_tls_status != Win32StaticTlsStatus::Success) {
                 result.status =
                     Pe32DllLoadSessionStatus::StaticTlsRegistrationFailed;
