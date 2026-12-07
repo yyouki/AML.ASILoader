@@ -7,10 +7,56 @@ namespace aml_asi {
 Pe32DllLoadSession::Pe32DllLoadSession(
     X86GuestMemory* memory,
     Win32ModuleContext* module_context,
-    X86ExecutionBackend* backend) noexcept
+    X86ExecutionBackend* backend,
+    Win32StaticTlsManager* static_tls_manager) noexcept
     : memory_(memory),
       module_context_(module_context),
+      static_tls_manager_(static_tls_manager),
       lifecycle_(memory, backend) {}
+
+Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
+    Win32TebContext* teb) noexcept {
+    Pe32DllThreadLifecycleResult result{};
+    if (static_tls_manager_ == nullptr || memory_ == nullptr || teb == nullptr ||
+        !teb->IsBackedBy(memory_)) {
+        result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        return result;
+    }
+    if (HasImageResources() || lifecycle_.GetAttachedModuleCount() != 0U ||
+        initial_thread_registered_) {
+        result.status = Pe32DllThreadLifecycleStatus::ProcessAlreadyAttached;
+        return result;
+    }
+
+    result = lifecycle_.RegisterInitialThread(teb, static_tls_manager_);
+    if (result.status == Pe32DllThreadLifecycleStatus::Success) {
+        initial_teb_ = teb;
+        initial_thread_registered_ = true;
+    }
+    return result;
+}
+
+Pe32DllThreadLifecycleResult Pe32DllLoadSession::AttachThread(
+    Win32TebContext* teb,
+    const DllMainCallOptions& options) noexcept {
+    Pe32DllThreadLifecycleResult result{};
+    if (!initial_thread_registered_ || static_tls_manager_ == nullptr) {
+        result.status = Pe32DllThreadLifecycleStatus::InitialThreadNotRegistered;
+        return result;
+    }
+    return lifecycle_.AttachThread(teb, static_tls_manager_, options);
+}
+
+Pe32DllThreadLifecycleResult Pe32DllLoadSession::DetachThread(
+    Win32TebContext* teb,
+    const DllMainCallOptions& options) noexcept {
+    Pe32DllThreadLifecycleResult result{};
+    if (teb == nullptr || teb == initial_teb_) {
+        result.status = Pe32DllThreadLifecycleStatus::ProcessStillAttached;
+        return result;
+    }
+    return lifecycle_.DetachThread(teb, options);
+}
 
 Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
     const char* root_module_name,
@@ -28,7 +74,7 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
         result.status = Pe32DllLoadSessionStatus::InvalidArgument;
         return result;
     }
-    if (HasResources() || lifecycle_.GetAttachedModuleCount() != 0U) {
+    if (HasImageResources() || lifecycle_.GetAttachedModuleCount() != 0U) {
         result.status = Pe32DllLoadSessionStatus::AlreadyActive;
         result.resources_retained = true;
         result.loaded_dependency_count = GetLoadedDependencyCount();
@@ -59,6 +105,12 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
             return result;
         }
         root_.mapped = true;
+
+        if (static_tls_manager_ != nullptr && !initial_thread_registered_) {
+            result.status = Pe32DllLoadSessionStatus::InitialThreadRequired;
+            CleanupResources(&result);
+            return result;
+        }
 
         result.registration_status = module_context_->RegisterMappedModule(
             root_.name.c_str(), *root_image, memory_);
@@ -131,6 +183,47 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
             }
             module.registered = true;
             ++result.loaded_dependency_count;
+        }
+
+        // Dependencies are loaded before their consumers, so allocate static
+        // TLS indices in dependency-first order and the root last.
+        const auto register_static_tls = [&](ModuleRecord* module) noexcept {
+            if (module == nullptr || module->image == nullptr ||
+                module->image->info.tls_directory.rva == 0U) {
+                return true;
+            }
+            if (static_tls_manager_ == nullptr) {
+                result.status = Pe32DllLoadSessionStatus::StaticTlsManagerRequired;
+                return false;
+            }
+            std::uint32_t tls_index = 0U;
+            result.static_tls_status = static_tls_manager_->RegisterModule(
+                *module->image, &tls_index);
+            if (result.static_tls_status != Win32StaticTlsStatus::Success) {
+                result.status =
+                    Pe32DllLoadSessionStatus::StaticTlsRegistrationFailed;
+                return false;
+            }
+            module->static_tls_registered = true;
+            return true;
+        };
+
+        for (std::size_t index = 0U; index < dependencies_.size(); ++index) {
+            ModuleRecord& module = dependencies_[index];
+            if (!register_static_tls(&module)) {
+                result.failed_candidate_index = module.source_candidate_index;
+                CleanupResources(&result);
+                result.loaded_dependency_count = GetLoadedDependencyCount();
+                return result;
+            }
+        }
+        if (!register_static_tls(&root_)) {
+            result.status = result.status == Pe32DllLoadSessionStatus::StaticTlsManagerRequired
+                ? result.status
+                : Pe32DllLoadSessionStatus::StaticTlsRegistrationFailed;
+            CleanupResources(&result);
+            result.loaded_dependency_count = GetLoadedDependencyCount();
+            return result;
         }
 
         result.import_binding_result =
@@ -208,9 +301,11 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::DetachAndUnload(
     CleanupResources(&result);
     result.loaded_dependency_count = GetLoadedDependencyCount();
     result.resources_retained = HasResources();
-    result.status = result.resources_retained
-                        ? Pe32DllLoadSessionStatus::CleanupFailed
-                        : Pe32DllLoadSessionStatus::Success;
+    result.status = !result.resources_retained
+                        ? Pe32DllLoadSessionStatus::Success
+                        : (result.static_tls_status != Win32StaticTlsStatus::Success
+                               ? Pe32DllLoadSessionStatus::StaticTlsUnregistrationFailed
+                               : Pe32DllLoadSessionStatus::CleanupFailed);
     return result;
 }
 
@@ -221,23 +316,29 @@ bool Pe32DllLoadSession::IsActive() const noexcept {
 std::size_t Pe32DllLoadSession::GetLoadedDependencyCount() const noexcept {
     std::size_t count = 0U;
     for (const ModuleRecord& dependency : dependencies_) {
-        if (dependency.mapped || dependency.registered) {
+        if (dependency.mapped || dependency.registered ||
+            dependency.static_tls_registered) {
             ++count;
         }
     }
     return count;
 }
 
-bool Pe32DllLoadSession::HasResources() const noexcept {
-    if (root_.mapped || root_.registered) {
+bool Pe32DllLoadSession::HasImageResources() const noexcept {
+    if (root_.mapped || root_.registered || root_.static_tls_registered) {
         return true;
     }
     for (const ModuleRecord& dependency : dependencies_) {
-        if (dependency.mapped || dependency.registered) {
+        if (dependency.mapped || dependency.registered ||
+            dependency.static_tls_registered) {
             return true;
         }
     }
     return false;
+}
+
+bool Pe32DllLoadSession::HasResources() const noexcept {
+    return HasImageResources() || initial_thread_registered_;
 }
 
 bool Pe32DllLoadSession::CleanupModule(
@@ -247,7 +348,23 @@ bool Pe32DllLoadSession::CleanupModule(
         return false;
     }
     if (module->image == nullptr) {
-        return !module->mapped && !module->registered;
+        return !module->mapped && !module->registered &&
+               !module->static_tls_registered;
+    }
+
+    // Static TLS indices and all per-thread blocks must be released while the
+    // image's AddressOfIndex slot is still mapped and writable.
+    if (module->static_tls_registered) {
+        if (static_tls_manager_ == nullptr) {
+            result->static_tls_status = Win32StaticTlsStatus::InvalidArgument;
+            return false;
+        }
+        result->static_tls_status =
+            static_tls_manager_->UnregisterModule(module->image->guest_base);
+        if (result->static_tls_status != Win32StaticTlsStatus::Success) {
+            return false;
+        }
+        module->static_tls_registered = false;
     }
 
     if (module->registered) {
@@ -307,6 +424,20 @@ void Pe32DllLoadSession::CleanupResources(
         }
     }
 
+    // The initial process thread is detached only after process notifications
+    // and every module's static TLS index have been released.
+    if (initial_thread_registered_) {
+        result->thread_lifecycle_result =
+            lifecycle_.DetachThread(initial_teb_);
+        if (result->thread_lifecycle_result.status !=
+            Pe32DllThreadLifecycleStatus::Success) {
+            result->resources_retained = true;
+            return;
+        }
+        initial_thread_registered_ = false;
+        initial_teb_ = nullptr;
+    }
+
     if (!HasResources()) {
         ClearState();
     }
@@ -332,6 +463,10 @@ const char* Pe32DllLoadSessionStatusName(
         case Pe32DllLoadSessionStatus::DependencyMappingFailed: return "dependency DLL guest mapping failed";
         case Pe32DllLoadSessionStatus::DependencyRegistrationFailed: return "dependency DLL module registration failed";
         case Pe32DllLoadSessionStatus::ImportBindingFailed: return "DLL image-set import binding failed";
+        case Pe32DllLoadSessionStatus::InitialThreadRequired: return "register the initial guest thread before loading static TLS images";
+        case Pe32DllLoadSessionStatus::StaticTlsManagerRequired: return "a static TLS manager is required by the PE TLS directory";
+        case Pe32DllLoadSessionStatus::StaticTlsRegistrationFailed: return "static TLS module registration failed";
+        case Pe32DllLoadSessionStatus::StaticTlsUnregistrationFailed: return "static TLS module unregistration failed";
         case Pe32DllLoadSessionStatus::AttachFailed: return "DLL process attach failed";
         case Pe32DllLoadSessionStatus::AttachRollbackPending: return "DLL attach rollback is pending";
         case Pe32DllLoadSessionStatus::DetachFailed: return "DLL process detach failed";
