@@ -286,6 +286,7 @@ public:
                                    std::uint32_t value) noexcept;
     std::size_t GetAllocatedIndexCount() const noexcept;
     std::size_t GetThreadCount() const noexcept;
+    bool IsThreadRegistered(const Win32ThreadContext* thread) const noexcept;
 private:
     struct ThreadRecord {
         Win32ThreadContext* context = nullptr;
@@ -547,6 +548,13 @@ private:
     std::vector<Allocation> allocations_;
 };
 
+// Binds the shared process TLS manager to the calling guest thread for
+// one kernel32 API registration. Keep this context alive with its dispatcher.
+struct Win32DynamicTlsApiContext final {
+    Win32DynamicTlsManager* manager = nullptr;
+    Win32ThreadContext* thread_context = nullptr;
+};
+
 enum class Win32ApiRegistrationStatus : std::uint8_t {
     Success = 0,
     InvalidArgument,
@@ -575,6 +583,8 @@ struct Win32ApiRegistrationResult {
 // - GetModuleHandleA() / GetProcAddress() for the registered kernel32 thunk table
 // - VirtualAlloc() / VirtualFree() / VirtualProtect() / VirtualQuery()
 //   on a bounded guest-only memory arena
+// - TlsAlloc() / TlsFree() / TlsGetValue() / TlsSetValue() when an optional
+//   per-thread dynamic-TLS API context is supplied
 //
 // Call with fresh, empty thunk and dispatcher objects before building the
 // thunk table. All context objects must outlive their registered handlers.
@@ -586,7 +596,8 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
     Win32ThreadContext* thread_context,
     Win32ProcessContext* process_context,
     Win32VirtualMemoryContext* virtual_memory_context,
-    Win32ModuleContext* module_context);
+    Win32ModuleContext* module_context,
+    Win32DynamicTlsApiContext* dynamic_tls_api_context = nullptr);
 
 const char* Win32ApiRegistrationStatusName(
     Win32ApiRegistrationStatus status) noexcept;

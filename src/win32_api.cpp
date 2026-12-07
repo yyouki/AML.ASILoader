@@ -309,6 +309,83 @@ bool HandleSetLastError(const GuestApiCallContext& context,
     return true;
 }
 
+bool HandleTlsAlloc(const GuestApiCallContext&,
+                   std::uint32_t* out_return_value,
+                   void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) return false;
+    auto* api = static_cast<Win32DynamicTlsApiContext*>(user_data);
+    if (api->manager == nullptr || api->thread_context == nullptr) return false;
+
+    std::uint32_t index = 0xffffffffU;
+    const Win32DynamicTlsStatus status =
+        api->manager->Allocate(api->thread_context, &index);
+    if (status == Win32DynamicTlsStatus::Success) {
+        *out_return_value = index;
+        return true;
+    }
+    if (status != Win32DynamicTlsStatus::NoAvailableIndices) {
+        api->thread_context->SetLastError(
+            status == Win32DynamicTlsStatus::ThreadNotFound
+                ? kWin32ErrorInvalidParameter : kWin32ErrorNoMoreItems);
+    }
+    *out_return_value = 0xffffffffU;  // TLS_OUT_OF_INDEXES
+    return true;
+}
+
+bool HandleTlsFree(const GuestApiCallContext& context,
+                   std::uint32_t* out_return_value,
+                   void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) return false;
+    auto* api = static_cast<Win32DynamicTlsApiContext*>(user_data);
+    if (api->manager == nullptr || api->thread_context == nullptr) return false;
+    std::uint32_t index = 0U;
+    if (!context.ReadArgumentU32(0U, &index)) return false;
+    const Win32DynamicTlsStatus status =
+        api->manager->Free(api->thread_context, index);
+    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+        api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
+    }
+    *out_return_value = status == Win32DynamicTlsStatus::Success ? 1U : 0U;
+    return true;
+}
+
+bool HandleTlsGetValue(const GuestApiCallContext& context,
+                       std::uint32_t* out_return_value,
+                       void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) return false;
+    auto* api = static_cast<Win32DynamicTlsApiContext*>(user_data);
+    if (api->manager == nullptr || api->thread_context == nullptr) return false;
+    std::uint32_t index = 0U;
+    if (!context.ReadArgumentU32(0U, &index)) return false;
+    std::uint32_t value = 0U;
+    const Win32DynamicTlsStatus status =
+        api->manager->GetValue(api->thread_context, index, &value);
+    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+        api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
+    }
+    *out_return_value = status == Win32DynamicTlsStatus::Success ? value : 0U;
+    return true;
+}
+
+bool HandleTlsSetValue(const GuestApiCallContext& context,
+                       std::uint32_t* out_return_value,
+                       void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) return false;
+    auto* api = static_cast<Win32DynamicTlsApiContext*>(user_data);
+    if (api->manager == nullptr || api->thread_context == nullptr) return false;
+    std::uint32_t index = 0U;
+    std::uint32_t value = 0U;
+    if (!context.ReadArgumentU32(0U, &index) ||
+        !context.ReadArgumentU32(1U, &value)) return false;
+    const Win32DynamicTlsStatus status =
+        api->manager->SetValue(api->thread_context, index, value);
+    if (status == Win32DynamicTlsStatus::ThreadNotFound) {
+        api->thread_context->SetLastError(kWin32ErrorInvalidParameter);
+    }
+    *out_return_value = status == Win32DynamicTlsStatus::Success ? 1U : 0U;
+    return true;
+}
+
 bool HandleLstrlenA(const GuestApiCallContext& context,
                     std::uint32_t* out_return_value,
                     void*) {
@@ -946,6 +1023,11 @@ std::size_t Win32DynamicTlsManager::GetAllocatedIndexCount() const noexcept {
     return static_cast<std::size_t>(std::count(allocated_.begin(),allocated_.end(),true));
 }
 std::size_t Win32DynamicTlsManager::GetThreadCount() const noexcept { return threads_.size(); }
+
+bool Win32DynamicTlsManager::IsThreadRegistered(
+    const Win32ThreadContext* thread) const noexcept {
+    return thread != nullptr && FindThread(thread) != nullptr;
+}
 
 const char* Win32DynamicTlsStatusName(Win32DynamicTlsStatus status) noexcept {
     switch(status) {
@@ -2243,12 +2325,17 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
     Win32ThreadContext* thread_context,
     Win32ProcessContext* process_context,
     Win32VirtualMemoryContext* virtual_memory_context,
-    Win32ModuleContext* module_context) {
+    Win32ModuleContext* module_context,
+    Win32DynamicTlsApiContext* dynamic_tls_api_context) {
     Win32ApiRegistrationResult result{};
     if (thunk_table == nullptr || dispatcher == nullptr ||
         thread_context == nullptr || process_context == nullptr ||
         virtual_memory_context == nullptr || module_context == nullptr ||
-        !module_context->IsBoundTo(thunk_table, thread_context)) {
+        !module_context->IsBoundTo(thunk_table, thread_context) ||
+        (dynamic_tls_api_context != nullptr &&
+         (dynamic_tls_api_context->manager == nullptr ||
+          dynamic_tls_api_context->thread_context != thread_context ||
+          !dynamic_tls_api_context->manager->IsThreadRegistered(thread_context)))) {
         result.status = Win32ApiRegistrationStatus::InvalidArgument;
         return result;
     }
@@ -2259,7 +2346,7 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         return result;
     }
 
-    const ApiDefinition apis[] = {
+    const ApiDefinition base_apis[] = {
         {"GetLastError", kNoArguments, &HandleGetLastError, thread_context},
         {"SetLastError", kOneArgument, &HandleSetLastError, thread_context},
         {"lstrlenA", kOneArgument, &HandleLstrlenA, nullptr},
@@ -2277,8 +2364,23 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         {"GetModuleHandleA", kOneArgument, &HandleGetModuleHandleA, module_context},
         {"GetProcAddress", kTwoArguments, &HandleGetProcAddress, module_context},
     };
+    const ApiDefinition dynamic_tls_apis[] = {
+        {"TlsAlloc", kNoArguments, &HandleTlsAlloc, dynamic_tls_api_context},
+        {"TlsFree", kOneArgument, &HandleTlsFree, dynamic_tls_api_context},
+        {"TlsGetValue", kOneArgument, &HandleTlsGetValue, dynamic_tls_api_context},
+        {"TlsSetValue", kTwoArguments, &HandleTlsSetValue, dynamic_tls_api_context},
+    };
+    const std::size_t base_api_count = sizeof(base_apis) / sizeof(base_apis[0]);
+    const std::size_t dynamic_tls_api_count = sizeof(dynamic_tls_apis) / sizeof(dynamic_tls_apis[0]);
+    const std::size_t api_count = base_api_count +
+        (dynamic_tls_api_context != nullptr ? dynamic_tls_api_count : 0U);
+    const auto get_api = [&](std::size_t index) -> const ApiDefinition& {
+        return index < base_api_count ? base_apis[index]
+                                      : dynamic_tls_apis[index - base_api_count];
+    };
 
-    for (const ApiDefinition& api : apis) {
+    for (std::size_t index = 0U; index < api_count; ++index) {
+        const ApiDefinition& api = get_api(index);
         result.thunk_error = thunk_table->AddByName(
             kWin32Kernel32LibraryName,
             api.function_name,
@@ -2290,7 +2392,8 @@ Win32ApiRegistrationResult RegisterWin32Kernel32BaseApis(
         }
     }
 
-    for (const ApiDefinition& api : apis) {
+    for (std::size_t index = 0U; index < api_count; ++index) {
+        const ApiDefinition& api = get_api(index);
         result.dispatcher_error = dispatcher->AddHandlerByName(
             kWin32Kernel32LibraryName,
             api.function_name,
