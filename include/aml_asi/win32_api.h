@@ -33,6 +33,7 @@ constexpr std::uint32_t kWin32ErrorInvalidParameter = 87U;
 constexpr std::uint32_t kWin32ErrorModuleNotFound = 126U;
 constexpr std::uint32_t kWin32ErrorProcedureNotFound = 127U;
 constexpr std::uint32_t kWin32ErrorInvalidAddress = 487U;
+constexpr std::uint32_t kWin32ErrorNoMoreItems = 259U;
 constexpr std::size_t kWin32MaximumVirtualAllocationSize = 64U * 1024U * 1024U;
 
 // The 32-bit Windows x86 MEMORY_BASIC_INFORMATION layout (seven DWORD fields).
@@ -255,6 +256,51 @@ private:
     std::array<ModuleRecord, kWin32Teb32StaticTlsCapacity> modules_{};
     std::vector<ThreadRecord> threads_;
 };
+
+// Process-scoped Win32 dynamic TLS index allocator.
+// Values are kept in host-owned per-thread records, not in guessed TEB offsets.
+// Register every guest thread before using this manager and unregister it only
+// after that thread has completed all guest TLS API calls. Calls are host-serialized.
+constexpr std::size_t kWin32DynamicTlsSlotCount = 1088U;
+constexpr std::size_t kWin32MaximumDynamicTlsThreads = 64U;
+
+enum class Win32DynamicTlsStatus : std::uint8_t {
+    Success = 0, InvalidArgument, DuplicateThread, ThreadNotFound,
+    CapacityExceeded, NoAvailableIndices, IndexNotAllocated, OutOfMemory,
+    LastErrorUpdateFailed,
+};
+
+class Win32DynamicTlsManager final {
+public:
+    Win32DynamicTlsStatus RegisterThread(Win32ThreadContext* thread) noexcept;
+    Win32DynamicTlsStatus UnregisterThread(Win32ThreadContext* thread) noexcept;
+    Win32DynamicTlsStatus Allocate(Win32ThreadContext* thread,
+                                   std::uint32_t* out_index) noexcept;
+    Win32DynamicTlsStatus Free(Win32ThreadContext* thread,
+                               std::uint32_t index) noexcept;
+    Win32DynamicTlsStatus GetValue(Win32ThreadContext* thread,
+                                   std::uint32_t index,
+                                   std::uint32_t* out_value) noexcept;
+    Win32DynamicTlsStatus SetValue(Win32ThreadContext* thread,
+                                   std::uint32_t index,
+                                   std::uint32_t value) noexcept;
+    std::size_t GetAllocatedIndexCount() const noexcept;
+    std::size_t GetThreadCount() const noexcept;
+private:
+    struct ThreadRecord {
+        Win32ThreadContext* context = nullptr;
+        std::array<std::uint32_t, kWin32DynamicTlsSlotCount> values{};
+    };
+    ThreadRecord* FindThread(Win32ThreadContext* thread) noexcept;
+    const ThreadRecord* FindThread(const Win32ThreadContext* thread) const noexcept;
+    bool IsAllocated(std::uint32_t index) const noexcept;
+    Win32DynamicTlsStatus SetFailureLastError(
+        Win32ThreadContext* thread, std::uint32_t error) noexcept;
+    std::array<bool, kWin32DynamicTlsSlotCount> allocated_{};
+    std::vector<ThreadRecord> threads_;
+};
+
+const char* Win32DynamicTlsStatusName(Win32DynamicTlsStatus status) noexcept;
 
 const char* Win32StaticTlsStatusName(Win32StaticTlsStatus status) noexcept;
 
