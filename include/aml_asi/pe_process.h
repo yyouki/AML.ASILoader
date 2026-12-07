@@ -80,9 +80,12 @@ public:
                        Win32ModuleContext* module_context,
                        X86ExecutionBackend* backend,
                        Win32StaticTlsManager* static_tls_manager = nullptr,
-                       Win32DynamicTlsManager* dynamic_tls_manager = nullptr) noexcept;
+                       Win32DynamicTlsManager* dynamic_tls_manager = nullptr,
+                       Win32PebContext* process_peb = nullptr) noexcept;
 
     // Must be called before LoadAndAttach when either TLS manager is enabled.
+    // When process_peb is supplied, it is bound to the dynamic TLS manager
+    // automatically and the initial TEB must reference that same PEB.
     // The process's first TEB is registered without a DLL_THREAD_ATTACH event.
     Pe32DllThreadLifecycleResult RegisterInitialThread(
         Win32TebContext* teb) noexcept;
@@ -139,6 +142,7 @@ private:
     Win32ModuleContext* module_context_;
     Win32StaticTlsManager* static_tls_manager_;
     Win32DynamicTlsManager* dynamic_tls_manager_;
+    Win32PebContext* process_peb_;
     Win32TebContext* initial_teb_ = nullptr;
     bool initial_thread_registered_ = false;
     bool initial_dynamic_tls_registered_ = false;
