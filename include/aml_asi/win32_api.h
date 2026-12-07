@@ -190,7 +190,8 @@ public:
         std::uint32_t time_date_stamp) noexcept;
     Win32PebLoaderStatus UnregisterLoaderModule(
         std::uint32_t image_base) noexcept;
-    // Updates InInitializationOrderModuleList after a successful process attach/detach.
+    // Adds/removes the module's initialization-order link after process notifications.
+    // Repeated requests for the current state are idempotent.
     Win32PebLoaderStatus SetLoaderModuleInitialized(
         std::uint32_t image_base, bool initialized) noexcept;
     Win32PebTlsStatus AllocateTlsIndex(std::uint32_t* out_index) noexcept;
