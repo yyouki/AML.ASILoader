@@ -276,6 +276,66 @@ bool TestLoadSessionCleansAllImagesWhenImportBindingFails() {
     return true;
 }
 
+bool TestLoadSessionStopsCleanupAtFirstFailedImageAndRetries() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    aml_asi::PeMappedImage dependency = MakeDll(0x10000000U);
+    AddImport(&root, "dependency.dll", "DependencyEntry", 0x2010U);
+    AddNamedExport(&dependency, "DependencyEntry", 3U, 0x1100U);
+
+    const aml_asi::Pe32DllDependencyCandidate candidates[] = {
+        {"dependency.dll", &dependency},
+    };
+    const aml_asi::DllMainCallOptions options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(&memory, &modules, &backend);
+
+    const aml_asi::Pe32DllLoadSessionResult loaded =
+        session.LoadAndAttach("root.dll", &root, candidates, 1U, options);
+    CHECK(loaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+
+    // Change only .data permissions so DllMain can still detach, but root
+    // image unmapping must refuse to delete the modified mapping.
+    aml_asi::GuestMemoryPermissions previous = 0U;
+    CHECK(memory.ProtectRange(
+              root.guest_base + 0x2000U, 0x800U,
+              aml_asi::kGuestMemoryRead, &previous) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(previous ==
+          (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite));
+
+    const aml_asi::Pe32DllLoadSessionResult cleanup_failed =
+        session.DetachAndUnload(0U, options);
+    CHECK(cleanup_failed.status == aml_asi::Pe32DllLoadSessionStatus::CleanupFailed);
+    CHECK(cleanup_failed.cleanup_memory_error ==
+          aml_asi::GuestMemoryError::InvalidImage);
+    CHECK(cleanup_failed.resources_retained);
+    CHECK(session.GetLoadedDependencyCount() == 1U);
+    CHECK(modules.GetMappedModuleCount() == 1U);
+    CHECK(memory.IsAddressMapped(root.guest_base, root.info.headers_size));
+    CHECK(memory.IsAddressMapped(dependency.guest_base,
+                                 dependency.info.headers_size));
+
+    // Restore the expected section permissions; the next cleanup attempt can
+    // now remove the root, followed by its dependency.
+    CHECK(memory.ProtectRange(
+              root.guest_base + 0x2000U, 0x800U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite,
+              &previous) == aml_asi::GuestMemoryError::None);
+    CHECK(previous == aml_asi::kGuestMemoryRead);
+
+    const aml_asi::Pe32DllLoadSessionResult retry =
+        session.DetachAndUnload(0U, options);
+    CHECK(retry.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+    CHECK(!session.IsActive());
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestLoadSessionRetainsAndRetriesAttachRollback() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context;
@@ -329,10 +389,11 @@ int main() {
         TestLoadSessionMapsBindsAttachesAndRetriesDetach() &&
         TestLoadSessionCleansRootWhenDependencyPlanningFails() &&
         TestLoadSessionCleansAllImagesWhenImportBindingFails() &&
+        TestLoadSessionStopsCleanupAtFirstFailedImageAndRetries() &&
         TestLoadSessionRetainsAndRetriesAttachRollback();
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (4 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (5 cases).\n";
     return 0;
 }
