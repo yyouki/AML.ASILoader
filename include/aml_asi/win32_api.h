@@ -98,6 +98,27 @@ constexpr std::size_t kWin32MaximumMappedModuleExports = 65536U;
 constexpr std::size_t kWin32MaximumModuleNameLength = 260U;
 constexpr std::size_t kWin32MaximumExportNameLength = 4096U;
 
+constexpr std::size_t kWin32MaximumDependencyCandidates =
+    kWin32MaximumMappedModules;
+
+enum class Win32DependencyPlanStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    DuplicateModule,
+    MissingModule,
+    CyclicDependency,
+    CapacityExceeded,
+    OutOfMemory,
+};
+
+// A parsed dependency candidate. The planner returns candidate indices in
+// dependency-first order; it does not map, register, bind, or execute images.
+struct Win32DependencyImage {
+    std::string module_name;
+    const PeMappedImage* image = nullptr;
+};
+
+
 // Provides module handles and export addresses for the guest API layer.
 // The kernel32 handle remains the compatibility thunk-table base. PE module
 // handles are their guest image bases and must be registered by the host only
@@ -122,6 +143,16 @@ public:
     // Removes registry metadata only; it does not unmap guest memory.
     bool UnregisterMappedModule(std::uint32_t module_handle) noexcept;
     std::size_t GetMappedModuleCount() const noexcept;
+
+    // Preflights root imports against already-registered modules and a bounded
+    // set of parsed DLL candidates. Returns candidate indices dependency-first.
+    // Missing modules and dependency cycles are rejected; no image is loaded.
+    Win32DependencyPlanStatus BuildDependencyLoadOrder(
+        const PeMappedImage& root_image,
+        const Win32DependencyImage* candidates,
+        std::size_t candidate_count,
+        std::vector<std::size_t>* out_load_order) const noexcept;
+
 
     // Resolves kernel32.dll to its thunk table, or a registered PE DLL to its
     // guest image base. A null name (main executable lookup) is unsupported.
@@ -159,6 +190,9 @@ private:
 
 const char* Win32ModuleRegistrationStatusName(
     Win32ModuleRegistrationStatus status) noexcept;
+
+const char* Win32DependencyPlanStatusName(
+    Win32DependencyPlanStatus status) noexcept;
 
 // A bounded virtual address arena backed only by X86GuestMemory. It never
 // allocates or changes protection on native Android process memory.

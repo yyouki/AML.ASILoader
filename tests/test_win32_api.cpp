@@ -1242,6 +1242,112 @@ bool TestModuleRegistryBindsImportsAtomically() {
     return true;
 }
 
+
+bool TestDependencyPlannerReturnsDependencyFirstOrder() {
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
+    aml_asi::X86GuestMemory memory;
+    CHECK(thunk_table.AddByName(
+              "kernel32.dll", "GetLastError",
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(thunk_table.Build(&memory, 0x71000000U) ==
+          aml_asi::GuestApiThunkError::None);
+
+    aml_asi::PeMappedImage root{};
+    aml_asi::PeImportSymbol root_alpha{};
+    root_alpha.library_name = "ALPHA.DLL";
+    root.imports.push_back(root_alpha);
+    aml_asi::PeImportSymbol root_kernel{};
+    root_kernel.library_name = "KERNEL32.dll";
+    root.imports.push_back(root_kernel);
+
+    aml_asi::PeMappedImage alpha{};
+    aml_asi::PeImportSymbol alpha_beta{};
+    alpha_beta.library_name = "beta.dll";
+    alpha.imports.push_back(alpha_beta);
+
+    aml_asi::PeMappedImage beta{};
+    aml_asi::PeImportSymbol beta_kernel{};
+    beta_kernel.library_name = "kernel32.dll";
+    beta.imports.push_back(beta_kernel);
+
+    const aml_asi::Win32DependencyImage candidates[] = {
+        {"alpha.dll", &alpha},
+        {"Beta.DLL", &beta},
+    };
+    std::vector<std::size_t> order{99U};
+    CHECK(module_context.BuildDependencyLoadOrder(
+              root, candidates, 2U, &order) ==
+          aml_asi::Win32DependencyPlanStatus::Success);
+    CHECK(order.size() == 2U);
+    CHECK(order[0] == 1U);
+    CHECK(order[1] == 0U);
+
+    // A module already registered by the host does not need a catalog entry.
+    CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
+bool TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() {
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
+
+    aml_asi::PeMappedImage root{};
+    aml_asi::PeImportSymbol root_import{};
+    root_import.library_name = "alpha.dll";
+    root.imports.push_back(root_import);
+
+    aml_asi::PeMappedImage alpha{};
+    aml_asi::PeMappedImage beta{};
+    aml_asi::PeImportSymbol alpha_beta{};
+    alpha_beta.library_name = "beta.dll";
+    alpha.imports.push_back(alpha_beta);
+    aml_asi::PeImportSymbol beta_alpha{};
+    beta_alpha.library_name = "alpha.dll";
+    beta.imports.push_back(beta_alpha);
+
+    std::vector<std::size_t> order{77U};
+    const aml_asi::Win32DependencyImage missing_catalog[] = {
+        {"alpha.dll", &alpha},
+    };
+    CHECK(module_context.BuildDependencyLoadOrder(
+              root, missing_catalog, 1U, &order) ==
+          aml_asi::Win32DependencyPlanStatus::MissingModule);
+    CHECK(order.size() == 1U && order[0] == 77U);
+
+    const aml_asi::Win32DependencyImage cycle_catalog[] = {
+        {"alpha.dll", &alpha},
+        {"beta.dll", &beta},
+    };
+    CHECK(module_context.BuildDependencyLoadOrder(
+              root, cycle_catalog, 2U, &order) ==
+          aml_asi::Win32DependencyPlanStatus::CyclicDependency);
+    CHECK(order.size() == 1U && order[0] == 77U);
+
+    const aml_asi::Win32DependencyImage duplicate_catalog[] = {
+        {"alpha.dll", &alpha},
+        {"ALPHA.DLL", &beta},
+    };
+    CHECK(module_context.BuildDependencyLoadOrder(
+              root, duplicate_catalog, 2U, &order) ==
+          aml_asi::Win32DependencyPlanStatus::DuplicateModule);
+    CHECK(order.size() == 1U && order[0] == 77U);
+
+    CHECK(module_context.BuildDependencyLoadOrder(
+              root, cycle_catalog, 257U, &order) ==
+          aml_asi::Win32DependencyPlanStatus::CapacityExceeded);
+    CHECK(module_context.BuildDependencyLoadOrder(
+              root, nullptr, 0U, nullptr) ==
+          aml_asi::Win32DependencyPlanStatus::InvalidArgument);
+    CHECK(std::string(aml_asi::Win32DependencyPlanStatusName(
+              aml_asi::Win32DependencyPlanStatus::CyclicDependency)) ==
+          "cyclic DLL dependency is unsupported");
+    return true;
+}
+
+
 }  // namespace
 
 int main() {
@@ -1249,10 +1355,12 @@ int main() {
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
         !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
         !TestKernel32ModuleAndProcedureLookup() ||
-        !TestModuleRegistryBindsImportsAtomically()) {
+        !TestModuleRegistryBindsImportsAtomically() ||
+        !TestDependencyPlannerReturnsDependencyFirstOrder() ||
+        !TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (5 cases).\n";
+    std::cout << "All Win32 API tests passed (7 cases).\n";
     return 0;
 }
