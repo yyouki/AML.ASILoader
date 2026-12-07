@@ -1,0 +1,112 @@
+#pragma once
+
+#include "aml_asi/win32_api.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace aml_asi {
+
+// Mutable parsed dependency images are required because successful import
+// binding synchronizes the guest IAT back into each host-side image buffer.
+struct Pe32DllDependencyCandidate {
+    std::string module_name;
+    PeMappedImage* image = nullptr;
+};
+
+enum class Pe32DllLoadSessionStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    AlreadyActive,
+    RootMappingFailed,
+    RootRegistrationFailed,
+    DependencyPlanningFailed,
+    DependencyMappingFailed,
+    DependencyRegistrationFailed,
+    ImportBindingFailed,
+    AttachFailed,
+    AttachRollbackPending,
+    DetachFailed,
+    CleanupFailed,
+    OutOfMemory,
+};
+
+struct Pe32DllLoadSessionResult {
+    Pe32DllLoadSessionStatus status =
+        Pe32DllLoadSessionStatus::InvalidArgument;
+    GuestMemoryError memory_error = GuestMemoryError::None;
+    Win32ModuleRegistrationStatus registration_status =
+        Win32ModuleRegistrationStatus::Success;
+    Win32DependencyPlanStatus plan_status =
+        Win32DependencyPlanStatus::Success;
+    Win32MappedImportBindingResult import_binding_result{};
+    Pe32DllLifecycleResult lifecycle_result{};
+    GuestMemoryError cleanup_memory_error = GuestMemoryError::None;
+    bool cleanup_registry_error = false;
+    std::size_t failed_candidate_index = static_cast<std::size_t>(-1);
+    std::size_t loaded_dependency_count = 0U;
+    bool resources_retained = false;
+};
+
+// Owns the guest mappings and module registrations for one loaded DLL set.
+// It maps/registers the root first, loads catalog dependencies in dependency-
+// first order, binds all IATs as one transaction, and then invokes DllMain.
+// Call DetachAndUnload explicitly; this class does not run guest code from its
+// destructor. The caller must keep every supplied PeMappedImage alive and must
+// not independently unmap or unregister images while the session owns them.
+//
+// This coordinator uses X86ExecutionBackend through the existing backend
+// contract. It does not provide an emulator or GTA SA PC API compatibility.
+class Pe32DllLoadSession final {
+public:
+    Pe32DllLoadSession(X86GuestMemory* memory,
+                       Win32ModuleContext* module_context,
+                       X86ExecutionBackend* backend) noexcept;
+
+    Pe32DllLoadSessionResult LoadAndAttach(
+        const char* root_module_name,
+        PeMappedImage* root_image,
+        const Pe32DllDependencyCandidate* candidates,
+        std::size_t candidate_count,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    // Retries any pending detach rollback, then unregisters and unmaps owned
+    // images. If detach or cleanup fails, the remaining ownership is retained
+    // so the caller can invoke this method again.
+    Pe32DllLoadSessionResult DetachAndUnload(
+        std::uint32_t reserved = 0U,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    bool IsActive() const noexcept;
+    std::size_t GetLoadedDependencyCount() const noexcept;
+
+private:
+    struct ModuleRecord {
+        std::string name;
+        PeMappedImage* image = nullptr;
+        bool mapped = false;
+        bool registered = false;
+        std::size_t source_candidate_index = static_cast<std::size_t>(-1);
+    };
+
+    bool HasResources() const noexcept;
+    bool CleanupModule(ModuleRecord* module,
+                       Pe32DllLoadSessionResult* result) noexcept;
+    void CleanupResources(Pe32DllLoadSessionResult* result) noexcept;
+    void ClearState() noexcept;
+
+    X86GuestMemory* memory_;
+    Win32ModuleContext* module_context_;
+    Pe32DllLifecycle lifecycle_;
+    ModuleRecord root_;
+    std::vector<ModuleRecord> dependencies_;
+    std::vector<PeMappedImage*> import_images_;
+    std::vector<const PeMappedImage*> lifecycle_dependencies_;
+};
+
+const char* Pe32DllLoadSessionStatusName(
+    Pe32DllLoadSessionStatus status) noexcept;
+
+}  // namespace aml_asi
