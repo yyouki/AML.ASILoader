@@ -283,6 +283,8 @@ Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
              entry_bytes.data() + kWin32LdrDataTableEntry32DllBaseOffset);
     StoreU32(image_size,
              entry_bytes.data() + kWin32LdrDataTableEntry32SizeOfImageOffset);
+    StoreU32(kWin32LdrDataTableEntry32ImageIsDllFlag,
+             entry_bytes.data() + kWin32LdrDataTableEntry32FlagsOffset);
     StoreU32(entry_point,
              entry_bytes.data() + kWin32LdrDataTableEntry32EntryPointOffset);
     StoreU32(time_date_stamp,
