@@ -94,6 +94,7 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
             ModuleRecord module{};
             module.name = candidates[candidate_index].module_name;
             module.image = candidates[candidate_index].image;
+            module.source_candidate_index = candidate_index;
             dependencies_.push_back(std::move(module));
             lifecycle_dependencies_.push_back(
                 dependencies_.back().image);
@@ -138,10 +139,13 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
         if (result.import_binding_result.status !=
             Win32MappedImportBindingStatus::Success) {
             result.status = Pe32DllLoadSessionStatus::ImportBindingFailed;
-            result.failed_candidate_index =
-                result.import_binding_result.failed_image_index == 0U
-                    ? static_cast<std::size_t>(-1)
-                    : result.import_binding_result.failed_image_index - 1U;
+            const std::size_t failed_image_index =
+                result.import_binding_result.failed_image_index;
+            if (failed_image_index > 0U &&
+                failed_image_index - 1U < dependencies_.size()) {
+                result.failed_candidate_index =
+                    dependencies_[failed_image_index - 1U].source_candidate_index;
+            }
             CleanupResources(&result);
             result.loaded_dependency_count = GetLoadedDependencyCount();
             return result;
