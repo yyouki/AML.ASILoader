@@ -83,10 +83,10 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
     if (memory_ == nullptr || thread_context_ == nullptr ||
         process_id_ == 0U || teb_address_ == 0U ||
         tls_vector_address_ == 0U ||
-        (teb_address_ & (kWin32GuestMemoryPageSize - 1U)) != 0U ||
-        (tls_vector_address_ & (kWin32GuestMemoryPageSize - 1U)) != 0U ||
+        (teb_address_ & (kGuestMemoryPageSize - 1U)) != 0U ||
+        (tls_vector_address_ & (kGuestMemoryPageSize - 1U)) != 0U ||
         !IsValidGuestRange(teb_address_, kWin32Teb32Size) ||
-        !IsValidGuestRange(tls_vector_address_, kWin32GuestMemoryPageSize) ||
+        !IsValidGuestRange(tls_vector_address_, kGuestMemoryPageSize) ||
         !IsStackRangeValid(stack_base_, stack_limit_) ||
         fs_selector_ == 0U || (fs_selector_ & 0x3U) != 0x3U) {
         return Win32TebStatus::InvalidArgument;
@@ -95,7 +95,7 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
     const std::uint64_t teb_begin = teb_address_;
     const std::uint64_t teb_end = teb_begin + kWin32Teb32Size;
     const std::uint64_t tls_begin = tls_vector_address_;
-    const std::uint64_t tls_end = tls_begin + kWin32GuestMemoryPageSize;
+    const std::uint64_t tls_end = tls_begin + kGuestMemoryPageSize;
     const std::uint64_t stack_begin = stack_limit_;
     const std::uint64_t stack_end = stack_base_;
     if (RangesOverlap(teb_begin, teb_end, tls_begin, tls_end) ||
@@ -117,7 +117,7 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
     teb_mapped_ = true;
 
     if (memory_->MapZeroed(tls_vector_address_,
-                           kWin32GuestMemoryPageSize,
+                           kGuestMemoryPageSize,
                            permissions) != GuestMemoryError::None) {
         const GuestMemoryError cleanup =
             memory_->UnmapRegion(teb_address_);
