@@ -354,7 +354,8 @@ bool Win32TebContext::EnsureTlsExpansionSlots(
 
     const std::uint32_t existing = LoadU32(pointer_bytes);
     if (existing != 0U) {
-        if (!memory_->IsMapped(existing, kWin32Teb32TlsExpansionSlotsSize,
+        if ((existing & (kGuestMemoryPageSize - 1U)) != 0U ||
+            !memory_->IsMapped(existing, kWin32Teb32TlsExpansionSlotsSize,
                                kGuestMemoryRead | kGuestMemoryWrite)) {
             return false;
         }
@@ -367,8 +368,21 @@ bool Win32TebContext::EnsureTlsExpansionSlots(
     }
 
     if (tls_expansion_slots_mapped_) {
-        // Do not silently re-point the TEB after its owned page was detached.
-        return false;
+        // Restore the TEB pointer if guest code cleared it, reusing our page.
+        if (tls_expansion_slots_address_ == 0U ||
+            !memory_->IsMapped(tls_expansion_slots_address_,
+                               kWin32Teb32TlsExpansionSlotsSize,
+                               kGuestMemoryRead | kGuestMemoryWrite)) {
+            return false;
+        }
+        StoreU32(tls_expansion_slots_address_, pointer_bytes);
+        if (memory_->WriteBytes(pointer_field, pointer_bytes,
+                                sizeof(pointer_bytes)) !=
+            GuestMemoryError::None) {
+            return false;
+        }
+        *out_address = tls_expansion_slots_address_;
+        return true;
     }
 
     const std::uint64_t stack_begin = stack_limit_;
