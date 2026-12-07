@@ -2151,6 +2151,99 @@ bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
     return true;
 }
 
+bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::GuestApiDispatcher dispatcher;
+    aml_asi::Win32ThreadContext thread_context(0x1234U, 77U);
+    aml_asi::Win32ProcessContext process_context;
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32VirtualMemoryContext virtual_memory_context(&memory,&thread_context);
+    aml_asi::Win32ModuleContext module_context(&thunk_table,&thread_context);
+    aml_asi::Win32DynamicTlsManager tls_manager;
+    CHECK(tls_manager.RegisterThread(&thread_context)==aml_asi::Win32DynamicTlsStatus::Success);
+    aml_asi::Win32DynamicTlsApiContext tls_api{&tls_manager,&thread_context};
+
+    const auto registration=aml_asi::RegisterWin32Kernel32BaseApis(
+        &thunk_table,&dispatcher,&thread_context,&process_context,
+        &virtual_memory_context,&module_context,&tls_api);
+    CHECK(registration.status==aml_asi::Win32ApiRegistrationStatus::Success);
+    CHECK(registration.registered_api_count==20U);
+    CHECK(thunk_table.GetThunkCount()==20U && dispatcher.GetHandlerCount()==20U);
+    const char* names[]={"TlsAlloc","TlsFree","TlsGetValue","TlsSetValue"};
+    const std::uint16_t arg_bytes[]={0U,4U,4U,8U};
+    for(std::size_t i=0U;i<4U;++i){
+        aml_asi::GuestApiThunkInfo info{};
+        CHECK(thunk_table.GetThunkInfo(16U+i,&info));
+        CHECK(std::string(info.function_name)==names[i]);
+        CHECK(info.argument_bytes==arg_bytes[i]);
+        CHECK(info.calling_convention==aml_asi::GuestApiCallingConvention::Stdcall);
+    }
+
+    constexpr std::uint32_t thunk_base=0x71000000U;
+    constexpr std::uint32_t return_address=0x00403000U;
+    constexpr std::uint32_t stack_base=0x72000000U;
+    CHECK(thunk_table.Build(&memory,thunk_base)==aml_asi::GuestApiThunkError::None);
+    CHECK(MapReturnAddress(&memory,return_address));
+    CHECK(memory.MapZeroed(stack_base,0x1000U,
+        aml_asi::kGuestMemoryRead|aml_asi::kGuestMemoryWrite)==aml_asi::GuestMemoryError::None);
+    aml_asi::X86CpuState cpu{};
+    cpu.esp=stack_base;
+    auto invoke=[&](std::size_t thunk_index,const std::uint32_t* args,
+                    std::size_t arg_count,std::uint32_t expected,
+                    std::uint32_t* actual=nullptr){
+        std::uint8_t ret[4U]; StoreU32(return_address,ret);
+        if(memory.WriteBytes(stack_base,ret,sizeof(ret))!=aml_asi::GuestMemoryError::None) return false;
+        for(std::size_t i=0U;i<arg_count;++i){
+            std::uint8_t bytes[4U]; StoreU32(args[i],bytes);
+            if(memory.WriteBytes(stack_base+4U+static_cast<std::uint32_t>(i*4U),bytes,4U)!=aml_asi::GuestMemoryError::None) return false;
+        }
+        aml_asi::GuestApiThunkInfo info{};
+        if(!thunk_table.GetThunkInfo(thunk_index,&info)) return false;
+        cpu.eax=0xdeadbeefU; cpu.esp=stack_base; cpu.eip=info.guest_address+2U;
+        const auto result=dispatcher.DispatchSoftwareInterrupt(
+            aml_asi::kGuestApiTrapVector,cpu.eip,&cpu,&memory,&thunk_table);
+        if(actual!=nullptr) *actual=cpu.eax;
+        return result.status==aml_asi::GuestApiDispatchStatus::Dispatched &&
+            cpu.eax==expected && cpu.esp==stack_base && cpu.eip==info.guest_address+2U;
+    };
+
+    std::uint32_t index=0xffffffffU;
+    CHECK(invoke(16U,nullptr,0U,0U,&index));
+    CHECK(index==0U);
+    const std::uint32_t set_args[]={index,0x12345678U};
+    CHECK(invoke(19U,set_args,2U,1U));
+    CHECK(thread_context.GetLastError()==0x1234U);
+    std::uint32_t get_value=0U;
+    CHECK(invoke(18U,&index,1U,0x12345678U,&get_value));
+    CHECK(get_value==0x12345678U && thread_context.GetLastError()==0U);
+
+    CHECK(thread_context.SetLastError(55U));
+    const std::uint32_t zero_args[]={index,0U};
+    CHECK(invoke(19U,zero_args,2U,1U));
+    CHECK(thread_context.GetLastError()==55U);
+    CHECK(invoke(18U,&index,1U,0U,&get_value));
+    CHECK(get_value==0U && thread_context.GetLastError()==0U);
+
+    CHECK(invoke(17U,&index,1U,1U));
+    CHECK(invoke(18U,&index,1U,0U,&get_value));
+    CHECK(get_value==0U && thread_context.GetLastError()==aml_asi::kWin32ErrorInvalidParameter);
+    CHECK(invoke(19U,zero_args,2U,0U));
+    CHECK(thread_context.GetLastError()==aml_asi::kWin32ErrorInvalidParameter);
+
+    while(tls_manager.GetAllocatedIndexCount()<aml_asi::kWin32DynamicTlsSlotCount){
+        std::uint32_t allocated=0xffffffffU;
+        CHECK(tls_manager.Allocate(&thread_context,&allocated)==aml_asi::Win32DynamicTlsStatus::Success);
+    }
+    CHECK(invoke(16U,nullptr,0U,0xffffffffU,&index));
+    CHECK(index==0xffffffffU && thread_context.GetLastError()==aml_asi::kWin32ErrorNoMoreItems);
+
+    CHECK(thunk_table.Unmap(&memory)==aml_asi::GuestApiThunkError::None);
+    CHECK(memory.UnmapRegion(stack_base)==aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(return_address)==aml_asi::GuestMemoryError::None);
+    CHECK(tls_manager.UnregisterThread(&thread_context)==aml_asi::Win32DynamicTlsStatus::Success);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2170,10 +2263,11 @@ int main() {
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
-        !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated()) {
+        !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() ||
+        !TestKernel32DynamicTlsApisDispatchThroughThunks()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (17 cases).\n";
+    std::cout << "All Win32 API tests passed (18 cases).\n";
     return 0;
 }
