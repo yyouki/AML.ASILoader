@@ -19,6 +19,12 @@ constexpr std::size_t kMaximumExports = 16384;
 constexpr std::size_t kExportDirectorySize = 40;
 constexpr std::size_t kMaximumThunksPerLibrary = 4096;
 constexpr std::size_t kMaximumStringLength = 4096;
+constexpr std::size_t kTlsDirectory32Size = 24U;
+constexpr std::size_t kMaximumTlsCallbacks = 128U;
+constexpr std::uint32_t kMaximumTlsTemplateSize = 64U * 1024U * 1024U;
+constexpr std::uint32_t kSectionMemRead = 0x40000000U;
+constexpr std::uint32_t kSectionMemWrite = 0x80000000U;
+constexpr std::uint32_t kSectionMemExecute = 0x20000000U;
 
 bool HasRange(std::size_t total, std::size_t offset, std::size_t length) noexcept {
     return offset <= total && length <= total - offset;
@@ -338,6 +344,176 @@ PeMapError ReadExports(PeMappedImage* image) {
     return PeMapError::None;
 }
 
+
+bool IsRvaInSectionWithFlags(const PeMappedImage& image,
+                             std::uint32_t rva,
+                             std::size_t size,
+                             std::uint32_t required_flags) noexcept {
+    if (size == 0U || !HasRange(image.bytes.size(), rva, size)) {
+        return false;
+    }
+
+    for (std::uint16_t index = 0U; index < image.info.section_count; ++index) {
+        const std::size_t section_offset =
+            static_cast<std::size_t>(image.info.section_table_offset) +
+            static_cast<std::size_t>(index) * kSectionHeaderSize;
+        if (!HasRange(image.bytes.size(), section_offset, kSectionHeaderSize)) {
+            return false;
+        }
+        const std::uint32_t virtual_size =
+            ReadU32(image.bytes.data(), section_offset + 8U);
+        const std::uint32_t virtual_address =
+            ReadU32(image.bytes.data(), section_offset + 12U);
+        const std::uint32_t raw_size =
+            ReadU32(image.bytes.data(), section_offset + 16U);
+        const std::uint32_t mapped_size = std::max(virtual_size, raw_size);
+        const std::uint32_t characteristics =
+            ReadU32(image.bytes.data(), section_offset + 36U);
+        if ((characteristics & required_flags) != required_flags ||
+            mapped_size == 0U || rva < virtual_address) {
+            continue;
+        }
+
+        const std::uint64_t section_end =
+            static_cast<std::uint64_t>(virtual_address) + mapped_size;
+        const std::uint64_t requested_end =
+            static_cast<std::uint64_t>(rva) + size;
+        if (requested_end <= section_end &&
+            requested_end <= image.bytes.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+PeMapError ReadTlsDirectory(PeMappedImage* image) {
+    if (image == nullptr) {
+        return PeMapError::InvalidArgument;
+    }
+    image->tls = {};
+    const PeDataDirectory directory = image->info.tls_directory;
+    if (directory.rva == 0U && directory.size == 0U) {
+        return PeMapError::None;
+    }
+    if (directory.size < kTlsDirectory32Size ||
+        !HasRange(image->bytes.size(), directory.rva, kTlsDirectory32Size) ||
+        !IsRvaInSectionWithFlags(*image, directory.rva,
+                                 kTlsDirectory32Size, kSectionMemRead)) {
+        return PeMapError::MalformedTlsDirectory;
+    }
+
+    const std::size_t offset = directory.rva;
+    const std::uint32_t raw_start_va = ReadU32(image->bytes.data(), offset);
+    const std::uint32_t raw_end_va = ReadU32(image->bytes.data(), offset + 4U);
+    const std::uint32_t index_va = ReadU32(image->bytes.data(), offset + 8U);
+    const std::uint32_t callbacks_va = ReadU32(image->bytes.data(), offset + 12U);
+    const std::uint32_t zero_fill = ReadU32(image->bytes.data(), offset + 16U);
+    const std::uint32_t characteristics = ReadU32(image->bytes.data(), offset + 20U);
+
+    // IMAGE_TLS_DIRECTORY32 stores VAs, not RVAs. Relocations have already
+    // been applied, so convert each guest VA relative to this mapped image.
+    const auto va_to_rva = [image](std::uint32_t va,
+                                   bool allow_image_end,
+                                   std::uint32_t* out_rva) noexcept {
+        if (out_rva == nullptr || va < image->guest_base) {
+            return false;
+        }
+        const std::uint64_t rva =
+            static_cast<std::uint64_t>(va) - image->guest_base;
+        if (rva > image->bytes.size() ||
+            (!allow_image_end && rva == image->bytes.size())) {
+            return false;
+        }
+        *out_rva = static_cast<std::uint32_t>(rva);
+        return true;
+    };
+
+    PeTlsDirectoryInfo parsed{};
+    if ((raw_start_va == 0U) != (raw_end_va == 0U)) {
+        return PeMapError::InvalidTlsAddress;
+    }
+    if (raw_start_va != 0U) {
+        if (!va_to_rva(raw_start_va, false, &parsed.template_start_rva) ||
+            !va_to_rva(raw_end_va, true, &parsed.template_end_rva) ||
+            parsed.template_end_rva < parsed.template_start_rva) {
+            return PeMapError::InvalidTlsAddress;
+        }
+        const std::uint32_t initialized_size =
+            parsed.template_end_rva - parsed.template_start_rva;
+        if (initialized_size != 0U &&
+            !IsRvaInSectionWithFlags(*image, parsed.template_start_rva,
+                                     initialized_size, kSectionMemRead)) {
+            return PeMapError::InvalidTlsAddress;
+        }
+        if (initialized_size > kMaximumTlsTemplateSize ||
+            zero_fill > kMaximumTlsTemplateSize - initialized_size) {
+            return PeMapError::InvalidTlsAddress;
+        }
+    } else if (zero_fill > kMaximumTlsTemplateSize) {
+        return PeMapError::InvalidTlsAddress;
+    }
+
+    if (index_va != 0U) {
+        if (!va_to_rva(index_va, false, &parsed.index_rva) ||
+            !IsRvaInSectionWithFlags(*image, parsed.index_rva,
+                                     sizeof(std::uint32_t), kSectionMemWrite)) {
+            return PeMapError::InvalidTlsAddress;
+        }
+    }
+
+    if (callbacks_va != 0U) {
+        if (!va_to_rva(callbacks_va, false, &parsed.callbacks_array_rva)) {
+            return PeMapError::InvalidTlsAddress;
+        }
+
+        bool terminated = false;
+        for (std::size_t index = 0U; index <= kMaximumTlsCallbacks; ++index) {
+            const std::uint64_t slot_rva =
+                static_cast<std::uint64_t>(parsed.callbacks_array_rva) +
+                index * sizeof(std::uint32_t);
+            if (slot_rva > std::numeric_limits<std::uint32_t>::max() ||
+                !IsRvaInSectionWithFlags(
+                    *image, static_cast<std::uint32_t>(slot_rva),
+                    sizeof(std::uint32_t), kSectionMemRead)) {
+                return PeMapError::InvalidTlsAddress;
+            }
+
+            const std::uint32_t callback_va =
+                ReadU32(image->bytes.data(), static_cast<std::size_t>(slot_rva));
+            if (callback_va == 0U) {
+                terminated = true;
+                break;
+            }
+
+            std::uint32_t callback_rva = 0U;
+            if (!va_to_rva(callback_va, false, &callback_rva) ||
+                !IsRvaInSectionWithFlags(
+                    *image, callback_rva, 1U, kSectionMemExecute)) {
+                return PeMapError::InvalidTlsAddress;
+            }
+            if (index == kMaximumTlsCallbacks) {
+                return PeMapError::TooManyTlsCallbacks;
+            }
+            parsed.callback_rvas.push_back(callback_rva);
+        }
+        if (!terminated) {
+            return PeMapError::TooManyTlsCallbacks;
+        }
+    }
+
+    // Only the documented alignment nibble is accepted; the remaining bits
+    // are reserved by the PE specification.
+    const std::uint32_t alignment = (characteristics >> 20U) & 0x0fU;
+    if ((characteristics & 0xff0fffffU) != 0U || alignment == 0x0fU) {
+        return PeMapError::MalformedTlsDirectory;
+    }
+
+    parsed.size_of_zero_fill = zero_fill;
+    parsed.characteristics = characteristics;
+    image->tls = std::move(parsed);
+    return PeMapError::None;
+}
+
 }  // namespace
 
 PeMapError MapPe32Image(const std::uint8_t* file_data,
@@ -354,6 +530,7 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
     out_image->bytes.clear();
     out_image->imports.clear();
     out_image->exports.clear();
+    out_image->tls = PeTlsDirectoryInfo{};
     out_image->info = PeImageInfo{};
     out_image->guest_base = 0;
     out_image->entry_point = 0;
@@ -401,10 +578,18 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
         return relocation_error;
     }
 
+    const PeMapError tls_error = ReadTlsDirectory(out_image);
+    if (tls_error != PeMapError::None) {
+        out_image->bytes.clear();
+        out_image->tls = PeTlsDirectoryInfo{};
+        return tls_error;
+    }
+
     const PeMapError export_error = ReadExports(out_image);
     if (export_error != PeMapError::None) {
         out_image->bytes.clear();
         out_image->exports.clear();
+        out_image->tls = PeTlsDirectoryInfo{};
         return export_error;
     }
 
@@ -413,6 +598,7 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
         out_image->bytes.clear();
         out_image->imports.clear();
         out_image->exports.clear();
+        out_image->tls = PeTlsDirectoryInfo{};
         return import_error;
     }
 
@@ -480,6 +666,9 @@ const char* PeMapErrorName(PeMapError error) noexcept {
         case PeMapError::InvalidExportName: return "invalid or unterminated PE export name/forwarder";
         case PeMapError::InvalidExportOrdinal: return "export name refers to an invalid ordinal slot";
         case PeMapError::TooManyExports: return "export table exceeds the safety limit";
+        case PeMapError::MalformedTlsDirectory: return "malformed PE32 TLS directory";
+        case PeMapError::InvalidTlsAddress: return "TLS address is outside the mapped image or required section permissions";
+        case PeMapError::TooManyTlsCallbacks: return "TLS callback array exceeds the safety limit or is unterminated";
     }
     return "unknown PE mapper error";
 }

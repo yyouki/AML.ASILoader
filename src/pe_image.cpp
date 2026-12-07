@@ -20,6 +20,8 @@ constexpr std::size_t kDataDirectoryOffset = 96;
 constexpr std::size_t kExportDirectoryIndex = 0;
 constexpr std::size_t kImportDirectoryIndex = 1;
 constexpr std::size_t kRelocationDirectoryIndex = 5;
+constexpr std::size_t kTlsDirectoryIndex = 9;
+constexpr std::size_t kPe32TlsDirectorySize = 24;
 
 bool HasRange(std::size_t total, std::size_t offset, std::size_t length) noexcept {
     return offset <= total && length <= total - offset;
@@ -133,6 +135,7 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
     PeDataDirectory export_directory{};
     PeDataDirectory import_directory{};
     PeDataDirectory relocation_directory{};
+    PeDataDirectory tls_directory{};
     if (directory_count > kExportDirectoryIndex) {
         const std::size_t offset =
             optional_offset + kDataDirectoryOffset + kExportDirectoryIndex * 8U;
@@ -148,9 +151,19 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
             optional_offset + kDataDirectoryOffset + kRelocationDirectoryIndex * 8U;
         relocation_directory = {ReadU32(data, offset), ReadU32(data, offset + 4)};
     }
+    if (directory_count > kTlsDirectoryIndex) {
+        const std::size_t offset =
+            optional_offset + kDataDirectoryOffset + kTlsDirectoryIndex * 8U;
+        tls_directory = {ReadU32(data, offset), ReadU32(data, offset + 4)};
+        if ((tls_directory.rva != 0U || tls_directory.size != 0U) &&
+            tls_directory.size < kPe32TlsDirectorySize) {
+            return PeParseError::InvalidDataDirectory;
+        }
+    }
     if (!IsValidDirectory(export_directory, image_size) ||
         !IsValidDirectory(import_directory, image_size) ||
-        !IsValidDirectory(relocation_directory, image_size)) {
+        !IsValidDirectory(relocation_directory, image_size) ||
+        !IsValidDirectory(tls_directory, image_size)) {
         return PeParseError::InvalidDataDirectory;
     }
 
@@ -201,6 +214,7 @@ PeParseError ParsePe32X86(const std::uint8_t* data,
     out_info->export_directory = export_directory;
     out_info->import_directory = import_directory;
     out_info->relocation_directory = relocation_directory;
+    out_info->tls_directory = tls_directory;
     return PeParseError::None;
 }
 
@@ -224,7 +238,7 @@ const char* PeParseErrorName(PeParseError error) noexcept {
         case PeParseError::TruncatedSectionTable: return "truncated section table";
         case PeParseError::InvalidSectionRange: return "section range is outside file or image";
         case PeParseError::TruncatedDataDirectories: return "data directory table exceeds optional header";
-        case PeParseError::InvalidDataDirectory: return "invalid export, import, or relocation directory range";
+        case PeParseError::InvalidDataDirectory: return "invalid data directory range or undersized PE32 TLS directory";
     }
     return "unknown PE parse error";
 }
