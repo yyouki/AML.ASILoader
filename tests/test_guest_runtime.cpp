@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1198,7 +1199,7 @@ bool TestDllLifecycleRollsBackCallbacksWhenAttachCallbackFails() {
     CHECK(backend.events[1].reason == 1U);
     CHECK(backend.events[2].address == first_callback);
     CHECK(backend.events[2].reason == 0U);
-    CHECK(!backend.events[2].is_tls_callback == false);
+    CHECK(backend.events[2].is_tls_callback);
 
     CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
           aml_asi::GuestMemoryError::None);
