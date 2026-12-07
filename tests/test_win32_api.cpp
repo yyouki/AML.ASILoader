@@ -1268,6 +1268,24 @@ bool TestDependencyPlannerReturnsDependencyFirstOrder() {
     aml_asi::PeImportSymbol root_kernel{};
     root_kernel.library_name = "KERNEL32.dll";
     root.imports.push_back(root_kernel);
+    aml_asi::PeImportSymbol root_registered{};
+    root_registered.library_name = "registered.dll";
+    root.imports.push_back(root_registered);
+
+    aml_asi::PeMappedImage registered{};
+    registered.guest_base = 0x12000000U;
+    registered.info.machine = 0x014cU;
+    registered.info.characteristics = 0x2000U;
+    registered.info.image_size = 0x2000U;
+    registered.info.headers_size = 0x200U;
+    registered.bytes.resize(registered.info.image_size);
+    CHECK(memory.MapRegion(registered.guest_base, registered.bytes.data(),
+              registered.bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule(
+              "registered.dll", registered, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
 
     aml_asi::PeMappedImage alpha{};
     alpha.guest_base = 0x10000000U;
@@ -1303,7 +1321,10 @@ bool TestDependencyPlannerReturnsDependencyFirstOrder() {
     CHECK(order[0] == 1U);
     CHECK(order[1] == 0U);
 
-    // The built kernel32 thunk table satisfies this dependency without a catalog entry.
+    // Already registered PE modules and built kernel32 thunks need no catalog entries.
+    CHECK(module_context.UnregisterMappedModule(registered.guest_base));
+    CHECK(memory.UnmapRegion(registered.guest_base) ==
+          aml_asi::GuestMemoryError::None);
     CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
     return true;
 }
@@ -1374,6 +1395,22 @@ bool TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() {
     CHECK(module_context.BuildDependencyLoadOrder(
               root, cycle_catalog, 257U, &order) ==
           aml_asi::Win32DependencyPlanStatus::CapacityExceeded);
+
+    aml_asi::PeMappedImage invalid_candidate = alpha;
+    invalid_candidate.info.machine = 0x8664U;  // PE32+ guest is outside this planner.
+    const aml_asi::Win32DependencyImage invalid_catalog[] = {
+        {"invalid.dll", &invalid_candidate},
+    };
+    aml_asi::PeMappedImage invalid_root = root;
+    invalid_root.imports.clear();
+    aml_asi::PeImportSymbol invalid_root_import{};
+    invalid_root_import.library_name = "invalid.dll";
+    invalid_root.imports.push_back(invalid_root_import);
+    CHECK(module_context.BuildDependencyLoadOrder(
+              invalid_root, invalid_catalog, 1U, &order) ==
+          aml_asi::Win32DependencyPlanStatus::InvalidArgument);
+    CHECK(order.size() == 1U && order[0] == 77U);
+
     CHECK(module_context.BuildDependencyLoadOrder(
               root, nullptr, 0U, nullptr) ==
           aml_asi::Win32DependencyPlanStatus::InvalidArgument);
