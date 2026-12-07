@@ -2343,7 +2343,7 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
     CHECK(manager.RegisterThread(&first_context) ==
           aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
     CHECK(manager.RegisterThread(&first_context, &second_teb) ==
-          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+          aml_asi::Win32DynamicTlsStatus::InvalidArgument);
     CHECK(manager.RegisterThread(&first_context, &first_teb) ==
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(manager.RegisterThread(&second_context, &second_teb) ==
