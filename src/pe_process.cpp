@@ -301,9 +301,11 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::DetachAndUnload(
     CleanupResources(&result);
     result.loaded_dependency_count = GetLoadedDependencyCount();
     result.resources_retained = HasResources();
-    result.status = result.resources_retained
-                        ? Pe32DllLoadSessionStatus::CleanupFailed
-                        : Pe32DllLoadSessionStatus::Success;
+    result.status = !result.resources_retained
+                        ? Pe32DllLoadSessionStatus::Success
+                        : (result.static_tls_status != Win32StaticTlsStatus::Success
+                               ? Pe32DllLoadSessionStatus::StaticTlsUnregistrationFailed
+                               : Pe32DllLoadSessionStatus::CleanupFailed);
     return result;
 }
 
@@ -346,7 +348,8 @@ bool Pe32DllLoadSession::CleanupModule(
         return false;
     }
     if (module->image == nullptr) {
-        return !module->mapped && !module->registered;
+        return !module->mapped && !module->registered &&
+               !module->static_tls_registered;
     }
 
     // Static TLS indices and all per-thread blocks must be released while the
