@@ -1421,6 +1421,22 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
         attached_images_.reserve(ordered.size());
 
         DllMainCallOptions attach_options = options;
+        for (const AttachedThread& thread : attached_threads_) {
+            if (!thread.initial_thread) {
+                continue;
+            }
+            X86SegmentRegisterState fs_state{};
+            if (!thread.registered_with_tls_manager ||
+                thread.teb == nullptr ||
+                !thread.teb->GetFsSegmentState(&fs_state)) {
+                result.status = Pe32DllLifecycleStatus::InvalidArgument;
+                result.attached_module_count = attached_images_.size();
+                return result;
+            }
+            // Process notifications execute on the already registered first thread.
+            attach_options.initial_segments.fs = fs_state;
+            break;
+        }
         attach_options.reason = DllMainReason::ProcessAttach;
         attach_options.reserved = 0U;
         result.status = Pe32DllLifecycleStatus::Success;
@@ -1432,16 +1448,16 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
             current.source_index = item.source_index;
 
             TlsCallbackCallOptions tls_options{};
-            tls_options.stack_base = options.stack_base;
-            tls_options.stack_size = options.stack_size;
-            tls_options.return_address = options.return_address;
-            tls_options.instruction_limit = options.instruction_limit;
+            tls_options.stack_base = attach_options.stack_base;
+            tls_options.stack_size = attach_options.stack_size;
+            tls_options.return_address = attach_options.return_address;
+            tls_options.instruction_limit = attach_options.instruction_limit;
             tls_options.reason = TlsCallbackReason::ProcessAttach;
             tls_options.software_interrupt_handler =
-                options.software_interrupt_handler;
+                attach_options.software_interrupt_handler;
             tls_options.software_interrupt_user_data =
-                options.software_interrupt_user_data;
-            tls_options.initial_segments = options.initial_segments;
+                attach_options.software_interrupt_user_data;
+            tls_options.initial_segments = attach_options.initial_segments;
 
             // The PE callback array is invoked in the order it records addresses.
             for (const std::uint32_t callback_rva : image.tls.callback_rvas) {
@@ -1500,7 +1516,7 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
 
         // Roll back any partially initialized current module and all earlier
         // modules in reverse module order. Progress is retained on failure.
-        DllMainCallOptions detach_options = options;
+        DllMainCallOptions detach_options = attach_options;
         detach_options.reason = DllMainReason::ProcessDetach;
         detach_options.reserved = 0U;
         while (!attached_images_.empty()) {
@@ -1541,6 +1557,21 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Detach(
     }
 
     DllMainCallOptions detach_options = options;
+    for (const AttachedThread& thread : attached_threads_) {
+        if (!thread.initial_thread) {
+            continue;
+        }
+        X86SegmentRegisterState fs_state{};
+        if (!thread.registered_with_tls_manager ||
+            thread.teb == nullptr ||
+            !thread.teb->GetFsSegmentState(&fs_state)) {
+            result.status = Pe32DllLifecycleStatus::InvalidArgument;
+            result.attached_module_count = attached_images_.size();
+            return result;
+        }
+        detach_options.initial_segments.fs = fs_state;
+        break;
+    }
     detach_options.reason = DllMainReason::ProcessDetach;
     detach_options.reserved = reserved;
 
@@ -1571,6 +1602,14 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::RegisterInitialThread(
     if (memory_ == nullptr || teb == nullptr || tls_manager == nullptr ||
         !teb->IsBackedBy(memory_)) {
         result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        return result;
+    }
+    if (!attached_images_.empty()) {
+        result.status = Pe32DllThreadLifecycleStatus::ProcessAlreadyAttached;
+        return result;
+    }
+    if (!attached_threads_.empty()) {
+        result.status = Pe32DllThreadLifecycleStatus::DuplicateThread;
         return result;
     }
     for (const AttachedThread& thread : attached_threads_) {
@@ -1616,6 +1655,20 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
     }
     if (attached_images_.empty()) {
         result.status = Pe32DllThreadLifecycleStatus::ProcessNotAttached;
+        return result;
+    }
+    const auto initial_thread = std::find_if(
+        attached_threads_.begin(), attached_threads_.end(),
+        [](const AttachedThread& thread) { return thread.initial_thread; });
+    if (initial_thread == attached_threads_.end() ||
+        !initial_thread->registered_with_tls_manager) {
+        result.status =
+            Pe32DllThreadLifecycleStatus::InitialThreadNotRegistered;
+        return result;
+    }
+    if (initial_thread->tls_manager != tls_manager) {
+        result.status =
+            Pe32DllThreadLifecycleStatus::StaticTlsManagerMismatch;
         return result;
     }
     for (const AttachedThread& existing : attached_threads_) {
@@ -1937,7 +1990,10 @@ const char* Pe32DllThreadLifecycleStatusName(
         case Pe32DllThreadLifecycleStatus::Success: return "success";
         case Pe32DllThreadLifecycleStatus::InvalidArgument: return "invalid thread lifecycle argument";
         case Pe32DllThreadLifecycleStatus::ProcessNotAttached: return "process DLL lifecycle is not attached";
+        case Pe32DllThreadLifecycleStatus::ProcessAlreadyAttached: return "initial thread must be registered before process attach";
         case Pe32DllThreadLifecycleStatus::ProcessStillAttached: return "process must detach before unregistering its initial thread";
+        case Pe32DllThreadLifecycleStatus::InitialThreadNotRegistered: return "initial process thread is not registered";
+        case Pe32DllThreadLifecycleStatus::StaticTlsManagerMismatch: return "all guest threads must share one static TLS manager";
         case Pe32DllThreadLifecycleStatus::DuplicateThread: return "guest thread is already registered";
         case Pe32DllThreadLifecycleStatus::ThreadNotFound: return "guest thread is not registered";
         case Pe32DllThreadLifecycleStatus::StaticTlsRegistrationFailed: return "unable to register thread static TLS";
