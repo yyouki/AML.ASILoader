@@ -14,8 +14,6 @@ constexpr std::size_t kMinimumStackSize = 4096U;
 constexpr std::size_t kMaximumStackSize = 16U * 1024U * 1024U;
 constexpr std::size_t kDllMainFrameSize = 16U;
 constexpr std::uint32_t kInitialEflags = 0x00000202U;
-constexpr std::uint32_t kDllProcessDetach = 0U;
-constexpr std::uint32_t kDllProcessAttach = 1U;
 constexpr GuestMemoryPermissions kKnownPermissions =
     kGuestMemoryRead | kGuestMemoryWrite | kGuestMemoryExecute;
 
@@ -1651,6 +1649,7 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
     if (!teb->GetFsSegmentState(&fs_state)) {
         result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
     } else {
+        result.status = Pe32DllThreadLifecycleStatus::Success;
         try {
             for (std::size_t index = 0U; index < attached_images_.size(); ++index) {
                 const AttachedImage& module = attached_images_[index];
@@ -1688,14 +1687,7 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
                     }
                     ++progress.tls_callbacks_attached;
                 }
-                if (result.status != Pe32DllThreadLifecycleStatus::InvalidArgument &&
-                    result.status != Pe32DllThreadLifecycleStatus::Success &&
-                    result.status !=
-                        Pe32DllThreadLifecycleStatus::TlsCallbackAttachFailed) {
-                    break;
-                }
-                if (result.status ==
-                    Pe32DllThreadLifecycleStatus::TlsCallbackAttachFailed) {
+                if (result.status != Pe32DllThreadLifecycleStatus::Success) {
                     break;
                 }
 
@@ -1730,10 +1722,7 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
         }
     }
 
-    if (result.status == Pe32DllThreadLifecycleStatus::InvalidArgument ||
-        result.status == Pe32DllThreadLifecycleStatus::TlsCallbackAttachFailed ||
-        result.status == Pe32DllThreadLifecycleStatus::DllMainAttachFailed ||
-        result.status == Pe32DllThreadLifecycleStatus::OutOfMemory) {
+    if (result.status != Pe32DllThreadLifecycleStatus::Success) {
         const Pe32DllThreadLifecycleStatus attach_failure = result.status;
         Pe32DllThreadLifecycleResult rollback{};
         if (DetachThreadRecord(&thread, options, &rollback, true)) {
