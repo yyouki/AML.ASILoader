@@ -969,8 +969,15 @@ bool Win32DynamicTlsManager::IsAllocated(std::uint32_t index) const noexcept {
     return index != 0U && index < allocated_.size() && allocated_[index];
 }
 
-bool Win32DynamicTlsManager::MatchesProcessPebAllocations() const noexcept {
+bool Win32DynamicTlsManager::MatchesProcessPebState() const noexcept {
     if (peb_ == nullptr) return true;
+
+    // The guest may modify TEB.ProcessEnvironmentBlock after registration.
+    // Reject TLS operations while any registered thread has a stale binding.
+    for (const ThreadRecord& record : threads_) {
+        if (!peb_->OwnsTeb(record.teb)) return false;
+    }
+
     for (std::uint32_t index = 0U;
          index < kWin32DynamicTlsSlotCount; ++index) {
         bool peb_allocated = false;
@@ -1044,7 +1051,7 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Allocate(
     ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
 
-    if (!MatchesProcessPebAllocations()) {
+    if (!MatchesProcessPebState()) {
         return Win32DynamicTlsStatus::PebAccessFailed;
     }
 
@@ -1102,18 +1109,11 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
     Win32ThreadContext* thread, std::uint32_t index) noexcept {
     if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
     if (FindThread(thread) == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (!MatchesProcessPebState()) return Win32DynamicTlsStatus::PebAccessFailed;
     if (!IsAllocated(index)) {
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
-    }
-    if (peb_ != nullptr) {
-        bool peb_allocated = false;
-        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
-                Win32PebTlsStatus::Success ||
-            !peb_allocated) {
-            return Win32DynamicTlsStatus::PebAccessFailed;
-        }
     }
 
     // Snapshot every thread's current value before changing any TEB slot.
@@ -1180,18 +1180,11 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::GetValue(
         return Win32DynamicTlsStatus::InvalidArgument;
     ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (!MatchesProcessPebState()) return Win32DynamicTlsStatus::PebAccessFailed;
     if (!IsAllocated(index)) {
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
-    }
-    if (peb_ != nullptr) {
-        bool peb_allocated = false;
-        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
-                Win32PebTlsStatus::Success ||
-            !peb_allocated) {
-            return Win32DynamicTlsStatus::PebAccessFailed;
-        }
     }
 
     std::uint32_t value = 0U;
@@ -1213,18 +1206,11 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::SetValue(
     if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
     ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (!MatchesProcessPebState()) return Win32DynamicTlsStatus::PebAccessFailed;
     if (!IsAllocated(index)) {
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
-    }
-    if (peb_ != nullptr) {
-        bool peb_allocated = false;
-        if (peb_->IsTlsIndexAllocated(index, &peb_allocated) !=
-                Win32PebTlsStatus::Success ||
-            !peb_allocated) {
-            return Win32DynamicTlsStatus::PebAccessFailed;
-        }
     }
     if (record->teb != nullptr &&
         !record->teb->SetDynamicTlsValue(index, value)) {

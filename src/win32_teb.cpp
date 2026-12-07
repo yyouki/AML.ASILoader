@@ -177,7 +177,7 @@ bool Win32PebContext::IsBackedBy(
 
 bool Win32PebContext::OwnsTeb(const Win32TebContext* teb) const noexcept {
     return initialized_ && teb != nullptr && teb->IsBackedBy(memory_) &&
-           teb->GetPebAddress() == peb_address_;
+           teb->ReferencesPeb(peb_address_);
 }
 
 std::uint32_t Win32PebContext::GetPebAddress() const noexcept {
@@ -537,6 +537,19 @@ std::uint32_t Win32TebContext::GetTebAddress() const noexcept {
 
 std::uint32_t Win32TebContext::GetPebAddress() const noexcept {
     return peb_address_;
+}
+
+bool Win32TebContext::ReferencesPeb(
+    std::uint32_t peb_address) const noexcept {
+    if (!initialized_ || memory_ == nullptr || peb_address == 0U ||
+        peb_address_ != peb_address) {
+        return false;
+    }
+
+    std::uint8_t bytes[sizeof(std::uint32_t)]{};
+    return memory_->ReadBytes(teb_address_ + kWin32Teb32PebOffset,
+                              bytes, sizeof(bytes)) == GuestMemoryError::None &&
+           LoadU32(bytes) == peb_address;
 }
 
 Win32ThreadContext* Win32TebContext::GetThreadContext() const noexcept {
