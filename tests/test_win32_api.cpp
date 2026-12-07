@@ -1741,6 +1741,159 @@ bool TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() {
     return true;
 }
 
+bool TestWin32TebInitializesGuestLayoutTlsAndFsState() {
+    aml_asi::X86GuestMemory memory;
+    CHECK(memory.MapZeroed(0x71000000U, 0x10000U,
+                           aml_asi::kGuestMemoryRead |
+                               aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapZeroed(0x7ffdc000U, 0x1000U,
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapZeroed(0x6ff00000U, 0x1000U,
+                           aml_asi::kGuestMemoryRead |
+                               aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+
+    aml_asi::Win32ThreadContext thread_context(0x11223344U, 0x55667788U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 0x12345678U,
+        0x7ffde000U, 0x7ffdd000U,
+        0x71010000U, 0x71000000U, 0x7ffdc000U);
+
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(teb.IsInitialized());
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::AlreadyInitialized);
+
+    const auto read_u32 = [&](std::uint32_t address,
+                              std::uint32_t* out_value) {
+        std::uint8_t bytes[4U]{};
+        if (out_value == nullptr ||
+            memory.ReadBytes(address, bytes, sizeof(bytes)) !=
+                aml_asi::GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+
+    std::uint32_t value = 0U;
+    CHECK(read_u32(0x7ffde000U + 0x00U, &value) && value == 0xffffffffU);
+    CHECK(read_u32(0x7ffde000U + 0x04U, &value) && value == 0x71010000U);
+    CHECK(read_u32(0x7ffde000U + 0x08U, &value) && value == 0x71000000U);
+    CHECK(read_u32(0x7ffde000U + aml_asi::kWin32Teb32SelfOffset, &value) &&
+          value == 0x7ffde000U);
+    CHECK(read_u32(
+        0x7ffde000U + aml_asi::kWin32Teb32ClientProcessIdOffset, &value) &&
+          value == 0x12345678U);
+    CHECK(read_u32(
+        0x7ffde000U + aml_asi::kWin32Teb32ClientThreadIdOffset, &value) &&
+          value == 0x55667788U);
+    CHECK(read_u32(0x7ffde000U + aml_asi::kWin32Teb32TlsVectorOffset, &value) &&
+          value == 0x7ffdd000U);
+    CHECK(read_u32(0x7ffde000U + aml_asi::kWin32Teb32PebOffset, &value) &&
+          value == 0x7ffdc000U);
+    CHECK(read_u32(0x7ffde000U + aml_asi::kWin32Teb32LastErrorOffset, &value) &&
+          value == 0x11223344U);
+
+    std::uint32_t tls_block = 0xffffffffU;
+    CHECK(teb.GetStaticTlsBlock(0U, &tls_block) && tls_block == 0U);
+    CHECK(teb.SetStaticTlsBlock(3U, 0x6ff00000U));
+    CHECK(teb.GetStaticTlsBlock(3U, &tls_block) &&
+          tls_block == 0x6ff00000U);
+    CHECK(!teb.SetStaticTlsBlock(
+        aml_asi::kWin32Teb32StaticTlsCapacity, 0x6ff00000U));
+    CHECK(!teb.SetStaticTlsBlock(0U, 0x6fe00000U));
+
+    // Guest code may update FS:[0x34] directly; GetLastError must observe it.
+    const std::uint8_t guest_error[4U] = {0xddU, 0xccU, 0xbbU, 0xaaU};
+    CHECK(memory.WriteBytes(
+              0x7ffde000U + aml_asi::kWin32Teb32LastErrorOffset,
+              guest_error, sizeof(guest_error)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(thread_context.GetLastError() == 0xaabbccddU);
+
+    CHECK(thread_context.SetLastError(0xdeadbeefU));
+    CHECK(read_u32(
+        0x7ffde000U + aml_asi::kWin32Teb32LastErrorOffset, &value) &&
+          value == 0xdeadbeefU);
+
+    aml_asi::X86SegmentRegisterState fs{};
+    CHECK(teb.GetFsSegmentState(&fs));
+    CHECK(fs.selector == aml_asi::kWin32Teb32DefaultFsSelector);
+    CHECK(fs.attributes == 0x04f3U);
+    CHECK(fs.base == 0x7ffde000U);
+    CHECK(fs.limit == aml_asi::kWin32Teb32Size - 1U);
+
+    aml_asi::DllMainCallOptions options{};
+    options.initial_segments.cs.selector = 0x1bU;
+    CHECK(teb.ApplyToDllMainOptions(&options));
+    CHECK(options.initial_segments.fs.selector == fs.selector);
+    CHECK(options.initial_segments.fs.base == fs.base);
+    CHECK(options.initial_segments.fs.limit == fs.limit);
+    CHECK(options.initial_segments.cs.selector == 0x1bU);
+    CHECK(!teb.ApplyToDllMainOptions(nullptr));
+
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(!teb.IsInitialized());
+    CHECK(thread_context.GetLastError() == 0xdeadbeefU);
+    CHECK(!memory.IsAddressMapped(0x7ffde000U, aml_asi::kWin32Teb32Size));
+    CHECK(!memory.IsAddressMapped(
+        0x7ffdd000U, aml_asi::kWin32GuestMemoryPageSize));
+    CHECK(memory.IsAddressMapped(0x71000000U, 0x10000U));
+    CHECK(memory.IsAddressMapped(0x7ffdc000U, 0x1000U));
+    CHECK(memory.IsAddressMapped(0x6ff00000U, 0x1000U));
+
+    CHECK(memory.UnmapRegion(0x6ff00000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(0x7ffdc000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(0x71000000U) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+bool TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context(7U, 9U);
+
+    aml_asi::Win32TebContext invalid_overlap(
+        &memory, &thread_context, 3U,
+        0x7ffde000U, 0x7ffde000U,
+        0x71010000U, 0x71000000U);
+    CHECK(invalid_overlap.Initialize() ==
+          aml_asi::Win32TebStatus::InvalidArgument);
+    CHECK(memory.GetRegionCount() == 0U);
+
+    CHECK(memory.MapZeroed(0x71000000U, 0x10000U,
+                           aml_asi::kGuestMemoryRead |
+                               aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+
+    aml_asi::Win32TebContext first(
+        &memory, &thread_context, 3U,
+        0x7ffde000U, 0x7ffdd000U,
+        0x71010000U, 0x71000000U);
+    CHECK(first.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 3U);
+
+    // A thread context can be bound to only one guest TEB at a time.
+    aml_asi::Win32TebContext second(
+        &memory, &thread_context, 3U,
+        0x7ffdc000U, 0x7ffdb000U,
+        0x71010000U, 0x71000000U);
+    CHECK(second.Initialize() == aml_asi::Win32TebStatus::ThreadBindingFailed);
+    CHECK(!second.IsInitialized());
+    CHECK(memory.GetRegionCount() == 3U);
+    CHECK(first.IsInitialized());
+    CHECK(first.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.UnmapRegion(0x71000000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+
 
 }  // namespace
 
@@ -1756,10 +1909,12 @@ int main() {
         !TestDependencyLoaderMapsAndRegistersInDependencyOrder() ||
         !TestDependencyLoaderRollsBackAfterMappingFailure() ||
         !TestDependencyLoaderRollsBackAfterRegistrationFailure() ||
-        !TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs()) {
+        !TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() ||
+        !TestWin32TebInitializesGuestLayoutTlsAndFsState() ||
+        !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (12 cases).\n";
+    std::cout << "All Win32 API tests passed (14 cases).\n";
     return 0;
 }
