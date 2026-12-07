@@ -49,6 +49,27 @@ struct Win32MemoryBasicInformation final {
 static_assert(sizeof(Win32MemoryBasicInformation) == 28U,
               "Win32 x86 MEMORY_BASIC_INFORMATION must be 28 bytes");
 
+// Bounded PE32 PEB layout used by the process-wide dynamic TLS compatibility layer.
+// These fields are internal/version-sensitive Windows details, not a stable ABI.
+constexpr std::uint32_t kWin32Peb32Size = 0x480U;
+constexpr std::uint32_t kWin32Peb32BeingDebuggedOffset = 0x02U;
+constexpr std::uint32_t kWin32Peb32ImageBaseAddressOffset = 0x08U;
+constexpr std::uint32_t kWin32Peb32TlsExpansionCounterOffset = 0x3cU;
+constexpr std::uint32_t kWin32Peb32TlsBitmapOffset = 0x40U;
+constexpr std::uint32_t kWin32Peb32TlsBitmapBitsOffset = 0x44U;
+constexpr std::uint32_t kWin32Peb32TlsExpansionBitmapOffset = 0x150U;
+constexpr std::uint32_t kWin32Peb32TlsExpansionBitmapBitsOffset = 0x154U;
+constexpr std::size_t kWin32Peb32TlsBitmapCount = 64U;
+constexpr std::size_t kWin32Peb32TlsExpansionBitmapCount = 1024U;
+constexpr std::uint32_t kWin32Peb32BitmapDescriptorPageOffset = 0x1000U;
+constexpr std::uint32_t kWin32Peb32MappingSize = 0x2000U;
+static_assert(kWin32Peb32TlsBitmapBitsOffset + 2U * sizeof(std::uint32_t) <=
+              kWin32Peb32Size, "PEB32 inline TLS bitmap must fit in PEB");
+static_assert(kWin32Peb32TlsExpansionBitmapBitsOffset +
+                  (kWin32Peb32TlsExpansionBitmapCount / 32U) *
+                      sizeof(std::uint32_t) <= kWin32Peb32Size,
+              "PEB32 expansion bitmap must fit in PEB");
+
 // Process-scoped identity and monotonic time source for the guest environment.
 // The tick counter begins when this context is constructed, not at Android boot.
 class Win32ProcessContext final {
@@ -68,6 +89,53 @@ private:
 };
 
 // Each emulated guest thread owns its own Win32 last-error value and thread ID.
+class Win32TebContext;
+
+// Owns a bounded PE32 PEB mapping and its two RTL_BITMAP descriptors.
+// The bitmap backing words live in the PEB itself; descriptors live in the
+// adjacent metadata page owned by this context.
+enum class Win32PebStatus : std::uint8_t {
+    Success = 0, InvalidArgument, AlreadyInitialized, NotInitialized,
+    MappingFailed, InitializationWriteFailed, UnmapFailed,
+};
+
+enum class Win32PebTlsStatus : std::uint8_t {
+    Success = 0, NoAvailableIndices, IndexNotAllocated, InvalidArgument,
+    AccessFailed,
+};
+
+class Win32PebContext final {
+public:
+    Win32PebContext(X86GuestMemory* memory, std::uint32_t peb_address,
+                    std::uint32_t image_base = 0U,
+                    bool debugger_present = false) noexcept;
+    ~Win32PebContext();
+    Win32PebContext(const Win32PebContext&) = delete;
+    Win32PebContext& operator=(const Win32PebContext&) = delete;
+
+    Win32PebStatus Initialize() noexcept;
+    Win32PebStatus Destroy() noexcept;
+    bool IsInitialized() const noexcept;
+    bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
+    bool OwnsTeb(const Win32TebContext* teb) const noexcept;
+    std::uint32_t GetPebAddress() const noexcept;
+    Win32PebTlsStatus AllocateTlsIndex(std::uint32_t* out_index) noexcept;
+    Win32PebTlsStatus FreeTlsIndex(std::uint32_t index) noexcept;
+    Win32PebTlsStatus IsTlsIndexAllocated(std::uint32_t index,
+                                         bool* out_allocated) const noexcept;
+
+private:
+    bool ReadTlsBit(std::uint32_t index, bool* out_allocated) const noexcept;
+    bool WriteTlsBit(std::uint32_t index, bool allocated) noexcept;
+
+    X86GuestMemory* memory_;
+    std::uint32_t peb_address_;
+    std::uint32_t image_base_;
+    bool debugger_present_;
+    bool mapped_ = false;
+    bool initialized_ = false;
+};
+
 class Win32ThreadContext final {
 public:
     explicit Win32ThreadContext(std::uint32_t initial_last_error = 0U,
@@ -164,6 +232,7 @@ public:
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
 
     std::uint32_t GetTebAddress() const noexcept;
+    std::uint32_t GetPebAddress() const noexcept;
     // Returns the host-owned context bound to this initialized guest thread.
     Win32ThreadContext* GetThreadContext() const noexcept;
     std::uint32_t GetStaticTlsVectorAddress() const noexcept;
@@ -181,6 +250,8 @@ public:
     bool SetDynamicTlsValue(std::size_t index,
                             std::uint32_t value) noexcept;
     bool ClearDynamicTlsValues() noexcept;
+    // Ensures the slot is addressable and zero before TlsAlloc succeeds.
+    bool PrepareDynamicTlsSlot(std::size_t index) noexcept;
 
 private:
     X86GuestMemory* memory_;
@@ -300,11 +371,17 @@ constexpr std::size_t kWin32MaximumDynamicTlsThreads = 64U;
 enum class Win32DynamicTlsStatus : std::uint8_t {
     Success = 0, InvalidArgument, DuplicateThread, ThreadNotFound,
     CapacityExceeded, NoAvailableIndices, IndexNotAllocated, OutOfMemory,
-    LastErrorUpdateFailed, TebAccessFailed, RollbackFailed,
+    LastErrorUpdateFailed, TebAccessFailed, RollbackFailed, PebAccessFailed,
 };
+
+constexpr std::size_t kWin32DynamicTlsAvailableSlotCount =
+    kWin32DynamicTlsSlotCount - 1U;  // PEB32 primary bitmap reserves index zero.
 
 class Win32DynamicTlsManager final {
 public:
+    Win32DynamicTlsManager() noexcept;
+    // Bind before registering threads or allocating slots. Calls remain host-serialized.
+    Win32DynamicTlsStatus BindProcessPeb(Win32PebContext* peb) noexcept;
     Win32DynamicTlsStatus RegisterThread(
         Win32ThreadContext* thread,
         Win32TebContext* teb = nullptr) noexcept;
@@ -335,6 +412,7 @@ private:
     Win32DynamicTlsStatus SetFailureLastError(
         Win32ThreadContext* thread, std::uint32_t error) noexcept;
     std::array<bool, kWin32DynamicTlsSlotCount> allocated_{};
+    Win32PebContext* peb_ = nullptr;
     std::vector<ThreadRecord> threads_;
 };
 
