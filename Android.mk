@@ -22,6 +22,7 @@ LOCAL_SRC_FILES := \
     src/guest_api.cpp \
     src/guest_api_dispatch.cpp \
     src/win32_api.cpp \
+    src/win32_teb.cpp \
     src/guest_runtime.cpp \
     src/pe_process.cpp \
     external/AndroidModLoader/template_of_mod/mod/logger.cpp
