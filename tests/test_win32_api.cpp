@@ -776,6 +776,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
     mapped_module.info.image_size = 0x4000U;
     mapped_module.info.headers_size = 0x200U;
     mapped_module.info.export_directory = {0x2000U, 0x100U};
+    mapped_module.info.timestamp = 0x1234abcdU;
+    mapped_module.entry_point = mapped_module.guest_base + 0x1000U;
     mapped_module.bytes.resize(mapped_module.info.image_size, 0U);
     aml_asi::PeExportSymbol paint_export{};
     paint_export.names.push_back("Paint");
@@ -900,6 +902,12 @@ bool TestKernel32ModuleAndProcedureLookup() {
               sample_entry + aml_asi::kWin32LdrDataTableEntry32SizeOfImageOffset,
               &entry_value) && entry_value == mapped_module.info.image_size);
     CHECK(read_peb_u32(
+              sample_entry + aml_asi::kWin32LdrDataTableEntry32EntryPointOffset,
+              &entry_value) && entry_value == mapped_module.entry_point);
+    CHECK(read_peb_u32(
+              sample_entry + aml_asi::kWin32LdrDataTableEntry32TimeDateStampOffset,
+              &entry_value) && entry_value == mapped_module.info.timestamp);
+    CHECK(read_peb_u32(
               sample_entry + aml_asi::kWin32LdrDataTableEntry32FullDllNameOffset + 4U,
               &entry_value) &&
           entry_value ==
@@ -985,6 +993,12 @@ bool TestKernel32ModuleAndProcedureLookup() {
     overflowing_module.guest_base = 0xfffff000U;
     CHECK(module_context.RegisterMappedModule("overflow.dll", overflowing_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
+
+    auto peb_overlap_module = mapped_module;
+    peb_overlap_module.guest_base = kProcessPebAddress + 0x1000U;
+    CHECK(module_context.RegisterMappedModule(
+              "peb-overlap.dll", peb_overlap_module, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::AddressConflict);
 
     CHECK(module_context.RegisterMappedModule("kernel32.dll", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::DuplicateName);
