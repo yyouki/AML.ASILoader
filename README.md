@@ -78,3 +78,6 @@ For host-side tests:
 - A valid PE file is not necessarily a compatible GTA plugin. Game-specific addresses, calling conventions, hooks, DirectX/RenderWare assumptions, and plugin dependencies require separate compatibility work.
 
 No GTA SA game files or third-party ASI binaries are included.
+
+
+The compatibility layer also defines a process-scoped dynamic TLS manager for Win32 `TlsAlloc`, `TlsFree`, `TlsGetValue`, and `TlsSetValue` semantics. It allocates from a bounded 1,088-index table and stores each guest thread's values independently in host-owned thread records. Threads must be explicitly registered and unregistered by the host. Successful `TlsGetValue` clears that thread's last-error value; successful `TlsSetValue` leaves it unchanged. This phase deliberately does not guess version-sensitive x86 TEB `TlsSlots`/`TlsExpansionSlots` offsets and does not yet register the four APIs in the kernel32 thunk table; that ABI/API wiring is a separate step. The manager is not connected to the AML plugin execution path.

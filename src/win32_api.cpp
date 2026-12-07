@@ -831,6 +831,137 @@ std::uint32_t Win32ThreadContext::GetThreadId() const noexcept {
     return thread_id_;
 }
 
+Win32DynamicTlsManager::ThreadRecord*
+Win32DynamicTlsManager::FindThread(Win32ThreadContext* thread) noexcept {
+    const auto found = std::find_if(threads_.begin(), threads_.end(),
+        [thread](const ThreadRecord& item) { return item.context == thread; });
+    return found == threads_.end() ? nullptr : &*found;
+}
+
+const Win32DynamicTlsManager::ThreadRecord*
+Win32DynamicTlsManager::FindThread(const Win32ThreadContext* thread) const noexcept {
+    const auto found = std::find_if(threads_.begin(), threads_.end(),
+        [thread](const ThreadRecord& item) { return item.context == thread; });
+    return found == threads_.end() ? nullptr : &*found;
+}
+
+bool Win32DynamicTlsManager::IsAllocated(std::uint32_t index) const noexcept {
+    return index < allocated_.size() && allocated_[index];
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::SetFailureLastError(
+    Win32ThreadContext* thread, std::uint32_t error) noexcept {
+    return thread != nullptr && thread->SetLastError(error)
+        ? Win32DynamicTlsStatus::Success
+        : Win32DynamicTlsStatus::LastErrorUpdateFailed;
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::RegisterThread(
+    Win32ThreadContext* thread) noexcept {
+    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    if (FindThread(thread) != nullptr) return Win32DynamicTlsStatus::DuplicateThread;
+    if (threads_.size() >= kWin32MaximumDynamicTlsThreads)
+        return Win32DynamicTlsStatus::CapacityExceeded;
+    try {
+        ThreadRecord record{};
+        record.context = thread;
+        threads_.push_back(std::move(record));
+    } catch (...) { return Win32DynamicTlsStatus::OutOfMemory; }
+    return Win32DynamicTlsStatus::Success;
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::UnregisterThread(
+    Win32ThreadContext* thread) noexcept {
+    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    const auto found = std::find_if(threads_.begin(), threads_.end(),
+        [thread](const ThreadRecord& item) { return item.context == thread; });
+    if (found == threads_.end()) return Win32DynamicTlsStatus::ThreadNotFound;
+    threads_.erase(found);
+    return Win32DynamicTlsStatus::Success;
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::Allocate(
+    Win32ThreadContext* thread, std::uint32_t* out_index) noexcept {
+    if (thread == nullptr || out_index == nullptr)
+        return Win32DynamicTlsStatus::InvalidArgument;
+    if (FindThread(thread) == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    for (std::size_t index=0U; index<allocated_.size(); ++index) {
+        if (!allocated_[index]) {
+            allocated_[index]=true;
+            *out_index=static_cast<std::uint32_t>(index);
+            return Win32DynamicTlsStatus::Success;
+        }
+    }
+    const auto error=SetFailureLastError(thread,kWin32ErrorNoMoreItems);
+    return error==Win32DynamicTlsStatus::Success
+        ? Win32DynamicTlsStatus::NoAvailableIndices : error;
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
+    Win32ThreadContext* thread, std::uint32_t index) noexcept {
+    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    if (FindThread(thread) == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (!IsAllocated(index)) {
+        const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
+        return error==Win32DynamicTlsStatus::Success
+            ? Win32DynamicTlsStatus::IndexNotAllocated : error;
+    }
+    allocated_[index]=false;
+    for (ThreadRecord& record:threads_) record.values[index]=0U;
+    return Win32DynamicTlsStatus::Success;
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::GetValue(
+    Win32ThreadContext* thread, std::uint32_t index,
+    std::uint32_t* out_value) noexcept {
+    if (thread == nullptr || out_value == nullptr)
+        return Win32DynamicTlsStatus::InvalidArgument;
+    ThreadRecord* record=FindThread(thread);
+    if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (!IsAllocated(index)) {
+        const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
+        return error==Win32DynamicTlsStatus::Success
+            ? Win32DynamicTlsStatus::IndexNotAllocated : error;
+    }
+    *out_value=record->values[index];
+    return SetFailureLastError(thread,0U);
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::SetValue(
+    Win32ThreadContext* thread, std::uint32_t index,
+    std::uint32_t value) noexcept {
+    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    ThreadRecord* record=FindThread(thread);
+    if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (!IsAllocated(index)) {
+        const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
+        return error==Win32DynamicTlsStatus::Success
+            ? Win32DynamicTlsStatus::IndexNotAllocated : error;
+    }
+    record->values[index]=value;
+    return Win32DynamicTlsStatus::Success;
+}
+
+std::size_t Win32DynamicTlsManager::GetAllocatedIndexCount() const noexcept {
+    return static_cast<std::size_t>(std::count(allocated_.begin(),allocated_.end(),true));
+}
+std::size_t Win32DynamicTlsManager::GetThreadCount() const noexcept { return threads_.size(); }
+
+const char* Win32DynamicTlsStatusName(Win32DynamicTlsStatus status) noexcept {
+    switch(status) {
+        case Win32DynamicTlsStatus::Success: return "success";
+        case Win32DynamicTlsStatus::InvalidArgument: return "invalid dynamic TLS argument";
+        case Win32DynamicTlsStatus::DuplicateThread: return "dynamic TLS thread is already registered";
+        case Win32DynamicTlsStatus::ThreadNotFound: return "dynamic TLS thread is not registered";
+        case Win32DynamicTlsStatus::CapacityExceeded: return "dynamic TLS thread capacity exceeded";
+        case Win32DynamicTlsStatus::NoAvailableIndices: return "no dynamic TLS indices are available";
+        case Win32DynamicTlsStatus::IndexNotAllocated: return "dynamic TLS index is not allocated";
+        case Win32DynamicTlsStatus::OutOfMemory: return "dynamic TLS allocation failed";
+        case Win32DynamicTlsStatus::LastErrorUpdateFailed: return "failed to update guest last-error value";
+    }
+    return "unknown dynamic TLS status";
+}
+
 Win32ModuleContext::Win32ModuleContext(
     GuestApiThunkTable* thunk_table,
     Win32ThreadContext* thread_context) noexcept

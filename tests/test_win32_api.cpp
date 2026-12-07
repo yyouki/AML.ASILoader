@@ -2117,6 +2117,40 @@ bool TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() {
     return true;
 }
 
+bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
+    aml_asi::Win32ThreadContext first(0x1111U,101U), second(0x2222U,102U);
+    aml_asi::Win32DynamicTlsManager manager;
+    CHECK(manager.RegisterThread(&first)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.RegisterThread(&second)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.RegisterThread(&first)==aml_asi::Win32DynamicTlsStatus::DuplicateThread);
+    std::uint32_t index=0xffffffffU;
+    CHECK(manager.Allocate(&first,&index)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(index==0U && manager.GetAllocatedIndexCount()==1U);
+    CHECK(manager.SetValue(&first,index,0x12345678U)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.SetValue(&second,index,0x87654321U)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(first.SetLastError(0xabcdef01U));
+    std::uint32_t value=0U;
+    CHECK(manager.GetValue(&first,index,&value)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(value==0x12345678U && first.GetLastError()==0U);
+    CHECK(manager.GetValue(&second,index,&value)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(value==0x87654321U && second.GetLastError()==0U);
+    CHECK(first.SetLastError(77U));
+    CHECK(manager.SetValue(&first,index,0U)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(first.GetLastError()==77U);
+    CHECK(manager.GetValue(&first,index,&value)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(value==0U && first.GetLastError()==0U);
+    CHECK(manager.Free(&first,index)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.GetAllocatedIndexCount()==0U);
+    CHECK(manager.GetValue(&second,index,&value)==aml_asi::Win32DynamicTlsStatus::IndexNotAllocated);
+    CHECK(second.GetLastError()==aml_asi::kWin32ErrorInvalidParameter);
+    CHECK(manager.Allocate(&second,&index)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(index==0U);
+    CHECK(manager.UnregisterThread(&first)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&second)==aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.GetThreadCount()==0U);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2135,10 +2169,11 @@ int main() {
         !TestWin32TebInitializesGuestLayoutTlsAndFsState() ||
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
-        !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation()) {
+        !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
+        !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (16 cases).\n";
+    std::cout << "All Win32 API tests passed (17 cases).\n";
     return 0;
 }
