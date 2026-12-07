@@ -278,6 +278,61 @@ DllEntryResult RunPe32DllMain(const PeMappedImage& image,
                               X86ExecutionBackend* backend,
                               const DllMainCallOptions& options = {});
 
+enum class TlsCallbackReason : std::uint32_t {
+    ProcessDetach = 0U,
+    ProcessAttach = 1U,
+    ThreadAttach = 2U,
+    ThreadDetach = 3U,
+};
+
+struct TlsCallbackCallOptions {
+    std::uint32_t stack_base = 0x70000000U;
+    std::size_t stack_size = 64U * 1024U;
+    std::uint32_t return_address = 0xffff0000U;
+    std::uint64_t instruction_limit = 10'000'000U;
+    TlsCallbackReason reason = TlsCallbackReason::ProcessAttach;
+    X86SoftwareInterruptHandler software_interrupt_handler = nullptr;
+    void* software_interrupt_user_data = nullptr;
+    X86SegmentState initial_segments{};
+};
+
+enum class TlsCallbackStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    InvalidImage,
+    CallbackNotRegistered,
+    CallbackNotExecutable,
+    InvalidStack,
+    ReturnAddressMapped,
+    StackMappingFailed,
+    StackWriteFailed,
+    ExecutionFailed,
+    CleanupFailed,
+};
+
+struct TlsCallbackResult {
+    TlsCallbackStatus status = TlsCallbackStatus::InvalidArgument;
+    GuestMemoryError memory_error = GuestMemoryError::None;
+    GuestMemoryError cleanup_memory_error = GuestMemoryError::None;
+    X86ExecutionStatus execution_status = X86ExecutionStatus::BackendError;
+    std::uint64_t instructions_executed = 0U;
+    std::uint32_t fault_address = 0U;
+    std::uint8_t interrupt_vector = 0U;
+};
+
+// Executes exactly one callback RVA present in the parsed PE TLS callback list.
+// Arguments follow IMAGE_TLS_CALLBACK's x86 stdcall ABI:
+// (module_base, reason, nullptr). The callback's return value is ignored.
+// The PE image must already be mapped with its callback byte executable.
+TlsCallbackResult RunPe32TlsCallback(
+    const PeMappedImage& image,
+    std::uint32_t callback_rva,
+    X86GuestMemory* memory,
+    X86ExecutionBackend* backend,
+    const TlsCallbackCallOptions& options = {});
+
+const char* TlsCallbackStatusName(TlsCallbackStatus status) noexcept;
+
 enum class Pe32DllLifecycleStatus : std::uint8_t {
     Success = 0,
     InvalidArgument,
