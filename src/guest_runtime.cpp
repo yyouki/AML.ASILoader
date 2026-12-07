@@ -1426,8 +1426,7 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
                 continue;
             }
             X86SegmentRegisterState fs_state{};
-            if (!thread.registered_with_tls_manager ||
-                thread.teb == nullptr ||
+            if (thread.teb == nullptr ||
                 !thread.teb->GetFsSegmentState(&fs_state)) {
                 result.status = Pe32DllLifecycleStatus::InvalidArgument;
                 result.attached_module_count = attached_images_.size();
@@ -1562,8 +1561,7 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Detach(
             continue;
         }
         X86SegmentRegisterState fs_state{};
-        if (!thread.registered_with_tls_manager ||
-            thread.teb == nullptr ||
+        if (thread.teb == nullptr ||
             !thread.teb->GetFsSegmentState(&fs_state)) {
             result.status = Pe32DllLifecycleStatus::InvalidArgument;
             result.attached_module_count = attached_images_.size();
@@ -1599,7 +1597,7 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::RegisterInitialThread(
     Win32TebContext* teb,
     Win32StaticTlsManager* tls_manager) noexcept {
     Pe32DllThreadLifecycleResult result{};
-    if (memory_ == nullptr || teb == nullptr || tls_manager == nullptr ||
+    if (memory_ == nullptr || teb == nullptr ||
         !teb->IsBackedBy(memory_)) {
         result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
         return result;
@@ -1631,13 +1629,15 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::RegisterInitialThread(
     }
 
     AttachedThread& thread = attached_threads_.back();
-    result.static_tls_status = tls_manager->RegisterThread(teb);
-    if (result.static_tls_status != Win32StaticTlsStatus::Success) {
-        attached_threads_.pop_back();
-        result.status = Pe32DllThreadLifecycleStatus::StaticTlsRegistrationFailed;
-        return result;
+    if (tls_manager != nullptr) {
+        result.static_tls_status = tls_manager->RegisterThread(teb);
+        if (result.static_tls_status != Win32StaticTlsStatus::Success) {
+            attached_threads_.pop_back();
+            result.status = Pe32DllThreadLifecycleStatus::StaticTlsRegistrationFailed;
+            return result;
+        }
+        thread.registered_with_tls_manager = true;
     }
-    thread.registered_with_tls_manager = true;
     result.status = Pe32DllThreadLifecycleStatus::Success;
     return result;
 }
@@ -1648,8 +1648,7 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
     if (memory_ == nullptr || backend_ == nullptr || teb == nullptr ||
-        tls_manager == nullptr || !teb->IsBackedBy(memory_) ||
-        options.instruction_limit == 0U) {
+        !teb->IsBackedBy(memory_) || options.instruction_limit == 0U) {
         result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
         return result;
     }
@@ -1661,7 +1660,8 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
         attached_threads_.begin(), attached_threads_.end(),
         [](const AttachedThread& thread) { return thread.initial_thread; });
     if (initial_thread == attached_threads_.end() ||
-        !initial_thread->registered_with_tls_manager) {
+        (tls_manager != nullptr &&
+         !initial_thread->registered_with_tls_manager)) {
         result.status =
             Pe32DllThreadLifecycleStatus::InitialThreadNotRegistered;
         return result;
@@ -1690,13 +1690,15 @@ Pe32DllThreadLifecycleResult Pe32DllLifecycle::AttachThread(
     }
 
     AttachedThread& thread = attached_threads_.back();
-    result.static_tls_status = tls_manager->RegisterThread(teb);
-    if (result.static_tls_status != Win32StaticTlsStatus::Success) {
-        attached_threads_.pop_back();
-        result.status = Pe32DllThreadLifecycleStatus::StaticTlsRegistrationFailed;
-        return result;
+    if (tls_manager != nullptr) {
+        result.static_tls_status = tls_manager->RegisterThread(teb);
+        if (result.static_tls_status != Win32StaticTlsStatus::Success) {
+            attached_threads_.pop_back();
+            result.status = Pe32DllThreadLifecycleStatus::StaticTlsRegistrationFailed;
+            return result;
+        }
+        thread.registered_with_tls_manager = true;
     }
-    thread.registered_with_tls_manager = true;
 
     X86SegmentRegisterState fs_state{};
     if (!teb->GetFsSegmentState(&fs_state)) {
@@ -1806,8 +1808,8 @@ bool Pe32DllLifecycle::DetachThreadRecord(
     Pe32DllThreadLifecycleResult* result,
     bool rollback) noexcept {
     if (thread == nullptr || result == nullptr || thread->teb == nullptr ||
-        thread->tls_manager == nullptr ||
-        !thread->registered_with_tls_manager) {
+        (thread->tls_manager != nullptr &&
+         !thread->registered_with_tls_manager)) {
         return false;
     }
 
@@ -1921,15 +1923,18 @@ bool Pe32DllLifecycle::DetachThreadRecord(
         ++result->detached_module_count;
     }
 
-    result->static_tls_status =
-        thread->tls_manager->UnregisterThread(thread->teb);
-    if (result->static_tls_status != Win32StaticTlsStatus::Success) {
-        result->status = rollback
-            ? Pe32DllThreadLifecycleStatus::RollbackFailed
-            : Pe32DllThreadLifecycleStatus::StaticTlsUnregistrationFailed;
-        return false;
+    if (thread->tls_manager != nullptr &&
+        thread->registered_with_tls_manager) {
+        result->static_tls_status =
+            thread->tls_manager->UnregisterThread(thread->teb);
+        if (result->static_tls_status != Win32StaticTlsStatus::Success) {
+            result->status = rollback
+                ? Pe32DllThreadLifecycleStatus::RollbackFailed
+                : Pe32DllThreadLifecycleStatus::StaticTlsUnregistrationFailed;
+            return false;
+        }
+        thread->registered_with_tls_manager = false;
     }
-    thread->registered_with_tls_manager = false;
     result->status = Pe32DllThreadLifecycleStatus::Success;
     return true;
 }
@@ -1998,6 +2003,8 @@ const char* Pe32DllThreadLifecycleStatusName(
         case Pe32DllThreadLifecycleStatus::ThreadNotFound: return "guest thread is not registered";
         case Pe32DllThreadLifecycleStatus::StaticTlsRegistrationFailed: return "unable to register thread static TLS";
         case Pe32DllThreadLifecycleStatus::StaticTlsUnregistrationFailed: return "unable to release thread static TLS";
+        case Pe32DllThreadLifecycleStatus::DynamicTlsRegistrationFailed: return "unable to register thread dynamic TLS";
+        case Pe32DllThreadLifecycleStatus::DynamicTlsUnregistrationFailed: return "unable to release thread dynamic TLS";
         case Pe32DllThreadLifecycleStatus::TlsCallbackAttachFailed: return "TLS callback thread attach failed";
         case Pe32DllThreadLifecycleStatus::DllMainAttachFailed: return "DllMain thread attach execution failed";
         case Pe32DllThreadLifecycleStatus::TlsCallbackDetachFailed: return "TLS callback thread detach failed";
