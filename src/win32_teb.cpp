@@ -1,8 +1,10 @@
 #include "aml_asi/win32_api.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <new>
 
 namespace aml_asi {
 namespace {
@@ -228,6 +230,11 @@ bool Win32TebContext::IsInitialized() const noexcept {
     return initialized_;
 }
 
+bool Win32TebContext::IsBackedBy(
+    const X86GuestMemory* memory) const noexcept {
+    return initialized_ && memory != nullptr && memory_ == memory;
+}
+
 std::uint32_t Win32TebContext::GetTebAddress() const noexcept {
     return teb_address_;
 }
@@ -300,6 +307,591 @@ bool Win32TebContext::GetStaticTlsBlock(
         (static_cast<std::uint32_t>(bytes[2]) << 16U) |
         (static_cast<std::uint32_t>(bytes[3]) << 24U);
     return true;
+}
+
+
+namespace {
+
+std::uint32_t LoadU32(const std::uint8_t* input) noexcept {
+    return static_cast<std::uint32_t>(input[0]) |
+           (static_cast<std::uint32_t>(input[1]) << 8U) |
+           (static_cast<std::uint32_t>(input[2]) << 16U) |
+           (static_cast<std::uint32_t>(input[3]) << 24U);
+}
+
+std::uint64_t AlignUp(std::uint64_t value,
+                      std::uint32_t alignment) noexcept {
+    const std::uint64_t mask = static_cast<std::uint64_t>(alignment) - 1U;
+    return (value + mask) & ~mask;
+}
+
+bool IsExactGuestRegion(const X86GuestMemory* memory,
+                        std::uint32_t address,
+                        std::uint32_t size) noexcept {
+    if (memory == nullptr || address == 0U || size == 0U) {
+        return false;
+    }
+    for (std::size_t index = 0U; index < memory->GetRegionCount(); ++index) {
+        GuestMemoryRegionInfo info{};
+        if (memory->GetRegionInfo(index, &info) && info.base == address) {
+            return info.size == size &&
+                   info.permissions ==
+                       (kGuestMemoryRead | kGuestMemoryWrite);
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+Win32StaticTlsManager::Win32StaticTlsManager(
+    X86GuestMemory* memory,
+    std::uint32_t arena_base,
+    std::uint32_t arena_end) noexcept
+    : memory_(memory),
+      arena_base_(arena_base),
+      arena_end_(arena_end) {}
+
+bool Win32StaticTlsManager::FindFreeAddress(
+    std::uint32_t size,
+    std::uint32_t alignment,
+    std::uint32_t* out_address) const noexcept {
+    if (memory_ == nullptr || out_address == nullptr || size == 0U ||
+        alignment == 0U || (alignment & (alignment - 1U)) != 0U ||
+        arena_base_ == 0U || arena_end_ <= arena_base_) {
+        return false;
+    }
+
+    std::uint64_t candidate = AlignUp(arena_base_, alignment);
+    const std::uint64_t arena_end = arena_end_;
+    while (candidate + size <= arena_end) {
+        bool moved_past_region = false;
+        for (std::size_t index = 0U; index < memory_->GetRegionCount(); ++index) {
+            GuestMemoryRegionInfo region{};
+            if (!memory_->GetRegionInfo(index, &region)) {
+                continue;
+            }
+            const std::uint64_t region_begin = region.base;
+            const std::uint64_t region_end = region_begin + region.size;
+            const std::uint64_t candidate_end = candidate + size;
+            if (candidate < region_end && region_begin < candidate_end) {
+                candidate = AlignUp(region_end, alignment);
+                moved_past_region = true;
+                break;
+            }
+        }
+        if (!moved_past_region) {
+            *out_address = static_cast<std::uint32_t>(candidate);
+            return true;
+        }
+    }
+    return false;
+}
+
+Win32StaticTlsStatus Win32StaticTlsManager::AllocateBlock(
+    const ModuleRecord& module,
+    std::uint32_t* out_address) noexcept {
+    if (memory_ == nullptr || out_address == nullptr ||
+        module.block_size == 0U || module.block_size >
+            kWin32MaximumStaticTlsBlockSize ||
+        module.alignment < 4U ||
+        (module.alignment & (module.alignment - 1U)) != 0U) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+
+    std::uint32_t address = 0U;
+    if (!FindFreeAddress(module.block_size, module.alignment, &address)) {
+        return Win32StaticTlsStatus::AddressSpaceExhausted;
+    }
+
+    try {
+        const GuestMemoryError map_error = memory_->MapZeroed(
+            address, module.block_size,
+            kGuestMemoryRead | kGuestMemoryWrite);
+        if (map_error != GuestMemoryError::None) {
+            return map_error == GuestMemoryError::OutOfMemory
+                       ? Win32StaticTlsStatus::AllocationFailed
+                       : Win32StaticTlsStatus::AllocationFailed;
+        }
+    } catch (const std::bad_alloc&) {
+        return Win32StaticTlsStatus::AllocationFailed;
+    }
+
+    std::array<std::uint8_t, 4096U> buffer{};
+    std::uint32_t copied = 0U;
+    while (copied < module.template_size) {
+        const std::size_t chunk = std::min<std::size_t>(
+            buffer.size(), module.template_size - copied);
+        const GuestMemoryError read_error = memory_->ReadBytes(
+            module.template_address + copied, buffer.data(), chunk);
+        if (read_error != GuestMemoryError::None) {
+            const GuestMemoryError cleanup = memory_->UnmapRegion(address);
+            return cleanup == GuestMemoryError::None
+                       ? Win32StaticTlsStatus::GuestMemoryAccessFailed
+                       : Win32StaticTlsStatus::RollbackFailed;
+        }
+        const GuestMemoryError write_error = memory_->WriteBytes(
+            address + copied, buffer.data(), chunk);
+        if (write_error != GuestMemoryError::None) {
+            const GuestMemoryError cleanup = memory_->UnmapRegion(address);
+            return cleanup == GuestMemoryError::None
+                       ? Win32StaticTlsStatus::GuestMemoryWriteFailed
+                       : Win32StaticTlsStatus::RollbackFailed;
+        }
+        copied += static_cast<std::uint32_t>(chunk);
+    }
+
+    *out_address = address;
+    return Win32StaticTlsStatus::Success;
+}
+
+bool Win32StaticTlsManager::IsExactOwnedRegion(
+    std::uint32_t address,
+    std::uint32_t size) const noexcept {
+    return IsExactGuestRegion(memory_, address, size);
+}
+
+Win32StaticTlsStatus Win32StaticTlsManager::RegisterThread(
+    Win32TebContext* teb) noexcept {
+    if (memory_ == nullptr || teb == nullptr || !teb->IsBackedBy(memory_)) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+    for (const ThreadRecord& thread : threads_) {
+        if (thread.teb == teb) {
+            return Win32StaticTlsStatus::DuplicateThread;
+        }
+    }
+    if (threads_.size() >= kWin32MaximumStaticTlsThreads) {
+        return Win32StaticTlsStatus::CapacityExceeded;
+    }
+
+    ThreadRecord new_thread{};
+    new_thread.teb = teb;
+    for (std::size_t index = 0U; index < modules_.size(); ++index) {
+        const ModuleRecord& module = modules_[index];
+        if (!module.active) {
+            continue;
+        }
+
+        std::uint32_t existing_block = 0U;
+        if (!teb->GetStaticTlsBlock(index, &existing_block)) {
+            return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+        }
+        if (existing_block != 0U) {
+            return Win32StaticTlsStatus::TlsSlotUnavailable;
+        }
+
+        std::uint32_t block_address = 0U;
+        const Win32StaticTlsStatus allocation =
+            AllocateBlock(module, &block_address);
+        if (allocation != Win32StaticTlsStatus::Success) {
+            bool rollback_ok = true;
+            for (std::size_t rollback = index; rollback > 0U; --rollback) {
+                const std::size_t slot = rollback - 1U;
+                const std::uint32_t previous = new_thread.blocks[slot];
+                if (previous == 0U) {
+                    continue;
+                }
+                if (!teb->SetStaticTlsBlock(slot, 0U) ||
+                    memory_->UnmapRegion(previous) != GuestMemoryError::None) {
+                    rollback_ok = false;
+                }
+            }
+            return rollback_ok ? allocation : Win32StaticTlsStatus::RollbackFailed;
+        }
+        if (!teb->SetStaticTlsBlock(index, block_address)) {
+            const GuestMemoryError cleanup = memory_->UnmapRegion(block_address);
+            bool rollback_ok = cleanup == GuestMemoryError::None;
+            for (std::size_t rollback = index; rollback > 0U; --rollback) {
+                const std::size_t slot = rollback - 1U;
+                const std::uint32_t previous = new_thread.blocks[slot];
+                if (previous == 0U) {
+                    continue;
+                }
+                if (!teb->SetStaticTlsBlock(slot, 0U) ||
+                    memory_->UnmapRegion(previous) != GuestMemoryError::None) {
+                    rollback_ok = false;
+                }
+            }
+            return rollback_ok ? Win32StaticTlsStatus::GuestMemoryWriteFailed
+                               : Win32StaticTlsStatus::RollbackFailed;
+        }
+        new_thread.blocks[index] = block_address;
+    }
+
+    try {
+        threads_.push_back(new_thread);
+    } catch (const std::bad_alloc&) {
+        bool rollback_ok = true;
+        for (std::size_t index = 0U; index < new_thread.blocks.size(); ++index) {
+            const std::uint32_t block = new_thread.blocks[index];
+            if (block == 0U) {
+                continue;
+            }
+            if (!teb->SetStaticTlsBlock(index, 0U) ||
+                memory_->UnmapRegion(block) != GuestMemoryError::None) {
+                rollback_ok = false;
+            }
+        }
+        return rollback_ok ? Win32StaticTlsStatus::OutOfMemory
+                           : Win32StaticTlsStatus::RollbackFailed;
+    }
+    return Win32StaticTlsStatus::Success;
+}
+
+Win32StaticTlsStatus Win32StaticTlsManager::UnregisterThread(
+    Win32TebContext* teb) noexcept {
+    if (memory_ == nullptr || teb == nullptr) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+    const auto thread_it = std::find_if(
+        threads_.begin(), threads_.end(),
+        [teb](const ThreadRecord& thread) { return thread.teb == teb; });
+    if (thread_it == threads_.end()) {
+        return Win32StaticTlsStatus::ThreadNotFound;
+    }
+    if (!teb->IsBackedBy(memory_)) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+
+    const std::size_t thread_index =
+        static_cast<std::size_t>(thread_it - threads_.begin());
+    for (std::size_t index = 0U; index < modules_.size(); ++index) {
+        const std::uint32_t block = thread_it->blocks[index];
+        if (block == 0U) {
+            continue;
+        }
+        std::uint32_t vector_block = 0U;
+        if (!teb->GetStaticTlsBlock(index, &vector_block) ||
+            vector_block != block ||
+            !memory_->IsMapped(
+                teb->GetStaticTlsVectorAddress() +
+                    static_cast<std::uint32_t>(index * sizeof(std::uint32_t)),
+                sizeof(std::uint32_t), kGuestMemoryRead | kGuestMemoryWrite) ||
+            !IsExactOwnedRegion(block, modules_[index].block_size)) {
+            return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+        }
+    }
+
+    // All vector slots and backing blocks are preflighted before mutation.
+    for (std::size_t index = 0U; index < modules_.size(); ++index) {
+        const std::uint32_t block = thread_it->blocks[index];
+        if (block != 0U && !teb->SetStaticTlsBlock(index, 0U)) {
+            for (std::size_t restore = 0U; restore < index; ++restore) {
+                if (thread_it->blocks[restore] != 0U) {
+                    (void)teb->SetStaticTlsBlock(
+                        restore, thread_it->blocks[restore]);
+                }
+            }
+            return Win32StaticTlsStatus::RollbackFailed;
+        }
+    }
+    for (std::size_t index = 0U; index < modules_.size(); ++index) {
+        const std::uint32_t block = thread_it->blocks[index];
+        if (block != 0U &&
+            memory_->UnmapRegion(block) != GuestMemoryError::None) {
+            return Win32StaticTlsStatus::RollbackFailed;
+        }
+    }
+
+    threads_.erase(threads_.begin() + static_cast<std::ptrdiff_t>(thread_index));
+    return Win32StaticTlsStatus::Success;
+}
+
+Win32StaticTlsStatus Win32StaticTlsManager::RegisterModule(
+    const PeMappedImage& image,
+    std::uint32_t* out_tls_index) noexcept {
+    if (memory_ == nullptr || out_tls_index == nullptr) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+    if (image.guest_base == 0U || image.info.machine != 0x014cU ||
+        image.info.image_size == 0U ||
+        image.info.tls_directory.rva == 0U ||
+        image.info.tls_directory.size < 24U ||
+        static_cast<std::uint64_t>(image.guest_base) +
+                image.info.image_size > 0x100000000ULL ||
+        image.tls.template_end_rva < image.tls.template_start_rva ||
+        image.tls.template_end_rva > image.info.image_size ||
+        image.tls.index_rva == 0U ||
+        static_cast<std::uint64_t>(image.tls.index_rva) + sizeof(std::uint32_t) >
+            image.info.image_size) {
+        return Win32StaticTlsStatus::InvalidImage;
+    }
+    for (const ModuleRecord& module : modules_) {
+        if (module.active && module.guest_image_base == image.guest_base) {
+            return Win32StaticTlsStatus::DuplicateModule;
+        }
+    }
+
+    const std::uint32_t template_size =
+        image.tls.template_end_rva - image.tls.template_start_rva;
+    const std::uint64_t total_size =
+        static_cast<std::uint64_t>(template_size) +
+        image.tls.size_of_zero_fill;
+    if (total_size > kWin32MaximumStaticTlsBlockSize) {
+        return Win32StaticTlsStatus::InvalidImage;
+    }
+
+    const std::uint32_t alignment_code =
+        (image.tls.characteristics >> 20U) & 0x0fU;
+    if (alignment_code == 0x0fU) {
+        return Win32StaticTlsStatus::InvalidImage;
+    }
+    const std::uint32_t declared_alignment =
+        alignment_code == 0U ? 1U : (1U << (alignment_code - 1U));
+    const std::uint32_t alignment = std::max(4U, declared_alignment);
+    const std::uint32_t block_size = static_cast<std::uint32_t>(
+        std::max<std::uint64_t>(4U, total_size));
+
+    const std::uint64_t index_address_64 =
+        static_cast<std::uint64_t>(image.guest_base) + image.tls.index_rva;
+    const std::uint64_t template_address_64 =
+        static_cast<std::uint64_t>(image.guest_base) +
+        image.tls.template_start_rva;
+    if (index_address_64 + sizeof(std::uint32_t) > 0x100000000ULL ||
+        template_address_64 > 0xffffffffULL ||
+        !memory_->IsMapped(static_cast<std::uint32_t>(index_address_64),
+                           sizeof(std::uint32_t),
+                           kGuestMemoryRead | kGuestMemoryWrite)) {
+        return Win32StaticTlsStatus::InvalidTlsIndexAddress;
+    }
+    if (template_size != 0U &&
+        !memory_->IsMapped(static_cast<std::uint32_t>(template_address_64),
+                           template_size, kGuestMemoryRead)) {
+        return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+    }
+
+    std::uint8_t old_index_bytes[sizeof(std::uint32_t)]{};
+    const std::uint32_t index_address =
+        static_cast<std::uint32_t>(index_address_64);
+    if (memory_->ReadBytes(index_address, old_index_bytes,
+                           sizeof(old_index_bytes)) != GuestMemoryError::None) {
+        return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+    }
+
+    std::size_t module_index = modules_.size();
+    for (std::size_t candidate = 0U; candidate < modules_.size(); ++candidate) {
+        if (modules_[candidate].active) {
+            continue;
+        }
+        bool slot_available = true;
+        for (const ThreadRecord& thread : threads_) {
+            std::uint32_t existing_block = 0U;
+            if (!thread.teb->GetStaticTlsBlock(candidate, &existing_block)) {
+                return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+            }
+            if (existing_block != 0U) {
+                slot_available = false;
+                break;
+            }
+        }
+        if (slot_available) {
+            module_index = candidate;
+            break;
+        }
+    }
+    if (module_index == modules_.size()) {
+        return Win32StaticTlsStatus::CapacityExceeded;
+    }
+
+    ModuleRecord module{};
+    module.active = true;
+    module.guest_image_base = image.guest_base;
+    module.index_address = index_address;
+    module.previous_index_value = LoadU32(old_index_bytes);
+    module.template_address = static_cast<std::uint32_t>(template_address_64);
+    module.template_size = template_size;
+    module.block_size = block_size;
+    module.alignment = alignment;
+
+    std::array<std::uint32_t, kWin32MaximumStaticTlsThreads> allocated{};
+    std::size_t allocated_count = 0U;
+    const auto rollback_allocations = [&]() noexcept {
+        bool rollback_ok = true;
+        for (std::size_t rollback = allocated_count; rollback > 0U; --rollback) {
+            const std::size_t thread_index = rollback - 1U;
+            Win32TebContext* teb = threads_[thread_index].teb;
+            if (!teb->SetStaticTlsBlock(module_index, 0U) ||
+                memory_->UnmapRegion(allocated[thread_index]) !=
+                    GuestMemoryError::None) {
+                rollback_ok = false;
+            }
+        }
+        return rollback_ok;
+    };
+
+    for (std::size_t thread_index = 0U;
+         thread_index < threads_.size(); ++thread_index) {
+        std::uint32_t block_address = 0U;
+        const Win32StaticTlsStatus allocation =
+            AllocateBlock(module, &block_address);
+        if (allocation != Win32StaticTlsStatus::Success) {
+            return rollback_allocations()
+                       ? allocation
+                       : Win32StaticTlsStatus::RollbackFailed;
+        }
+        if (!threads_[thread_index].teb->SetStaticTlsBlock(
+                module_index, block_address)) {
+            const bool current_cleanup =
+                memory_->UnmapRegion(block_address) == GuestMemoryError::None;
+            return rollback_allocations() && current_cleanup
+                       ? Win32StaticTlsStatus::GuestMemoryWriteFailed
+                       : Win32StaticTlsStatus::RollbackFailed;
+        }
+        allocated[thread_index] = block_address;
+        ++allocated_count;
+    }
+
+    std::uint8_t index_bytes[sizeof(std::uint32_t)]{};
+    StoreU32(static_cast<std::uint32_t>(module_index), index_bytes);
+    if (memory_->WriteBytes(index_address, index_bytes,
+                            sizeof(index_bytes)) != GuestMemoryError::None) {
+        return rollback_allocations()
+                   ? Win32StaticTlsStatus::GuestMemoryWriteFailed
+                   : Win32StaticTlsStatus::RollbackFailed;
+    }
+
+    modules_[module_index] = module;
+    for (std::size_t thread_index = 0U;
+         thread_index < threads_.size(); ++thread_index) {
+        threads_[thread_index].blocks[module_index] =
+            allocated[thread_index];
+    }
+    *out_tls_index = static_cast<std::uint32_t>(module_index);
+    return Win32StaticTlsStatus::Success;
+}
+
+Win32StaticTlsStatus Win32StaticTlsManager::UnregisterModule(
+    std::uint32_t guest_image_base) noexcept {
+    if (memory_ == nullptr || guest_image_base == 0U) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+    std::size_t module_index = modules_.size();
+    for (std::size_t index = 0U; index < modules_.size(); ++index) {
+        if (modules_[index].active &&
+            modules_[index].guest_image_base == guest_image_base) {
+            module_index = index;
+            break;
+        }
+    }
+    if (module_index == modules_.size()) {
+        return Win32StaticTlsStatus::ModuleNotFound;
+    }
+    const ModuleRecord& module = modules_[module_index];
+    if (!memory_->IsMapped(module.index_address, sizeof(std::uint32_t),
+                           kGuestMemoryRead | kGuestMemoryWrite)) {
+        return Win32StaticTlsStatus::InvalidTlsIndexAddress;
+    }
+    std::uint8_t current_index_bytes[sizeof(std::uint32_t)]{};
+    if (memory_->ReadBytes(module.index_address, current_index_bytes,
+                           sizeof(current_index_bytes)) != GuestMemoryError::None ||
+        LoadU32(current_index_bytes) != module_index) {
+        return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+    }
+
+    for (const ThreadRecord& thread : threads_) {
+        const std::uint32_t block = thread.blocks[module_index];
+        if (block == 0U || thread.teb == nullptr ||
+            !thread.teb->IsBackedBy(memory_)) {
+            return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+        }
+        std::uint32_t vector_block = 0U;
+        if (!thread.teb->GetStaticTlsBlock(module_index, &vector_block) ||
+            vector_block != block ||
+            !memory_->IsMapped(
+                thread.teb->GetStaticTlsVectorAddress() +
+                    static_cast<std::uint32_t>(module_index * sizeof(std::uint32_t)),
+                sizeof(std::uint32_t), kGuestMemoryRead | kGuestMemoryWrite) ||
+            !IsExactOwnedRegion(block, module.block_size)) {
+            return Win32StaticTlsStatus::GuestMemoryAccessFailed;
+        }
+    }
+
+    std::uint8_t old_index_bytes[sizeof(std::uint32_t)]{};
+    StoreU32(module.previous_index_value, old_index_bytes);
+    if (memory_->WriteBytes(module.index_address, old_index_bytes,
+                            sizeof(old_index_bytes)) != GuestMemoryError::None) {
+        return Win32StaticTlsStatus::GuestMemoryWriteFailed;
+    }
+
+    std::size_t cleared_threads = 0U;
+    for (; cleared_threads < threads_.size(); ++cleared_threads) {
+        if (!threads_[cleared_threads].teb->SetStaticTlsBlock(
+                module_index, 0U)) {
+            bool rollback_ok = memory_->WriteBytes(
+                module.index_address, current_index_bytes,
+                sizeof(current_index_bytes)) == GuestMemoryError::None;
+            for (std::size_t restore = 0U; restore < cleared_threads; ++restore) {
+                if (!threads_[restore].teb->SetStaticTlsBlock(
+                        module_index, threads_[restore].blocks[module_index])) {
+                    rollback_ok = false;
+                }
+            }
+            return rollback_ok ? Win32StaticTlsStatus::GuestMemoryWriteFailed
+                               : Win32StaticTlsStatus::RollbackFailed;
+        }
+    }
+
+    for (const ThreadRecord& thread : threads_) {
+        const std::uint32_t block = thread.blocks[module_index];
+        if (memory_->UnmapRegion(block) != GuestMemoryError::None) {
+            return Win32StaticTlsStatus::RollbackFailed;
+        }
+    }
+    for (ThreadRecord& thread : threads_) {
+        thread.blocks[module_index] = 0U;
+    }
+    modules_[module_index] = ModuleRecord{};
+    return Win32StaticTlsStatus::Success;
+}
+
+bool Win32StaticTlsManager::GetModuleIndex(
+    std::uint32_t guest_image_base,
+    std::uint32_t* out_tls_index) const noexcept {
+    if (guest_image_base == 0U || out_tls_index == nullptr) {
+        return false;
+    }
+    for (std::size_t index = 0U; index < modules_.size(); ++index) {
+        if (modules_[index].active &&
+            modules_[index].guest_image_base == guest_image_base) {
+            *out_tls_index = static_cast<std::uint32_t>(index);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t Win32StaticTlsManager::GetModuleCount() const noexcept {
+    return static_cast<std::size_t>(std::count_if(
+        modules_.begin(), modules_.end(),
+        [](const ModuleRecord& module) { return module.active; }));
+}
+
+std::size_t Win32StaticTlsManager::GetThreadCount() const noexcept {
+    return threads_.size();
+}
+
+const char* Win32StaticTlsStatusName(
+    Win32StaticTlsStatus status) noexcept {
+    switch (status) {
+        case Win32StaticTlsStatus::Success: return "success";
+        case Win32StaticTlsStatus::InvalidArgument: return "invalid_argument";
+        case Win32StaticTlsStatus::InvalidImage: return "invalid_image";
+        case Win32StaticTlsStatus::DuplicateModule: return "duplicate_module";
+        case Win32StaticTlsStatus::DuplicateThread: return "duplicate_thread";
+        case Win32StaticTlsStatus::ModuleNotFound: return "module_not_found";
+        case Win32StaticTlsStatus::ThreadNotFound: return "thread_not_found";
+        case Win32StaticTlsStatus::CapacityExceeded: return "capacity_exceeded";
+        case Win32StaticTlsStatus::TlsSlotUnavailable: return "tls_slot_unavailable";
+        case Win32StaticTlsStatus::InvalidTlsIndexAddress: return "invalid_tls_index_address";
+        case Win32StaticTlsStatus::GuestMemoryAccessFailed: return "guest_memory_access_failed";
+        case Win32StaticTlsStatus::GuestMemoryWriteFailed: return "guest_memory_write_failed";
+        case Win32StaticTlsStatus::AllocationFailed: return "allocation_failed";
+        case Win32StaticTlsStatus::AddressSpaceExhausted: return "address_space_exhausted";
+        case Win32StaticTlsStatus::OutOfMemory: return "out_of_memory";
+        case Win32StaticTlsStatus::RollbackFailed: return "rollback_failed";
+    }
+    return "unknown";
 }
 
 }  // namespace aml_asi
