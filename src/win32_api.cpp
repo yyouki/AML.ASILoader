@@ -934,14 +934,21 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::SetFailureLastError(
 }
 
 Win32DynamicTlsStatus Win32DynamicTlsManager::RegisterThread(
-    Win32ThreadContext* thread) noexcept {
-    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    Win32ThreadContext* thread, Win32TebContext* teb) noexcept {
+    if (thread == nullptr ||
+        (teb != nullptr && teb->GetThreadContext() != thread)) {
+        return Win32DynamicTlsStatus::InvalidArgument;
+    }
     if (FindThread(thread) != nullptr) return Win32DynamicTlsStatus::DuplicateThread;
     if (threads_.size() >= kWin32MaximumDynamicTlsThreads)
         return Win32DynamicTlsStatus::CapacityExceeded;
+    if (teb != nullptr && !teb->ClearDynamicTlsValues()) {
+        return Win32DynamicTlsStatus::TebAccessFailed;
+    }
     try {
         ThreadRecord record{};
         record.context = thread;
+        record.teb = teb;
         threads_.push_back(std::move(record));
     } catch (...) { return Win32DynamicTlsStatus::OutOfMemory; }
     return Win32DynamicTlsStatus::Success;
@@ -953,6 +960,9 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::UnregisterThread(
     const auto found = std::find_if(threads_.begin(), threads_.end(),
         [thread](const ThreadRecord& item) { return item.context == thread; });
     if (found == threads_.end()) return Win32DynamicTlsStatus::ThreadNotFound;
+    if (found->teb != nullptr && !found->teb->ClearDynamicTlsValues()) {
+        return Win32DynamicTlsStatus::TebAccessFailed;
+    }
     threads_.erase(found);
     return Win32DynamicTlsStatus::Success;
 }
@@ -983,8 +993,45 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
     }
-    allocated_[index]=false;
-    for (ThreadRecord& record:threads_) record.values[index]=0U;
+
+    // Snapshot every thread's current value before changing any TEB slot.
+    std::array<std::uint32_t, kWin32MaximumDynamicTlsThreads> previous{};
+    for (std::size_t position = 0U; position < threads_.size(); ++position) {
+        const ThreadRecord& record = threads_[position];
+        if (record.teb != nullptr) {
+            if (!record.teb->GetDynamicTlsValue(index, &previous[position])) {
+                return Win32DynamicTlsStatus::TebAccessFailed;
+            }
+        } else {
+            previous[position] = record.values[index];
+        }
+    }
+
+    // Clear all guest-visible values first. If one write fails, restore the
+    // earlier slots so the allocated index remains usable across all threads.
+    std::size_t cleared = 0U;
+    for (; cleared < threads_.size(); ++cleared) {
+        ThreadRecord& record = threads_[cleared];
+        if (record.teb != nullptr &&
+            !record.teb->SetDynamicTlsValue(index, 0U)) {
+            bool rollback_succeeded = true;
+            for (std::size_t restore = 0U; restore < cleared; ++restore) {
+                ThreadRecord& prior = threads_[restore];
+                if (prior.teb != nullptr &&
+                    !prior.teb->SetDynamicTlsValue(index, previous[restore])) {
+                    rollback_succeeded = false;
+                }
+            }
+            return rollback_succeeded
+                ? Win32DynamicTlsStatus::TebAccessFailed
+                : Win32DynamicTlsStatus::RollbackFailed;
+        }
+    }
+
+    for (ThreadRecord& record : threads_) {
+        record.values[index] = 0U;
+    }
+    allocated_[index] = false;
     return Win32DynamicTlsStatus::Success;
 }
 
@@ -993,29 +1040,43 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::GetValue(
     std::uint32_t* out_value) noexcept {
     if (thread == nullptr || out_value == nullptr)
         return Win32DynamicTlsStatus::InvalidArgument;
-    ThreadRecord* record=FindThread(thread);
+    ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
     if (!IsAllocated(index)) {
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
     }
-    *out_value=record->values[index];
-    return SetFailureLastError(thread,0U);
+
+    std::uint32_t value = 0U;
+    if (record->teb != nullptr) {
+        if (!record->teb->GetDynamicTlsValue(index, &value)) {
+            return Win32DynamicTlsStatus::TebAccessFailed;
+        }
+        record->values[index] = value;
+    } else {
+        value = record->values[index];
+    }
+    *out_value = value;
+    return SetFailureLastError(thread, 0U);
 }
 
 Win32DynamicTlsStatus Win32DynamicTlsManager::SetValue(
     Win32ThreadContext* thread, std::uint32_t index,
     std::uint32_t value) noexcept {
     if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
-    ThreadRecord* record=FindThread(thread);
+    ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
     if (!IsAllocated(index)) {
         const auto error=SetFailureLastError(thread,kWin32ErrorInvalidParameter);
         return error==Win32DynamicTlsStatus::Success
             ? Win32DynamicTlsStatus::IndexNotAllocated : error;
     }
-    record->values[index]=value;
+    if (record->teb != nullptr &&
+        !record->teb->SetDynamicTlsValue(index, value)) {
+        return Win32DynamicTlsStatus::TebAccessFailed;
+    }
+    record->values[index] = value;
     return Win32DynamicTlsStatus::Success;
 }
 
@@ -1040,6 +1101,8 @@ const char* Win32DynamicTlsStatusName(Win32DynamicTlsStatus status) noexcept {
         case Win32DynamicTlsStatus::IndexNotAllocated: return "dynamic TLS index is not allocated";
         case Win32DynamicTlsStatus::OutOfMemory: return "dynamic TLS allocation failed";
         case Win32DynamicTlsStatus::LastErrorUpdateFailed: return "failed to update guest last-error value";
+        case Win32DynamicTlsStatus::TebAccessFailed: return "failed to access guest TEB TLS slots";
+        case Win32DynamicTlsStatus::RollbackFailed: return "failed to restore TEB TLS slots after rollback";
     }
     return "unknown dynamic TLS status";
 }
