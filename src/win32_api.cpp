@@ -979,10 +979,11 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::SetFailureLastError(
 Win32DynamicTlsStatus Win32DynamicTlsManager::RegisterThread(
     Win32ThreadContext* thread, Win32TebContext* teb) noexcept {
     if (thread == nullptr ||
-        (teb != nullptr && teb->GetThreadContext() != thread) ||
-        (peb_ != nullptr && !peb_->OwnsTeb(teb))) {
-        return peb_ != nullptr ? Win32DynamicTlsStatus::PebAccessFailed
-                               : Win32DynamicTlsStatus::InvalidArgument;
+        (teb != nullptr && teb->GetThreadContext() != thread)) {
+        return Win32DynamicTlsStatus::InvalidArgument;
+    }
+    if (peb_ != nullptr && !peb_->OwnsTeb(teb)) {
+        return Win32DynamicTlsStatus::PebAccessFailed;
     }
     if (FindThread(thread) != nullptr) return Win32DynamicTlsStatus::DuplicateThread;
     if (threads_.size() >= kWin32MaximumDynamicTlsThreads)
