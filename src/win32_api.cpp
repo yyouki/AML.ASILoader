@@ -1371,6 +1371,239 @@ bool Win32ModuleContext::ResolveProcedureAddress(
 }
 
 
+Win32MappedImportBindingResult Win32ModuleContext::BindMappedImageSetImports(
+    PeMappedImage* const* images,
+    std::size_t image_count,
+    X86GuestMemory* guest_memory) noexcept {
+    constexpr std::uint16_t kMachineI386 = 0x014cU;
+    constexpr std::size_t kMaximumImportsPerImage = 8192U;
+
+    Win32MappedImportBindingResult result{};
+    if (thread_context_ == nullptr || guest_memory == nullptr ||
+        images == nullptr || image_count == 0U ||
+        image_count > kWin32MaximumMappedImportImages) {
+        result.status = Win32MappedImportBindingStatus::InvalidArgument;
+        return result;
+    }
+
+    struct PendingBinding {
+        PeMappedImage* image = nullptr;
+        std::uint32_t iat_rva = 0U;
+        std::uint32_t guest_iat_address = 0U;
+        std::uint32_t guest_target = 0U;
+        std::array<std::uint8_t, 4U> previous_guest_value{};
+    };
+
+    try {
+        std::set<PeMappedImage*> unique_images;
+        std::set<std::uint32_t> unique_iat_slots;
+        std::vector<PendingBinding> pending;
+        RegisteredModuleImportContext context{this, guest_memory};
+        std::size_t total_imports = 0U;
+
+        // Validate every image and resolve/snapshot every IAT slot before writes.
+        for (std::size_t image_index = 0U; image_index < image_count; ++image_index) {
+            PeMappedImage* image = images[image_index];
+            result.failed_image_index = image_index;
+            result.failed_import_index = static_cast<std::size_t>(-1);
+
+            if (image == nullptr || !unique_images.insert(image).second) {
+                result.status = Win32MappedImportBindingStatus::InvalidArgument;
+                return result;
+            }
+            const std::uint64_t image_end =
+                static_cast<std::uint64_t>(image->guest_base) + image->info.image_size;
+            if (image->guest_base == 0U ||
+                image->info.machine != kMachineI386 ||
+                image->info.image_size == 0U ||
+                image->bytes.size() != image->info.image_size ||
+                image->info.headers_size == 0U ||
+                image->info.headers_size > image->info.image_size ||
+                image_end > 0x100000000ULL ||
+                !guest_memory->IsMapped(
+                    image->guest_base, image->info.headers_size, kGuestMemoryRead) ||
+                image->imports.size() > kMaximumImportsPerImage) {
+                result.status = Win32MappedImportBindingStatus::InvalidImage;
+                return result;
+            }
+
+            // Every dependency entry must refer to a module registered by this context.
+            if (image_index != 0U) {
+                const auto registered = std::find_if(
+                    modules_.begin(), modules_.end(),
+                    [image](const RegisteredModule& module) {
+                        return module.guest_base == image->guest_base &&
+                               module.image_size == image->info.image_size;
+                    });
+                if (registered == modules_.end()) {
+                    result.status = Win32MappedImportBindingStatus::InvalidImage;
+                    return result;
+                }
+            }
+
+            // Reject overlapping image address ranges in the submitted image set.
+            for (std::size_t previous_index = 0U;
+                 previous_index < image_index;
+                 ++previous_index) {
+                const PeMappedImage* previous = images[previous_index];
+                const std::uint64_t previous_end =
+                    static_cast<std::uint64_t>(previous->guest_base) +
+                    previous->info.image_size;
+                if (static_cast<std::uint64_t>(image->guest_base) < previous_end &&
+                    static_cast<std::uint64_t>(previous->guest_base) < image_end) {
+                    result.status = Win32MappedImportBindingStatus::InvalidImage;
+                    return result;
+                }
+            }
+
+            if (image->imports.size() >
+                kWin32MaximumMappedImportBindings - total_imports) {
+                result.status = Win32MappedImportBindingStatus::CapacityExceeded;
+                return result;
+            }
+            total_imports += image->imports.size();
+
+            for (std::size_t import_index = 0U;
+                 import_index < image->imports.size();
+                 ++import_index) {
+                result.failed_import_index = import_index;
+                const PeImportSymbol& symbol = image->imports[import_index];
+                if (symbol.library_name.empty() ||
+                    symbol.library_name.size() > kWin32MaximumModuleNameLength ||
+                    symbol.library_name.find('\0') != std::string::npos ||
+                    !IsValidModuleName(symbol.library_name.c_str()) ||
+                    (!symbol.by_ordinal &&
+                     !IsValidExportName(symbol.function_name)) ||
+                    (symbol.iat_rva & 3U) != 0U ||
+                    symbol.iat_rva > image->bytes.size() ||
+                    image->bytes.size() - symbol.iat_rva < sizeof(std::uint32_t)) {
+                    result.status = Win32MappedImportBindingStatus::InvalidImage;
+                    return result;
+                }
+
+                const std::uint64_t guest_iat =
+                    static_cast<std::uint64_t>(image->guest_base) + symbol.iat_rva;
+                if (guest_iat > std::numeric_limits<std::uint32_t>::max() ||
+                    (guest_iat & 3U) != 0U ||
+                    guest_iat + sizeof(std::uint32_t) > 0x100000000ULL) {
+                    result.status = Win32MappedImportBindingStatus::InvalidImage;
+                    return result;
+                }
+                const std::uint32_t guest_iat_address =
+                    static_cast<std::uint32_t>(guest_iat);
+                if (!unique_iat_slots.insert(guest_iat_address).second) {
+                    result.status = Win32MappedImportBindingStatus::InvalidImage;
+                    return result;
+                }
+
+                if (!guest_memory->IsAddressMapped(
+                        guest_iat_address, sizeof(std::uint32_t))) {
+                    result.status = Win32MappedImportBindingStatus::GuestMemoryAccessFailed;
+                    result.memory_error = GuestMemoryError::Unmapped;
+                    return result;
+                }
+                if (!guest_memory->IsMapped(
+                        guest_iat_address, sizeof(std::uint32_t),
+                        kGuestMemoryRead | kGuestMemoryWrite)) {
+                    result.status = Win32MappedImportBindingStatus::GuestMemoryAccessFailed;
+                    result.memory_error = GuestMemoryError::PermissionDenied;
+                    return result;
+                }
+
+                PendingBinding binding{};
+                binding.image = image;
+                binding.iat_rva = symbol.iat_rva;
+                binding.guest_iat_address = guest_iat_address;
+                const GuestMemoryError read_error = guest_memory->ReadBytes(
+                    guest_iat_address,
+                    binding.previous_guest_value.data(),
+                    binding.previous_guest_value.size());
+                if (read_error != GuestMemoryError::None) {
+                    result.status = Win32MappedImportBindingStatus::GuestMemoryAccessFailed;
+                    result.memory_error = read_error;
+                    return result;
+                }
+
+                const bool resolved = ResolveRegisteredModuleImport(
+                    symbol.library_name.c_str(),
+                    symbol.by_ordinal,
+                    symbol.ordinal,
+                    symbol.function_name.c_str(),
+                    &binding.guest_target,
+                    &context);
+                if (!resolved || binding.guest_target == 0U) {
+                    result.status = Win32MappedImportBindingStatus::ImportResolutionFailed;
+                    result.pe_error = PeMapError::ImportResolutionFailed;
+                    return result;
+                }
+                pending.push_back(binding);
+            }
+        }
+
+        // Commit guest IAT values. On an unexpected write error, restore prior bytes.
+        std::size_t committed_count = 0U;
+        for (const PendingBinding& binding : pending) {
+            std::array<std::uint8_t, 4U> replacement{};
+            for (std::size_t byte = 0U; byte < replacement.size(); ++byte) {
+                replacement[byte] = static_cast<std::uint8_t>(
+                    (binding.guest_target >> (byte * 8U)) & 0xffU);
+            }
+            const GuestMemoryError write_error = guest_memory->WriteBytes(
+                binding.guest_iat_address, replacement.data(), replacement.size());
+            if (write_error != GuestMemoryError::None) {
+                result.status = Win32MappedImportBindingStatus::GuestMemoryWriteFailed;
+                result.memory_error = write_error;
+                result.failed_image_index = static_cast<std::size_t>(
+                    std::find(images, images + image_count, binding.image) - images);
+                result.failed_import_index = static_cast<std::size_t>(
+                    std::find_if(binding.image->imports.begin(),
+                                 binding.image->imports.end(),
+                                 [&binding](const PeImportSymbol& item) {
+                                     return item.iat_rva == binding.iat_rva;
+                                 }) - binding.image->imports.begin());
+                break;
+            }
+            ++committed_count;
+        }
+
+        if (result.status == Win32MappedImportBindingStatus::GuestMemoryWriteFailed) {
+            while (committed_count != 0U) {
+                const PendingBinding& binding = pending[--committed_count];
+                const GuestMemoryError rollback_error = guest_memory->WriteBytes(
+                    binding.guest_iat_address,
+                    binding.previous_guest_value.data(),
+                    binding.previous_guest_value.size());
+                if (rollback_error != GuestMemoryError::None &&
+                    result.rollback_memory_error == GuestMemoryError::None) {
+                    result.rollback_memory_error = rollback_error;
+                }
+            }
+            if (result.rollback_memory_error != GuestMemoryError::None) {
+                result.status = Win32MappedImportBindingStatus::RollbackFailed;
+            }
+            return result;
+        }
+
+        // The guest set is now fully committed; synchronize host-side image copies.
+        for (const PendingBinding& binding : pending) {
+            for (std::size_t byte = 0U; byte < sizeof(binding.guest_target); ++byte) {
+                binding.image->bytes[binding.iat_rva + byte] =
+                    static_cast<std::uint8_t>(
+                        (binding.guest_target >> (byte * 8U)) & 0xffU);
+            }
+        }
+        result.status = Win32MappedImportBindingStatus::Success;
+        result.failed_image_index = static_cast<std::size_t>(-1);
+        result.failed_import_index = static_cast<std::size_t>(-1);
+        result.bound_import_count = pending.size();
+        return result;
+    } catch (...) {
+        result.status = Win32MappedImportBindingStatus::OutOfMemory;
+        result.pe_error = PeMapError::None;
+        return result;
+    }
+}
+
 PeMapError Win32ModuleContext::BindImports(
     PeMappedImage* image,
     const X86GuestMemory* guest_memory) noexcept {
@@ -1433,6 +1666,21 @@ const char* Win32DependencyLoadStatusName(
         case Win32DependencyLoadStatus::RollbackFailed: return "dependency rollback failed";
     }
     return "unknown dependency load status";
+}
+const char* Win32MappedImportBindingStatusName(
+    Win32MappedImportBindingStatus status) noexcept {
+    switch (status) {
+        case Win32MappedImportBindingStatus::Success: return "success";
+        case Win32MappedImportBindingStatus::InvalidArgument: return "invalid mapped import binding argument";
+        case Win32MappedImportBindingStatus::InvalidImage: return "invalid mapped image or IAT metadata";
+        case Win32MappedImportBindingStatus::CapacityExceeded: return "mapped import binding capacity exceeded";
+        case Win32MappedImportBindingStatus::ImportResolutionFailed: return "one or more mapped imports could not be resolved";
+        case Win32MappedImportBindingStatus::GuestMemoryAccessFailed: return "mapped IAT is not readable and writable guest memory";
+        case Win32MappedImportBindingStatus::GuestMemoryWriteFailed: return "unable to commit mapped IAT writes";
+        case Win32MappedImportBindingStatus::RollbackFailed: return "mapped IAT rollback failed";
+        case Win32MappedImportBindingStatus::OutOfMemory: return "unable to allocate mapped import transaction";
+    }
+    return "unknown mapped import binding status";
 }
 
 Win32VirtualMemoryContext::Win32VirtualMemoryContext(

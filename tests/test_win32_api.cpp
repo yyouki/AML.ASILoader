@@ -1278,6 +1278,155 @@ bool TestModuleRegistryBindsImportsAtomically() {
 }
 
 
+void AddNamedExport(aml_asi::PeMappedImage* image,
+                    const std::string& name,
+                    std::uint32_t ordinal,
+                    std::uint32_t function_rva) {
+    image->info.export_directory = {0x2080U, 0x100U};
+    aml_asi::PeExportSymbol symbol{};
+    symbol.names.push_back(name);
+    symbol.ordinal = ordinal;
+    symbol.function_rva = function_rva;
+    image->exports.push_back(symbol);
+}
+
+void AddImport(aml_asi::PeMappedImage* image,
+               const std::string& library,
+               const std::string& function,
+               std::uint32_t iat_rva) {
+    aml_asi::PeImportSymbol symbol{};
+    symbol.library_name = library;
+    symbol.function_name = function;
+    symbol.iat_rva = iat_rva;
+    image->imports.push_back(symbol);
+}
+
+std::uint32_t ReadGuestU32(const aml_asi::X86GuestMemory& memory,
+                           std::uint32_t address) {
+    std::uint8_t bytes[4U]{};
+    if (memory.ReadBytes(address, bytes, sizeof(bytes)) !=
+        aml_asi::GuestMemoryError::None) {
+        return 0U;
+    }
+    return LoadU32(bytes);
+}
+
+bool TestMappedImageSetImportsUpdatesGuestMemoryAtomically() {
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(&thunk_table, &thread_context);
+    aml_asi::X86GuestMemory memory;
+
+    CHECK(thunk_table.AddByName(
+              "kernel32.dll", "GetLastError",
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(thunk_table.Build(&memory, 0x71000000U) ==
+          aml_asi::GuestApiThunkError::None);
+
+    aml_asi::PeMappedImage root = MakeMappableDependencyDll(0x00400000U);
+    aml_asi::PeMappedImage alpha = MakeMappableDependencyDll(0x10000000U);
+    aml_asi::PeMappedImage beta = MakeMappableDependencyDll(0x11000000U);
+    AddImport(&root, "alpha.dll", "AlphaProc", 0x2010U);
+    AddImport(&alpha, "beta.dll", "BetaProc", 0x2014U);
+    AddImport(&beta, "kernel32.dll", "GetLastError", 0x2018U);
+    AddNamedExport(&alpha, "AlphaProc", 1U, 0x1100U);
+    AddNamedExport(&beta, "BetaProc", 2U, 0x1200U);
+
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    const aml_asi::Win32DependencyImage candidates[] = {
+        {"alpha.dll", &alpha},
+        {"beta.dll", &beta},
+    };
+    const aml_asi::Win32DependencyLoadResult load_result =
+        module_context.MapAndRegisterDependencies(root, candidates, 2U, &memory);
+    CHECK(load_result.status == aml_asi::Win32DependencyLoadStatus::Success);
+    CHECK(load_result.loaded_module_count == 2U);
+
+    aml_asi::PeMappedImage* image_set[] = {&root, &alpha, &beta};
+    const aml_asi::Win32MappedImportBindingResult bind_result =
+        module_context.BindMappedImageSetImports(image_set, 3U, &memory);
+    CHECK(bind_result.status ==
+          aml_asi::Win32MappedImportBindingStatus::Success);
+    CHECK(bind_result.bound_import_count == 3U);
+
+    aml_asi::GuestApiThunkInfo kernel_thunk{};
+    CHECK(thunk_table.GetThunkInfo(0U, &kernel_thunk));
+    CHECK(ReadGuestU32(memory, root.guest_base + 0x2010U) ==
+          alpha.guest_base + 0x1100U);
+    CHECK(ReadGuestU32(memory, alpha.guest_base + 0x2014U) ==
+          beta.guest_base + 0x1200U);
+    CHECK(ReadGuestU32(memory, beta.guest_base + 0x2018U) ==
+          kernel_thunk.guest_address);
+    CHECK(LoadU32(root.bytes.data() + 0x2010U) ==
+          alpha.guest_base + 0x1100U);
+    CHECK(LoadU32(alpha.bytes.data() + 0x2014U) ==
+          beta.guest_base + 0x1200U);
+    CHECK(LoadU32(beta.bytes.data() + 0x2018U) ==
+          kernel_thunk.guest_address);
+
+    CHECK(module_context.UnregisterMappedModule(alpha.guest_base));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(alpha, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.UnregisterMappedModule(beta.guest_base));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(beta, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(thunk_table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
+bool TestMappedImageSetImportResolutionFailureChangesNothing() {
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext module_context(nullptr, &thread_context);
+    aml_asi::X86GuestMemory memory;
+
+    aml_asi::PeMappedImage dependency = MakeMappableDependencyDll(0x10000000U);
+    AddNamedExport(&dependency, "ExistingProc", 7U, 0x1100U);
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(dependency, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule(
+              "dependency.dll", dependency, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+
+    aml_asi::PeMappedImage root = MakeMappableDependencyDll(0x00400000U);
+    aml_asi::PeMappedImage dependent = MakeMappableDependencyDll(0x11000000U);
+    AddImport(&root, "dependency.dll", "ExistingProc", 0x2010U);
+    AddImport(&dependent, "dependency.dll", "MissingProc", 0x2014U);
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(dependent, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.RegisterMappedModule(
+              "dependent.dll", dependent, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+
+    aml_asi::PeMappedImage* image_set[] = {&root, &dependent};
+    const aml_asi::Win32MappedImportBindingResult bind_result =
+        module_context.BindMappedImageSetImports(image_set, 2U, &memory);
+    CHECK(bind_result.status ==
+          aml_asi::Win32MappedImportBindingStatus::ImportResolutionFailed);
+    CHECK(bind_result.pe_error == aml_asi::PeMapError::ImportResolutionFailed);
+    CHECK(bind_result.failed_image_index == 1U);
+    CHECK(bind_result.failed_import_index == 0U);
+    CHECK(ReadGuestU32(memory, root.guest_base + 0x2010U) == 0U);
+    CHECK(ReadGuestU32(memory, dependent.guest_base + 0x2014U) == 0U);
+    CHECK(LoadU32(root.bytes.data() + 0x2010U) == 0U);
+    CHECK(LoadU32(dependent.bytes.data() + 0x2014U) == 0U);
+
+    CHECK(module_context.UnregisterMappedModule(dependent.guest_base));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(dependent, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(root, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(module_context.UnregisterMappedModule(dependency.guest_base));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(dependency, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
 bool TestDependencyPlannerReturnsDependencyFirstOrder() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::Win32ThreadContext thread_context;
@@ -1601,6 +1750,8 @@ int main() {
         !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
         !TestKernel32ModuleAndProcedureLookup() ||
         !TestModuleRegistryBindsImportsAtomically() ||
+        !TestMappedImageSetImportsUpdatesGuestMemoryAtomically() ||
+        !TestMappedImageSetImportResolutionFailureChangesNothing() ||
         !TestDependencyPlannerReturnsDependencyFirstOrder() ||
         !TestDependencyLoaderMapsAndRegistersInDependencyOrder() ||
         !TestDependencyLoaderRollsBackAfterMappingFailure() ||
@@ -1609,6 +1760,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (10 cases).\n";
+    std::cout << "All Win32 API tests passed (12 cases).\n";
     return 0;
 }
