@@ -50,6 +50,58 @@ struct DllLifecycleEvent {
 
 aml_asi::PeMappedImage MakeMappablePeImage(std::uint32_t guest_base);
 
+struct TlsCallbackEvent {
+    std::uint32_t callback_address = 0U;
+    std::uint32_t module_handle = 0U;
+    std::uint32_t reason = 0U;
+    std::uint32_t reserved = 0U;
+};
+
+class TlsCallbackRecordingBackend final : public aml_asi::X86ExecutionBackend {
+public:
+    explicit TlsCallbackRecordingBackend(std::uint32_t expected_stack_top,
+                                         bool fail = false)
+        : expected_stack_top_(expected_stack_top), fail_(fail) {}
+
+    aml_asi::X86ExecutionResult Execute(
+        aml_asi::X86CpuState* cpu,
+        aml_asi::X86GuestMemory* memory,
+        const aml_asi::X86ExecutionOptions& options) override {
+        if (cpu == nullptr || memory == nullptr) {
+            return {aml_asi::X86ExecutionStatus::InvalidState, 0U, 0U};
+        }
+        std::uint8_t frame[16U]{};
+        if (memory->ReadBytes(cpu->esp, frame, sizeof(frame)) !=
+            aml_asi::GuestMemoryError::None) {
+            return {aml_asi::X86ExecutionStatus::MemoryFault, 0U, cpu->esp};
+        }
+        events.push_back({
+            cpu->eip, ReadU32(frame + 4U),
+            ReadU32(frame + 8U), ReadU32(frame + 12U)
+        });
+        frame_valid =
+            ReadU32(frame) == options.stop_address &&
+            ReadU32(frame + 12U) == 0U &&
+            cpu->eflags == 0x202U;
+        if (fail_) {
+            return {aml_asi::X86ExecutionStatus::BackendError, 3U, cpu->eip};
+        }
+
+        // TLS callbacks return VOID; deliberately leave EAX as zero.
+        cpu->eax = 0U;
+        cpu->eip = options.stop_address;
+        cpu->esp = expected_stack_top_;
+        return {aml_asi::X86ExecutionStatus::StopAddressReached, 7U, 0U};
+    }
+
+    std::vector<TlsCallbackEvent> events;
+    bool frame_valid = false;
+
+private:
+    std::uint32_t expected_stack_top_;
+    bool fail_;
+};
+
 class DllLifecycleBackend final : public aml_asi::X86ExecutionBackend {
 public:
     explicit DllLifecycleBackend(std::uint32_t stack_top,
@@ -877,6 +929,75 @@ bool TestPeImageUnmappingPreflightsAllRegionsBeforeChangingMemory() {
 
 }  // namespace
 
+bool TestPeTlsCallbackUsesStdcallArgumentsAndValidatesMetadata() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::PeMappedImage image = MakeMappablePeImage(0x00400000U);
+    image.info.tls_directory.rva = 0x2080U;
+    image.info.tls_directory.size = 24U;
+    image.tls.callback_rvas = {0x1100U, 0x1200U, 0x2000U};
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+
+    const aml_asi::TlsCallbackCallOptions options{};
+    const std::uint32_t stack_top =
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size);
+    TlsCallbackRecordingBackend backend(stack_top);
+
+    for (std::uint32_t reason = 0U; reason <= 3U; ++reason) {
+        aml_asi::TlsCallbackCallOptions call_options = options;
+        call_options.reason =
+            static_cast<aml_asi::TlsCallbackReason>(reason);
+        call_options.initial_segments.fs.selector = 0x3bU;
+        call_options.initial_segments.fs.base = 0x7ffde000U;
+
+        const aml_asi::TlsCallbackResult result =
+            aml_asi::RunPe32TlsCallback(
+                image, 0x1100U, &memory, &backend, call_options);
+        CHECK(result.status == aml_asi::TlsCallbackStatus::Success);
+        CHECK(result.execution_status ==
+              aml_asi::X86ExecutionStatus::StopAddressReached);
+        CHECK(result.instructions_executed == 7U);
+        CHECK(result.cleanup_memory_error ==
+              aml_asi::GuestMemoryError::None);
+        CHECK(backend.events.back().callback_address ==
+              image.guest_base + 0x1100U);
+        CHECK(backend.events.back().module_handle == image.guest_base);
+        CHECK(backend.events.back().reason == reason);
+        CHECK(backend.events.back().reserved == 0U);
+        CHECK(backend.frame_valid);
+        CHECK(!memory.IsAddressMapped(options.stack_base, options.stack_size));
+    }
+
+    // A valid executable address is still rejected unless it came from the
+    // parser's null-terminated callback list.
+    const std::size_t call_count = backend.events.size();
+    const auto unregistered = aml_asi::RunPe32TlsCallback(
+        image, 0x1300U, &memory, &backend, options);
+    CHECK(unregistered.status ==
+          aml_asi::TlsCallbackStatus::CallbackNotRegistered);
+    CHECK(backend.events.size() == call_count);
+
+    // Metadata that points into a mapped but non-executable data section fails.
+    const auto non_executable = aml_asi::RunPe32TlsCallback(
+        image, 0x2000U, &memory, &backend, options);
+    CHECK(non_executable.status ==
+          aml_asi::TlsCallbackStatus::CallbackNotExecutable);
+    CHECK(backend.events.size() == call_count);
+
+    TlsCallbackRecordingBackend failing_backend(stack_top, true);
+    const auto failed = aml_asi::RunPe32TlsCallback(
+        image, 0x1200U, &memory, &failing_backend, options);
+    CHECK(failed.status == aml_asi::TlsCallbackStatus::ExecutionFailed);
+    CHECK(failed.execution_status == aml_asi::X86ExecutionStatus::BackendError);
+    CHECK(failed.cleanup_memory_error ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(!memory.IsAddressMapped(options.stack_base, options.stack_size));
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
 bool TestDllLifecycleAttachesDependencyFirstAndDetachesReverse() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::DllMainCallOptions options{};
@@ -1046,6 +1167,7 @@ int main() {
         TestDllMainForwardsSoftwareInterruptCallback() &&
         TestDllMainFailsWhenSoftwareInterruptIsRejected() &&
         TestBackendFailureDoesNotReportDllSuccess() &&
+        TestPeTlsCallbackUsesStdcallArgumentsAndValidatesMetadata() &&
         TestDllLifecycleAttachesDependencyFirstAndDetachesReverse() &&
         TestDllLifecycleRejectRollsBackPreviouslyAttachedModules() &&
         TestDllLifecycleDetachFailureRetainsRetryableState();
@@ -1053,6 +1175,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (22 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (23 cases).\n";
     return 0;
 }
