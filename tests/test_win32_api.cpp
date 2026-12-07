@@ -2281,6 +2281,16 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
         return true;
     };
 
+    const auto write_u32 = [&](std::uint32_t address, std::uint32_t new_value) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        for (std::size_t index = 0U; index < sizeof(new_value); ++index) {
+            bytes[index] = static_cast<std::uint8_t>(
+                (new_value >> (index * 8U)) & 0xffU);
+        }
+        return memory.WriteBytes(address, bytes, sizeof(bytes)) ==
+               aml_asi::GuestMemoryError::None;
+    };
+
     std::uint8_t being_debugged = 0U;
     CHECK(memory.ReadBytes(peb_address +
               aml_asi::kWin32Peb32BeingDebuggedOffset,
@@ -2340,6 +2350,15 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
     aml_asi::Win32DynamicTlsManager manager;
     CHECK(manager.BindProcessPeb(&peb) ==
           aml_asi::Win32DynamicTlsStatus::Success);
+    constexpr std::uint32_t wrong_peb_address = 0x51000000U;
+    CHECK(write_u32(first_teb.GetTebAddress() + aml_asi::kWin32Teb32PebOffset,
+                    wrong_peb_address));
+    CHECK(!peb.OwnsTeb(&first_teb));
+    CHECK(manager.RegisterThread(&first_context, &first_teb) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(write_u32(first_teb.GetTebAddress() + aml_asi::kWin32Teb32PebOffset,
+                    peb_address));
+    CHECK(peb.OwnsTeb(&first_teb));
     CHECK(manager.RegisterThread(&first_context) ==
           aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
     CHECK(manager.RegisterThread(&first_context, &second_teb) ==
@@ -2392,6 +2411,26 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
           value == 0x11112222U);
     CHECK(second_teb.GetDynamicTlsValue(expansion_index, &value) &&
           value == 0x33334444U);
+
+    // Guest writes to a registered worker's live PEB pointer invalidate
+    // process-wide dynamic TLS operations until the binding is restored.
+    CHECK(write_u32(second_teb.GetTebAddress() + aml_asi::kWin32Teb32PebOffset,
+                    wrong_peb_address));
+    CHECK(!peb.OwnsTeb(&second_teb));
+    std::uint32_t rejected_index = 0xffffffffU;
+    CHECK(manager.Allocate(&first_context, &rejected_index) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(manager.GetValue(&first_context, expansion_index, &value) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(manager.SetValue(&first_context, expansion_index, 0x55556666U) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(manager.Free(&first_context, expansion_index) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(write_u32(second_teb.GetTebAddress() + aml_asi::kWin32Teb32PebOffset,
+                    peb_address));
+    CHECK(peb.OwnsTeb(&second_teb));
+    CHECK(manager.GetValue(&first_context, expansion_index, &value) ==
+          aml_asi::Win32DynamicTlsStatus::Success && value == 0x11112222U);
 
     CHECK(manager.Free(&first_context, expansion_index) ==
           aml_asi::Win32DynamicTlsStatus::Success);
