@@ -126,6 +126,11 @@ private:
 GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
                                              X86GuestMemory* memory);
 
+// Unmaps only the exact header/section regions produced by MapPe32ImageIntoGuestMemory.
+// It preflights every region before removing any, and refuses split or modified regions.
+GuestMemoryError UnmapPe32ImageFromGuestMemory(const PeMappedImage& image,
+                                               X86GuestMemory* memory);
+
 struct X86CpuState {
     std::uint32_t eax = 0;
     std::uint32_t ebx = 0;
