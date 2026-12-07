@@ -1093,6 +1093,90 @@ Win32DependencyPlanStatus Win32ModuleContext::BuildDependencyLoadOrder(
 }
 
 
+Win32DependencyLoadResult Win32ModuleContext::MapAndRegisterDependencies(
+    const PeMappedImage& root_image,
+    const Win32DependencyImage* candidates,
+    std::size_t candidate_count,
+    X86GuestMemory* guest_memory) noexcept {
+    Win32DependencyLoadResult result{};
+    if (thread_context_ == nullptr || guest_memory == nullptr ||
+        (candidate_count != 0U && candidates == nullptr)) {
+        result.status = Win32DependencyLoadStatus::InvalidArgument;
+        return result;
+    }
+
+    std::vector<std::size_t> load_order;
+    result.plan_status = BuildDependencyLoadOrder(
+        root_image, candidates, candidate_count, &load_order);
+    if (result.plan_status != Win32DependencyPlanStatus::Success) {
+        result.status = Win32DependencyLoadStatus::PlanFailed;
+        return result;
+    }
+    result.status = Win32DependencyLoadStatus::Success;
+
+    std::size_t loaded_count = 0U;
+    for (const std::size_t candidate_index : load_order) {
+        const Win32DependencyImage& candidate = candidates[candidate_index];
+
+        GuestMemoryError mapping_error = GuestMemoryError::None;
+        try {
+            mapping_error = MapPe32ImageIntoGuestMemory(
+                *candidate.image, guest_memory);
+        } catch (...) {
+            // The mapper allocates its rollback list before mapping the first region.
+            mapping_error = GuestMemoryError::OutOfMemory;
+        }
+        if (mapping_error != GuestMemoryError::None) {
+            result.status = Win32DependencyLoadStatus::ImageMappingFailed;
+            result.memory_error = mapping_error;
+            result.failed_candidate_index = candidate_index;
+            break;
+        }
+
+        result.registration_status = RegisterMappedModule(
+            candidate.module_name.c_str(), *candidate.image, guest_memory);
+        if (result.registration_status != Win32ModuleRegistrationStatus::Success) {
+            result.status = Win32DependencyLoadStatus::ModuleRegistrationFailed;
+            result.failed_candidate_index = candidate_index;
+            // The current image was mapped but did not enter the registry.
+            result.rollback_memory_error = UnmapPe32ImageFromGuestMemory(
+                *candidate.image, guest_memory);
+            break;
+        }
+
+        ++loaded_count;
+    }
+
+    result.loaded_module_count = loaded_count;
+    if (result.status == Win32DependencyLoadStatus::Success) {
+        return result;
+    }
+
+    // Roll back only modules registered by this transaction, in reverse load order.
+    while (loaded_count != 0U) {
+        const std::size_t candidate_index = load_order[--loaded_count];
+        const PeMappedImage& image = *candidates[candidate_index].image;
+        if (!UnregisterMappedModule(image.guest_base)) {
+            // Keep its guest mapping intact if registry removal unexpectedly fails.
+            result.rollback_registry_error = true;
+            continue;
+        }
+
+        const GuestMemoryError unmap_error =
+            UnmapPe32ImageFromGuestMemory(image, guest_memory);
+        if (unmap_error != GuestMemoryError::None &&
+            result.rollback_memory_error == GuestMemoryError::None) {
+            result.rollback_memory_error = unmap_error;
+        }
+    }
+
+    if (result.rollback_registry_error ||
+        result.rollback_memory_error != GuestMemoryError::None) {
+        result.status = Win32DependencyLoadStatus::RollbackFailed;
+    }
+    return result;
+}
+
 std::uint32_t Win32ModuleContext::GetModuleHandleA(
     const char* module_name) noexcept {
     if (module_name == nullptr || module_name[0] == '\0') {
@@ -1336,6 +1420,19 @@ const char* Win32DependencyPlanStatusName(
         case Win32DependencyPlanStatus::OutOfMemory: return "unable to allocate dependency plan";
     }
     return "unknown dependency plan status";
+}
+
+const char* Win32DependencyLoadStatusName(
+    Win32DependencyLoadStatus status) noexcept {
+    switch (status) {
+        case Win32DependencyLoadStatus::Success: return "success";
+        case Win32DependencyLoadStatus::InvalidArgument: return "invalid dependency load argument";
+        case Win32DependencyLoadStatus::PlanFailed: return "dependency preflight failed";
+        case Win32DependencyLoadStatus::ImageMappingFailed: return "dependency image mapping failed";
+        case Win32DependencyLoadStatus::ModuleRegistrationFailed: return "dependency module registration failed";
+        case Win32DependencyLoadStatus::RollbackFailed: return "dependency rollback failed";
+    }
+    return "unknown dependency load status";
 }
 
 Win32VirtualMemoryContext::Win32VirtualMemoryContext(

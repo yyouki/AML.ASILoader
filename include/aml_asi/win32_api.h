@@ -111,6 +111,30 @@ enum class Win32DependencyPlanStatus : std::uint8_t {
     OutOfMemory,
 };
 
+enum class Win32DependencyLoadStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    PlanFailed,
+    ImageMappingFailed,
+    ModuleRegistrationFailed,
+    RollbackFailed,
+};
+
+// Describes a dependency map/register transaction. On failure,
+// loaded_module_count is the number successfully registered before the failure.
+// rollback_memory_error and rollback_registry_error report incomplete cleanup.
+struct Win32DependencyLoadResult {
+    Win32DependencyLoadStatus status = Win32DependencyLoadStatus::InvalidArgument;
+    Win32DependencyPlanStatus plan_status = Win32DependencyPlanStatus::Success;
+    GuestMemoryError memory_error = GuestMemoryError::None;
+    Win32ModuleRegistrationStatus registration_status =
+        Win32ModuleRegistrationStatus::Success;
+    GuestMemoryError rollback_memory_error = GuestMemoryError::None;
+    bool rollback_registry_error = false;
+    std::size_t failed_candidate_index = static_cast<std::size_t>(-1);
+    std::size_t loaded_module_count = 0U;
+};
+
 // A parsed dependency candidate. The planner returns candidate indices in
 // dependency-first order; it does not map, register, bind, or execute images.
 struct Win32DependencyImage {
@@ -153,6 +177,15 @@ public:
         std::size_t candidate_count,
         std::vector<std::size_t>* out_load_order) const noexcept;
 
+    // Maps and registers all required candidate DLLs in dependency-first order.
+    // On failure, it unregisters and unmaps completed candidates in reverse order.
+    // It does not bind imports or invoke DllMain; callers do those steps separately.
+    Win32DependencyLoadResult MapAndRegisterDependencies(
+        const PeMappedImage& root_image,
+        const Win32DependencyImage* candidates,
+        std::size_t candidate_count,
+        X86GuestMemory* guest_memory) noexcept;
+
 
     // Resolves kernel32.dll to its thunk table, or a registered PE DLL to its
     // guest image base. A null name (main executable lookup) is unsupported.
@@ -193,6 +226,8 @@ const char* Win32ModuleRegistrationStatusName(
 
 const char* Win32DependencyPlanStatusName(
     Win32DependencyPlanStatus status) noexcept;
+const char* Win32DependencyLoadStatusName(
+    Win32DependencyLoadStatus status) noexcept;
 
 // A bounded virtual address arena backed only by X86GuestMemory. It never
 // allocates or changes protection on native Android process memory.
