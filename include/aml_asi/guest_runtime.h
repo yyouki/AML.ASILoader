@@ -8,6 +8,10 @@
 
 namespace aml_asi {
 
+class Win32TebContext;
+class Win32StaticTlsManager;
+enum class Win32StaticTlsStatus : std::uint8_t;
+
 using GuestMemoryPermissions = std::uint8_t;
 
 constexpr GuestMemoryPermissions kGuestMemoryRead = 1U << 0U;
@@ -220,6 +224,8 @@ public:
 enum class DllMainReason : std::uint32_t {
     ProcessDetach = 0U,
     ProcessAttach = 1U,
+    ThreadAttach = 2U,
+    ThreadDetach = 3U,
 };
 
 struct DllMainCallOptions {
@@ -269,8 +275,8 @@ struct DllEntryResult {
 };
 
 // Executes the PE32 DLL entry point using the Windows x86 stdcall ABI.
-// Supports DLL_PROCESS_ATTACH and DLL_PROCESS_DETACH; the latter ignores
-// DllMain's BOOL return value. The image must be a metadata-consistent PE32/I386
+// Supports all four process/thread attach and detach notifications. Only
+// DLL_PROCESS_ATTACH interprets DllMain's BOOL return value. The image must be a metadata-consistent PE32/I386
 // IMAGE_FILE_DLL. The caller must map the image and mark its entry-point region
 // executable.
 DllEntryResult RunPe32DllMain(const PeMappedImage& image,
@@ -342,6 +348,7 @@ enum class Pe32DllLifecycleStatus : std::uint8_t {
     TlsCallbackAttachFailed,
     DetachFailed,
     TlsCallbackDetachFailed,
+    ThreadStillAttached,
     RollbackFailed,
     OutOfMemory,
 };
@@ -357,12 +364,41 @@ struct Pe32DllLifecycleResult {
     std::size_t detached_module_count = 0U;
 };
 
-// Coordinates process TLS callback and DllMain attach/detach. Dependencies must
-// be supplied in dependency-first order; the root is attached last and detached
-// first. TLS callbacks run in PE array order before DllMain for each module.
-// Failed callback detach operations retain per-module progress for retry.
-// The caller owns mappings/registrations; images must remain valid until Detach
-// completes. This class does not map, register, or bind images.
+enum class Pe32DllThreadLifecycleStatus : std::uint8_t {
+    Success = 0,
+    InvalidArgument,
+    ProcessNotAttached,
+    ProcessStillAttached,
+    DuplicateThread,
+    ThreadNotFound,
+    StaticTlsRegistrationFailed,
+    StaticTlsUnregistrationFailed,
+    TlsCallbackAttachFailed,
+    DllMainAttachFailed,
+    TlsCallbackDetachFailed,
+    DllMainDetachFailed,
+    RollbackFailed,
+    OutOfMemory,
+};
+
+struct Pe32DllThreadLifecycleResult {
+    Pe32DllThreadLifecycleStatus status =
+        Pe32DllThreadLifecycleStatus::InvalidArgument;
+    Win32StaticTlsStatus static_tls_status{};
+    DllEntryResult entry_result{};
+    DllEntryResult rollback_entry_result{};
+    TlsCallbackResult tls_callback_result{};
+    TlsCallbackResult rollback_tls_callback_result{};
+    std::size_t failed_image_index = static_cast<std::size_t>(-1);
+    std::size_t attached_module_count = 0U;
+    std::size_t detached_module_count = 0U;
+};
+
+// Coordinates process and per-thread DLL notifications. Dependencies must be
+// supplied in dependency-first order. Static TLS modules must be registered with
+// Win32StaticTlsManager before registering a TEB; images/TEBs must remain alive
+// until their respective detach/unregister operations complete. The first
+// process thread is registered without DLL_THREAD_ATTACH notifications.
 class Pe32DllLifecycle final {
 public:
     Pe32DllLifecycle(X86GuestMemory* memory,
@@ -373,6 +409,26 @@ public:
         const PeMappedImage* const* dependencies_in_load_order,
         std::size_t dependency_count,
         const DllMainCallOptions& options = {}) noexcept;
+
+    // Register the thread that receives DLL_PROCESS_ATTACH. This allocates its
+    // static TLS blocks but deliberately does not send DLL_THREAD_ATTACH.
+    Pe32DllThreadLifecycleResult RegisterInitialThread(
+        Win32TebContext* teb,
+        Win32StaticTlsManager* tls_manager) noexcept;
+
+    // Register a newly created thread, then notify attached modules in load order.
+    Pe32DllThreadLifecycleResult AttachThread(
+        Win32TebContext* teb,
+        Win32StaticTlsManager* tls_manager,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    // Notify modules in reverse load order, then release this TEB's static TLS.
+    // The initial process thread may only be unregistered after process Detach.
+    Pe32DllThreadLifecycleResult DetachThread(
+        Win32TebContext* teb,
+        const DllMainCallOptions& options = {}) noexcept;
+
+    std::size_t GetAttachedThreadCount() const noexcept;
 
     // reserved is forwarded to DLL_PROCESS_DETACH (normally zero; nonzero
     // indicates process termination). A failed detach retains remaining state.
@@ -392,17 +448,38 @@ private:
         bool dllmain_detach_pending = false;
     };
 
+    struct ThreadImageProgress {
+        std::size_t tls_callbacks_attached = 0U;
+        std::size_t tls_callbacks_detached = 0U;
+        bool dllmain_attached = false;
+    };
+
+    struct AttachedThread {
+        Win32TebContext* teb = nullptr;
+        Win32StaticTlsManager* tls_manager = nullptr;
+        bool initial_thread = false;
+        bool registered_with_tls_manager = false;
+        std::vector<ThreadImageProgress> images;
+    };
+
     bool DetachAttachedImage(AttachedImage* attached,
                              const DllMainCallOptions& options,
                              Pe32DllLifecycleResult* result,
                              bool rollback) noexcept;
+    bool DetachThreadRecord(AttachedThread* thread,
+                            const DllMainCallOptions& options,
+                            Pe32DllThreadLifecycleResult* result,
+                            bool rollback) noexcept;
 
     X86GuestMemory* memory_;
     X86ExecutionBackend* backend_;
     std::vector<AttachedImage> attached_images_;
+    std::vector<AttachedThread> attached_threads_;
 };
 
 const char* Pe32DllLifecycleStatusName(Pe32DllLifecycleStatus status) noexcept;
+const char* Pe32DllThreadLifecycleStatusName(
+    Pe32DllThreadLifecycleStatus status) noexcept;
 
 const char* GuestMemoryErrorName(GuestMemoryError error) noexcept;
 const char* DllEntrySetupErrorName(DllEntrySetupError error) noexcept;
