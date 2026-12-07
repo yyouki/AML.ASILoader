@@ -1232,6 +1232,89 @@ Pe32DllLifecycle::Pe32DllLifecycle(
     X86ExecutionBackend* backend) noexcept
     : memory_(memory), backend_(backend) {}
 
+bool Pe32DllLifecycle::DetachAttachedImage(
+    AttachedImage* attached,
+    const DllMainCallOptions& options,
+    Pe32DllLifecycleResult* result,
+    bool rollback) noexcept {
+    if (attached == nullptr || attached->image == nullptr || result == nullptr ||
+        memory_ == nullptr || backend_ == nullptr) {
+        return false;
+    }
+
+    TlsCallbackCallOptions tls_options{};
+    tls_options.stack_base = options.stack_base;
+    tls_options.stack_size = options.stack_size;
+    tls_options.return_address = options.return_address;
+    tls_options.instruction_limit = options.instruction_limit;
+    tls_options.reason = TlsCallbackReason::ProcessDetach;
+    tls_options.software_interrupt_handler =
+        options.software_interrupt_handler;
+    tls_options.software_interrupt_user_data =
+        options.software_interrupt_user_data;
+    tls_options.initial_segments = options.initial_segments;
+
+    // TLS callbacks are notified before DllMain and in their PE array order.
+    while (attached->tls_callbacks_detached <
+           attached->tls_callbacks_attached) {
+        const std::size_t callback_index =
+            attached->tls_callbacks_detached;
+        if (callback_index >= attached->image->tls.callback_rvas.size()) {
+            TlsCallbackResult failure{};
+            failure.status = TlsCallbackStatus::CallbackNotRegistered;
+            if (rollback) {
+                result->rollback_tls_callback_result = failure;
+                result->status = Pe32DllLifecycleStatus::RollbackFailed;
+            } else {
+                result->tls_callback_result = failure;
+                result->status = Pe32DllLifecycleStatus::TlsCallbackDetachFailed;
+                result->failed_image_index = attached->source_index;
+            }
+            return false;
+        }
+
+        result->tls_callback_result = RunPe32TlsCallback(
+            *attached->image,
+            attached->image->tls.callback_rvas[callback_index],
+            memory_, backend_, tls_options);
+        if (result->tls_callback_result.status !=
+            TlsCallbackStatus::Success) {
+            if (rollback) {
+                result->rollback_tls_callback_result =
+                    result->tls_callback_result;
+                result->status = Pe32DllLifecycleStatus::RollbackFailed;
+            } else {
+                result->status =
+                    Pe32DllLifecycleStatus::TlsCallbackDetachFailed;
+                result->failed_image_index = attached->source_index;
+            }
+            return false;
+        }
+        ++attached->tls_callbacks_detached;
+    }
+
+    if (attached->dllmain_attached || attached->dllmain_detach_pending) {
+        DllMainCallOptions detach_options = options;
+        detach_options.reason = DllMainReason::ProcessDetach;
+        result->entry_result = RunPe32DllMain(
+            *attached->image, memory_, backend_, detach_options);
+        if (result->entry_result.status != DllEntryStatus::Accepted) {
+            if (rollback) {
+                result->rollback_entry_result = result->entry_result;
+                result->status = Pe32DllLifecycleStatus::RollbackFailed;
+            } else {
+                result->status = Pe32DllLifecycleStatus::DetachFailed;
+                result->failed_image_index = attached->source_index;
+            }
+            return false;
+        }
+        attached->dllmain_attached = false;
+        attached->dllmain_detach_pending = false;
+    }
+
+    return true;
+}
+
 Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
     const PeMappedImage& root_image,
     const PeMappedImage* const* dependencies_in_load_order,
@@ -1239,6 +1322,7 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
     const DllMainCallOptions& options) noexcept {
     Pe32DllLifecycleResult result{};
     constexpr std::size_t kMaximumDependencies = 256U;
+    constexpr std::size_t kMaximumTlsCallbacks = 128U;
     constexpr std::uint16_t kMachineI386 = 0x014cU;
     constexpr std::uint64_t kAddressSpaceSize = 0x100000000ULL;
 
@@ -1273,7 +1357,8 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
                 image->info.image_size == 0U ||
                 image->bytes.size() != image->info.image_size ||
                 image->info.headers_size == 0U ||
-                image->info.headers_size > image->info.image_size) {
+                image->info.headers_size > image->info.image_size ||
+                image->tls.callback_rvas.size() > kMaximumTlsCallbacks) {
                 result.failed_image_index = source_index;
                 result.status = Pe32DllLifecycleStatus::InvalidArgument;
                 return false;
@@ -1314,7 +1399,7 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
             return true;
         };
 
-        // Dependencies use the dependency-first plan order; root attaches last.
+        // Dependencies use dependency-first order; the root attaches last.
         for (std::size_t index = 0U; index < dependency_count; ++index) {
             if (!append_image(dependencies_in_load_order[index], index + 1U)) {
                 return result;
@@ -1324,13 +1409,9 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
             return result;
         }
 
-        std::size_t callable_image_count = 0U;
-        for (const OrderedImage& item : ordered) {
-            if (item.image->entry_point != 0U) {
-                ++callable_image_count;
-            }
-        }
-        attached_images_.reserve(callable_image_count);
+        // Reserve before guest execution so recording successful attach progress
+        // cannot allocate after callbacks or DllMain have already run.
+        attached_images_.reserve(ordered.size());
 
         DllMainCallOptions attach_options = options;
         attach_options.reason = DllMainReason::ProcessAttach;
@@ -1338,21 +1419,71 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
         result.status = Pe32DllLifecycleStatus::Success;
 
         for (const OrderedImage& item : ordered) {
-            if (item.image->entry_point == 0U) {
-                continue;  // A DLL without an entry point has no DllMain to call.
-            }
+            const PeMappedImage& image = *item.image;
+            AttachedImage current{};
+            current.image = &image;
+            current.source_index = item.source_index;
 
-            result.entry_result = RunPe32DllMain(
-                *item.image, memory_, backend_, attach_options);
-            if (result.entry_result.status != DllEntryStatus::Accepted) {
-                result.failed_image_index = item.source_index;
-                result.status =
-                    result.entry_result.status == DllEntryStatus::Rejected
-                        ? Pe32DllLifecycleStatus::AttachRejected
-                        : Pe32DllLifecycleStatus::AttachFailed;
+            TlsCallbackCallOptions tls_options{};
+            tls_options.stack_base = options.stack_base;
+            tls_options.stack_size = options.stack_size;
+            tls_options.return_address = options.return_address;
+            tls_options.instruction_limit = options.instruction_limit;
+            tls_options.reason = TlsCallbackReason::ProcessAttach;
+            tls_options.software_interrupt_handler =
+                options.software_interrupt_handler;
+            tls_options.software_interrupt_user_data =
+                options.software_interrupt_user_data;
+            tls_options.initial_segments = options.initial_segments;
+
+            // The PE callback array is invoked in the order it records addresses.
+            for (const std::uint32_t callback_rva : image.tls.callback_rvas) {
+                result.tls_callback_result = RunPe32TlsCallback(
+                    image, callback_rva, memory_, backend_, tls_options);
+                if (result.tls_callback_result.status !=
+                    TlsCallbackStatus::Success) {
+                    result.failed_image_index = item.source_index;
+                    result.status =
+                        Pe32DllLifecycleStatus::TlsCallbackAttachFailed;
+                    break;
+                }
+                ++current.tls_callbacks_attached;
+            }
+            if (result.status != Pe32DllLifecycleStatus::Success) {
+                if (current.tls_callbacks_attached != 0U) {
+                    attached_images_.push_back(current);
+                }
                 break;
             }
-            attached_images_.push_back({item.image, item.source_index});
+
+            if (image.entry_point != 0U) {
+                result.entry_result = RunPe32DllMain(
+                    image, memory_, backend_, attach_options);
+                if (result.entry_result.status != DllEntryStatus::Accepted) {
+                    result.failed_image_index = item.source_index;
+                    result.status =
+                        result.entry_result.status == DllEntryStatus::Rejected
+                            ? Pe32DllLifecycleStatus::AttachRejected
+                            : Pe32DllLifecycleStatus::AttachFailed;
+
+                    // Windows sends PROCESS_DETACH after a rejected
+                    // DLL_PROCESS_ATTACH. A backend execution failure, however,
+                    // does not prove that DllMain completed an attach notification.
+                    current.dllmain_detach_pending =
+                        result.entry_result.status == DllEntryStatus::Rejected;
+                    if (current.tls_callbacks_attached != 0U ||
+                        current.dllmain_detach_pending) {
+                        attached_images_.push_back(current);
+                    }
+                    break;
+                }
+                current.dllmain_attached = true;
+            }
+
+            if (current.tls_callbacks_attached != 0U ||
+                current.dllmain_attached) {
+                attached_images_.push_back(current);
+            }
         }
 
         if (result.status == Pe32DllLifecycleStatus::Success) {
@@ -1360,17 +1491,15 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Attach(
             return result;
         }
 
-        // The failing DLL is not detached; only successful prior attaches roll back.
+        // Roll back any partially initialized current module and all earlier
+        // modules in reverse module order. Progress is retained on failure.
         DllMainCallOptions detach_options = options;
         detach_options.reason = DllMainReason::ProcessDetach;
         detach_options.reserved = 0U;
         while (!attached_images_.empty()) {
-            const AttachedImage attached = attached_images_.back();
-            const DllEntryResult detach_result = RunPe32DllMain(
-                *attached.image, memory_, backend_, detach_options);
-            if (detach_result.status != DllEntryStatus::Accepted) {
-                result.rollback_entry_result = detach_result;
-                result.status = Pe32DllLifecycleStatus::RollbackFailed;
+            AttachedImage& attached = attached_images_.back();
+            if (!DetachAttachedImage(
+                    &attached, detach_options, &result, true)) {
                 break;
             }
             attached_images_.pop_back();
@@ -1401,12 +1530,9 @@ Pe32DllLifecycleResult Pe32DllLifecycle::Detach(
     detach_options.reserved = reserved;
 
     while (!attached_images_.empty()) {
-        const AttachedImage attached = attached_images_.back();
-        result.entry_result = RunPe32DllMain(
-            *attached.image, memory_, backend_, detach_options);
-        if (result.entry_result.status != DllEntryStatus::Accepted) {
-            result.status = Pe32DllLifecycleStatus::DetachFailed;
-            result.failed_image_index = attached.source_index;
+        AttachedImage& attached = attached_images_.back();
+        if (!DetachAttachedImage(
+                &attached, detach_options, &result, false)) {
             result.attached_module_count = attached_images_.size();
             return result;
         }
@@ -1430,7 +1556,9 @@ const char* Pe32DllLifecycleStatusName(Pe32DllLifecycleStatus status) noexcept {
         case Pe32DllLifecycleStatus::AlreadyInitialized: return "DLL image set is already attached";
         case Pe32DllLifecycleStatus::AttachRejected: return "DLL_PROCESS_ATTACH was rejected";
         case Pe32DllLifecycleStatus::AttachFailed: return "DLL_PROCESS_ATTACH execution failed";
+        case Pe32DllLifecycleStatus::TlsCallbackAttachFailed: return "TLS callback process attach failed";
         case Pe32DllLifecycleStatus::DetachFailed: return "DLL_PROCESS_DETACH execution failed";
+        case Pe32DllLifecycleStatus::TlsCallbackDetachFailed: return "TLS callback process detach failed";
         case Pe32DllLifecycleStatus::RollbackFailed: return "DLL attach rollback failed";
         case Pe32DllLifecycleStatus::OutOfMemory: return "unable to allocate DLL lifecycle state";
     }
