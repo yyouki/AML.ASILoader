@@ -88,6 +88,7 @@ constexpr std::uint32_t kWin32LdrDataTableEntry32TimeDateStampOffset = 0x44U;
 constexpr std::uint32_t kWin32LdrDataTableEntry32Size = 0x48U;
 constexpr std::uint32_t kWin32Peb32LoaderEntryTableOffset = 0x3000U;
 constexpr std::uint32_t kWin32Peb32LoaderEntrySlotSize = 0x300U;
+constexpr std::uint32_t kWin32Peb32LoaderEntryCapacity = 256U;
 constexpr std::uint32_t kWin32LdrDataTableEntry32NameBufferOffset =
     kWin32LdrDataTableEntry32Size;
 constexpr std::uint32_t kWin32LdrDataTableEntry32NameBufferCapacity = 0x210U;
@@ -100,8 +101,7 @@ constexpr std::size_t kWin32Peb32TlsExpansionBitmapCount = 1024U;
 constexpr std::uint32_t kWin32Peb32BitmapDescriptorPageOffset = 0x1000U;
 constexpr std::uint32_t kWin32Peb32MappingSize =
     kWin32Peb32LoaderEntryTableOffset +
-    static_cast<std::uint32_t>(kWin32MaximumMappedModules) *
-        kWin32Peb32LoaderEntrySlotSize;
+    kWin32Peb32LoaderEntryCapacity * kWin32Peb32LoaderEntrySlotSize;
 static_assert(kWin32Peb32TlsBitmapBitsOffset + 2U * sizeof(std::uint32_t) <=
               kWin32Peb32Size, "PEB32 inline TLS bitmap must fit in PEB");
 static_assert(kWin32Peb32TlsExpansionBitmapBitsOffset +
@@ -118,7 +118,7 @@ static_assert(kWin32LdrDataTableEntry32NameBufferOffset +
                   kWin32LdrDataTableEntry32NameBufferCapacity <=
                   kWin32Peb32LoaderEntrySlotSize,
               "PEB32 loader entry name buffer must fit in its slot");
-static_assert((kWin32MaximumModuleNameLength + 1U) * sizeof(std::uint16_t) <=
+static_assert((260U + 1U) * sizeof(std::uint16_t) <=
                   kWin32LdrDataTableEntry32NameBufferCapacity,
               "PEB32 loader entry name capacity must include the terminator");
 static_assert((kWin32Peb32MappingSize % kGuestMemoryPageSize) == 0U,
@@ -145,9 +145,9 @@ private:
 // Each emulated guest thread owns its own Win32 last-error value and thread ID.
 class Win32TebContext;
 
-// Owns a bounded PE32 PEB mapping and its two RTL_BITMAP descriptors.
-// The bitmap backing words live in the PEB itself; descriptors live in the
-// adjacent metadata page owned by this context.
+// Owns a bounded PE32 PEB mapping, RTL_BITMAP descriptors, and fixed loader
+// entry slots. Bitmap backing words live in the PEB; descriptors and loader
+// records live in the additional mapping owned by this context.
 enum class Win32PebStatus : std::uint8_t {
     Success = 0, InvalidArgument, AlreadyInitialized, NotInitialized,
     MappingFailed, InitializationWriteFailed, UnmapFailed,
@@ -179,6 +179,8 @@ public:
     bool OwnsTeb(const Win32TebContext* teb) const noexcept;
     std::uint32_t GetPebAddress() const noexcept;
     std::uint32_t GetLoaderDataAddress() const noexcept;
+    // Adds a basename-only LDR entry to load-order and memory-order lists.
+    // The initialization-order list is reserved for successfully attached DLLs.
     Win32PebLoaderStatus RegisterLoaderModule(
         const char* module_name,
         std::uint32_t image_base,
@@ -515,6 +517,8 @@ constexpr std::size_t kWin32MaximumExportsPerMappedModule = 16384U;
 constexpr std::size_t kWin32MaximumMappedModuleExports = 65536U;
 constexpr std::size_t kWin32MaximumModuleNameLength = 260U;
 constexpr std::size_t kWin32MaximumExportNameLength = 4096U;
+static_assert(kWin32MaximumMappedModules == kWin32Peb32LoaderEntryCapacity,
+              "module registry and PEB loader table capacities must match");
 
 constexpr std::size_t kWin32MaximumDependencyCandidates =
     kWin32MaximumMappedModules;
