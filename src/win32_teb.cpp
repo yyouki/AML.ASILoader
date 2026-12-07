@@ -99,17 +99,14 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
         debugger_present_ ? 1U : 0U;
     std::uint8_t descriptor[2U * kBitmapDescriptorSize]{};
 
-    StoreU32(image_base_,
-             peb_fields);  // ImageBaseAddress is written separately below.
-    StoreU32(main_descriptor, descriptor);
     StoreU32(static_cast<std::uint32_t>(kWin32Peb32TlsBitmapCount),
-             descriptor + sizeof(std::uint32_t));
+             descriptor);
     StoreU32(peb_address_ + kWin32Peb32TlsBitmapBitsOffset,
-             descriptor + kBitmapDescriptorSize + sizeof(std::uint32_t));
+             descriptor + sizeof(std::uint32_t));
     StoreU32(static_cast<std::uint32_t>(kWin32Peb32TlsExpansionBitmapCount),
-             descriptor + kBitmapDescriptorSize + 2U * sizeof(std::uint32_t));
+             descriptor + kBitmapDescriptorSize);
     StoreU32(peb_address_ + kWin32Peb32TlsExpansionBitmapBitsOffset,
-             descriptor + kBitmapDescriptorSize + 3U * sizeof(std::uint32_t));
+             descriptor + kBitmapDescriptorSize + sizeof(std::uint32_t));
 
     std::uint8_t word[sizeof(std::uint32_t)]{};
     StoreU32(1U, word);  // Reserve PEB TLS index zero in the primary bitmap.
