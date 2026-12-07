@@ -587,6 +587,7 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
     if (export_error != PeMapError::None) {
         out_image->bytes.clear();
         out_image->exports.clear();
+        out_image->tls = PeTlsDirectoryInfo{};
         return export_error;
     }
 
