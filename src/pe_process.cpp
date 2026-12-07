@@ -1,0 +1,323 @@
+#include "aml_asi/pe_process.h"
+
+#include <utility>
+
+namespace aml_asi {
+
+Pe32DllLoadSession::Pe32DllLoadSession(
+    X86GuestMemory* memory,
+    Win32ModuleContext* module_context,
+    X86ExecutionBackend* backend) noexcept
+    : memory_(memory),
+      module_context_(module_context),
+      lifecycle_(memory, backend) {}
+
+Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
+    const char* root_module_name,
+    PeMappedImage* root_image,
+    const Pe32DllDependencyCandidate* candidates,
+    std::size_t candidate_count,
+    const DllMainCallOptions& options) noexcept {
+    Pe32DllLoadSessionResult result{};
+    if (memory_ == nullptr || module_context_ == nullptr ||
+        root_module_name == nullptr || root_module_name[0] == '\0' ||
+        root_image == nullptr ||
+        (candidate_count != 0U && candidates == nullptr) ||
+        candidate_count > kWin32MaximumDependencyCandidates ||
+        options.instruction_limit == 0U) {
+        result.status = Pe32DllLoadSessionStatus::InvalidArgument;
+        return result;
+    }
+    if (HasResources() || lifecycle_.GetAttachedModuleCount() != 0U) {
+        result.status = Pe32DllLoadSessionStatus::AlreadyActive;
+        result.resources_retained = true;
+        result.loaded_dependency_count = GetLoadedDependencyCount();
+        return result;
+    }
+
+    try {
+        root_.name = root_module_name;
+        root_.image = root_image;
+
+        // Adapt the mutable session catalog to the planner's read-only view.
+        std::vector<Win32DependencyImage> catalog;
+        catalog.reserve(candidate_count);
+        for (std::size_t index = 0U; index < candidate_count; ++index) {
+            catalog.push_back({candidates[index].module_name,
+                               candidates[index].image});
+        }
+
+        try {
+            result.memory_error =
+                MapPe32ImageIntoGuestMemory(*root_image, memory_);
+        } catch (...) {
+            result.memory_error = GuestMemoryError::OutOfMemory;
+        }
+        if (result.memory_error != GuestMemoryError::None) {
+            result.status = Pe32DllLoadSessionStatus::RootMappingFailed;
+            CleanupResources(&result);
+            return result;
+        }
+        root_.mapped = true;
+
+        result.registration_status = module_context_->RegisterMappedModule(
+            root_.name.c_str(), *root_image, memory_);
+        if (result.registration_status != Win32ModuleRegistrationStatus::Success) {
+            result.status = Pe32DllLoadSessionStatus::RootRegistrationFailed;
+            CleanupResources(&result);
+            return result;
+        }
+        root_.registered = true;
+
+        std::vector<std::size_t> load_order;
+        result.plan_status = module_context_->BuildDependencyLoadOrder(
+            *root_image, catalog.data(), catalog.size(), &load_order);
+        if (result.plan_status != Win32DependencyPlanStatus::Success) {
+            result.status = Pe32DllLoadSessionStatus::DependencyPlanningFailed;
+            CleanupResources(&result);
+            return result;
+        }
+
+        // Allocate the complete ownership journal before mapping dependencies.
+        dependencies_.reserve(load_order.size());
+        lifecycle_dependencies_.reserve(load_order.size());
+        import_images_.reserve(load_order.size() + 1U);
+        import_images_.push_back(root_image);
+
+        for (const std::size_t candidate_index : load_order) {
+            if (candidate_index >= candidate_count ||
+                candidates[candidate_index].image == nullptr) {
+                result.status = Pe32DllLoadSessionStatus::DependencyPlanningFailed;
+                CleanupResources(&result);
+                return result;
+            }
+            ModuleRecord module{};
+            module.name = candidates[candidate_index].module_name;
+            module.image = candidates[candidate_index].image;
+            dependencies_.push_back(std::move(module));
+            lifecycle_dependencies_.push_back(
+                dependencies_.back().image);
+            import_images_.push_back(dependencies_.back().image);
+        }
+
+        for (std::size_t index = 0U; index < dependencies_.size(); ++index) {
+            ModuleRecord& module = dependencies_[index];
+            const std::size_t candidate_index = load_order[index];
+            try {
+                result.memory_error =
+                    MapPe32ImageIntoGuestMemory(*module.image, memory_);
+            } catch (...) {
+                result.memory_error = GuestMemoryError::OutOfMemory;
+            }
+            if (result.memory_error != GuestMemoryError::None) {
+                result.failed_candidate_index = candidate_index;
+                result.status = Pe32DllLoadSessionStatus::DependencyMappingFailed;
+                CleanupResources(&result);
+                result.loaded_dependency_count = GetLoadedDependencyCount();
+                return result;
+            }
+            module.mapped = true;
+
+            result.registration_status = module_context_->RegisterMappedModule(
+                module.name.c_str(), *module.image, memory_);
+            if (result.registration_status != Win32ModuleRegistrationStatus::Success) {
+                result.failed_candidate_index = candidate_index;
+                result.status =
+                    Pe32DllLoadSessionStatus::DependencyRegistrationFailed;
+                CleanupResources(&result);
+                result.loaded_dependency_count = GetLoadedDependencyCount();
+                return result;
+            }
+            module.registered = true;
+            ++result.loaded_dependency_count;
+        }
+
+        result.import_binding_result =
+            module_context_->BindMappedImageSetImports(
+                import_images_.data(), import_images_.size(), memory_);
+        if (result.import_binding_result.status !=
+            Win32MappedImportBindingStatus::Success) {
+            result.status = Pe32DllLoadSessionStatus::ImportBindingFailed;
+            result.failed_candidate_index =
+                result.import_binding_result.failed_image_index == 0U
+                    ? static_cast<std::size_t>(-1)
+                    : result.import_binding_result.failed_image_index - 1U;
+            CleanupResources(&result);
+            result.loaded_dependency_count = GetLoadedDependencyCount();
+            return result;
+        }
+
+        result.lifecycle_result = lifecycle_.Attach(
+            *root_image,
+            lifecycle_dependencies_.data(),
+            lifecycle_dependencies_.size(),
+            options);
+        if (result.lifecycle_result.status != Pe32DllLifecycleStatus::Success) {
+            if (lifecycle_.GetAttachedModuleCount() != 0U) {
+                result.status = Pe32DllLoadSessionStatus::AttachRollbackPending;
+                result.resources_retained = true;
+                result.loaded_dependency_count = GetLoadedDependencyCount();
+                return result;
+            }
+            result.status = Pe32DllLoadSessionStatus::AttachFailed;
+            CleanupResources(&result);
+            result.loaded_dependency_count = GetLoadedDependencyCount();
+            return result;
+        }
+
+        result.status = Pe32DllLoadSessionStatus::Success;
+        result.resources_retained = true;
+        result.loaded_dependency_count = GetLoadedDependencyCount();
+        return result;
+    } catch (...) {
+        result.status = Pe32DllLoadSessionStatus::OutOfMemory;
+        CleanupResources(&result);
+        result.loaded_dependency_count = GetLoadedDependencyCount();
+        return result;
+    }
+}
+
+Pe32DllLoadSessionResult Pe32DllLoadSession::DetachAndUnload(
+    std::uint32_t reserved,
+    const DllMainCallOptions& options) noexcept {
+    Pe32DllLoadSessionResult result{};
+    if (memory_ == nullptr || module_context_ == nullptr ||
+        options.instruction_limit == 0U) {
+        result.status = Pe32DllLoadSessionStatus::InvalidArgument;
+        return result;
+    }
+    if (!HasResources() && lifecycle_.GetAttachedModuleCount() == 0U) {
+        result.status = Pe32DllLoadSessionStatus::Success;
+        return result;
+    }
+
+    if (lifecycle_.GetAttachedModuleCount() != 0U) {
+        result.lifecycle_result = lifecycle_.Detach(reserved, options);
+        if (result.lifecycle_result.status != Pe32DllLifecycleStatus::Success) {
+            result.status = Pe32DllLoadSessionStatus::DetachFailed;
+            result.resources_retained = true;
+            result.loaded_dependency_count = GetLoadedDependencyCount();
+            return result;
+        }
+    }
+
+    CleanupResources(&result);
+    result.loaded_dependency_count = GetLoadedDependencyCount();
+    result.resources_retained = HasResources();
+    result.status = result.resources_retained
+                        ? Pe32DllLoadSessionStatus::CleanupFailed
+                        : Pe32DllLoadSessionStatus::Success;
+    return result;
+}
+
+bool Pe32DllLoadSession::IsActive() const noexcept {
+    return HasResources() || lifecycle_.GetAttachedModuleCount() != 0U;
+}
+
+std::size_t Pe32DllLoadSession::GetLoadedDependencyCount() const noexcept {
+    std::size_t count = 0U;
+    for (const ModuleRecord& dependency : dependencies_) {
+        if (dependency.mapped || dependency.registered) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool Pe32DllLoadSession::HasResources() const noexcept {
+    if (root_.mapped || root_.registered) {
+        return true;
+    }
+    for (const ModuleRecord& dependency : dependencies_) {
+        if (dependency.mapped || dependency.registered) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Pe32DllLoadSession::CleanupModule(
+    ModuleRecord* module,
+    Pe32DllLoadSessionResult* result) noexcept {
+    if (module == nullptr || result == nullptr || module->image == nullptr) {
+        return;
+    }
+
+    if (module->registered) {
+        if (module_context_ != nullptr &&
+            module_context_->UnregisterMappedModule(module->image->guest_base)) {
+            module->registered = false;
+        } else {
+            result->cleanup_registry_error = true;
+        }
+    }
+
+    // Never unmap an image while its export metadata is still registered.
+    if (module->mapped && !module->registered) {
+        GuestMemoryError error = GuestMemoryError::None;
+        try {
+            error = UnmapPe32ImageFromGuestMemory(*module->image, memory_);
+        } catch (...) {
+            error = GuestMemoryError::OutOfMemory;
+        }
+        if (error == GuestMemoryError::None) {
+            module->mapped = false;
+        } else if (result->cleanup_memory_error == GuestMemoryError::None) {
+            result->cleanup_memory_error = error;
+        }
+    }
+}
+
+void Pe32DllLoadSession::CleanupResources(
+    Pe32DllLoadSessionResult* result) noexcept {
+    if (result == nullptr) {
+        return;
+    }
+    if (lifecycle_.GetAttachedModuleCount() != 0U) {
+        result->resources_retained = true;
+        return;
+    }
+
+    // Root detaches first and is therefore released before its dependencies.
+    CleanupModule(&root_, result);
+    for (auto iterator = dependencies_.rbegin();
+         iterator != dependencies_.rend();
+         ++iterator) {
+        CleanupModule(&*iterator, result);
+    }
+
+    if (!HasResources()) {
+        ClearState();
+    }
+    result->resources_retained = HasResources();
+}
+
+void Pe32DllLoadSession::ClearState() noexcept {
+    root_ = ModuleRecord{};
+    dependencies_.clear();
+    import_images_.clear();
+    lifecycle_dependencies_.clear();
+}
+
+const char* Pe32DllLoadSessionStatusName(
+    Pe32DllLoadSessionStatus status) noexcept {
+    switch (status) {
+        case Pe32DllLoadSessionStatus::Success: return "success";
+        case Pe32DllLoadSessionStatus::InvalidArgument: return "invalid DLL load-session argument";
+        case Pe32DllLoadSessionStatus::AlreadyActive: return "DLL load session already owns guest images";
+        case Pe32DllLoadSessionStatus::RootMappingFailed: return "root DLL guest mapping failed";
+        case Pe32DllLoadSessionStatus::RootRegistrationFailed: return "root DLL module registration failed";
+        case Pe32DllLoadSessionStatus::DependencyPlanningFailed: return "DLL dependency planning failed";
+        case Pe32DllLoadSessionStatus::DependencyMappingFailed: return "dependency DLL guest mapping failed";
+        case Pe32DllLoadSessionStatus::DependencyRegistrationFailed: return "dependency DLL module registration failed";
+        case Pe32DllLoadSessionStatus::ImportBindingFailed: return "DLL image-set import binding failed";
+        case Pe32DllLoadSessionStatus::AttachFailed: return "DLL process attach failed";
+        case Pe32DllLoadSessionStatus::AttachRollbackPending: return "DLL attach rollback is pending";
+        case Pe32DllLoadSessionStatus::DetachFailed: return "DLL process detach failed";
+        case Pe32DllLoadSessionStatus::CleanupFailed: return "DLL load-session cleanup failed";
+        case Pe32DllLoadSessionStatus::OutOfMemory: return "DLL load-session allocation failed";
+    }
+    return "unknown DLL load-session status";
+}
+
+}  // namespace aml_asi
