@@ -203,6 +203,13 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
         return result;
     }
 
+    // Keep the module registry's PEB lists in sync with this process session.
+    if (process_peb_ != nullptr &&
+        !module_context_->BindProcessPeb(process_peb_)) {
+        result.status = Pe32DllLoadSessionStatus::InvalidArgument;
+        return result;
+    }
+
     try {
         root_.name = root_module_name;
         root_.image = root_image;
