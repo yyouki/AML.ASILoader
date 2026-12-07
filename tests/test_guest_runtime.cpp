@@ -73,6 +73,40 @@ private:
     bool initial_state_valid_ = false;
 };
 
+
+void WriteU32(std::vector<std::uint8_t>* bytes,
+              std::size_t offset,
+              std::uint32_t value) {
+    (*bytes)[offset] = static_cast<std::uint8_t>(value & 0xffU);
+    (*bytes)[offset + 1U] = static_cast<std::uint8_t>((value >> 8U) & 0xffU);
+    (*bytes)[offset + 2U] = static_cast<std::uint8_t>((value >> 16U) & 0xffU);
+    (*bytes)[offset + 3U] = static_cast<std::uint8_t>((value >> 24U) & 0xffU);
+}
+
+aml_asi::PeMappedImage MakeMappablePeImage(std::uint32_t guest_base) {
+    aml_asi::PeMappedImage image{};
+    image.bytes.assign(0x4000U, 0U);
+    image.guest_base = guest_base;
+    image.info.machine = 0x014cU;
+    image.info.image_size = 0x4000U;
+    image.info.headers_size = 0x400U;
+    image.info.section_table_offset = 0x200U;
+    image.info.section_count = 2U;
+
+    // .text section: read/execute at RVA 0x1000, size 0x800.
+    WriteU32(&image.bytes, 0x208U, 0x800U);
+    WriteU32(&image.bytes, 0x20cU, 0x1000U);
+    WriteU32(&image.bytes, 0x210U, 0x800U);
+    WriteU32(&image.bytes, 0x224U, 0x60000020U);
+
+    // .data section: read/write at RVA 0x2000, size 0x400.
+    WriteU32(&image.bytes, 0x230U, 0x400U);
+    WriteU32(&image.bytes, 0x234U, 0x2000U);
+    WriteU32(&image.bytes, 0x238U, 0x400U);
+    WriteU32(&image.bytes, 0x250U, 0xc0000040U);
+    return image;
+}
+
 aml_asi::PeMappedImage MakeMappedImage(aml_asi::X86GuestMemory* memory) {
     aml_asi::PeMappedImage image{};
     image.bytes.assign(0x4000U, 0U);
@@ -535,10 +569,82 @@ bool TestBackendFailureDoesNotReportDllSuccess() {
     return true;
 }
 
+
+bool TestPeImageUnmappingRemovesOnlyItsExactRegions() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::PeMappedImage image = MakeMappablePeImage(0x10000000U);
+    const std::uint8_t unrelated_bytes[] = {0xaaU, 0xbbU};
+    CHECK(memory.MapRegion(0x20000000U, unrelated_bytes,
+              sizeof(unrelated_bytes), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 4U);
+    CHECK(memory.IsMapped(image.guest_base, image.info.headers_size,
+                          aml_asi::kGuestMemoryRead));
+    CHECK(memory.IsMapped(image.guest_base + 0x1000U, 0x800U,
+                          aml_asi::kGuestMemoryRead |
+                              aml_asi::kGuestMemoryExecute));
+    CHECK(memory.IsMapped(image.guest_base + 0x2000U, 0x400U,
+                          aml_asi::kGuestMemoryRead |
+                              aml_asi::kGuestMemoryWrite));
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 1U);
+    CHECK(!memory.IsAddressMapped(image.guest_base, image.info.headers_size));
+    CHECK(!memory.IsAddressMapped(image.guest_base + 0x1000U, 1U));
+    CHECK(!memory.IsAddressMapped(image.guest_base + 0x2000U, 1U));
+    CHECK(memory.IsAddressMapped(0x20000000U, sizeof(unrelated_bytes)));
+    return true;
+}
+
+bool TestPeImageUnmappingPreflightsAllRegionsBeforeChangingMemory() {
+    aml_asi::X86GuestMemory memory;
+    const aml_asi::PeMappedImage image = MakeMappablePeImage(0x30000000U);
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+
+    // A missing later region must not cause the earlier headers/text to be removed.
+    CHECK(memory.UnmapRegion(image.guest_base + 0x2000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::Unmapped);
+    CHECK(memory.IsAddressMapped(image.guest_base, image.info.headers_size));
+    CHECK(memory.IsAddressMapped(image.guest_base + 0x1000U, 0x800U));
+
+    // A section with changed permissions is rejected before other regions are unmapped.
+    aml_asi::GuestMemoryPermissions previous = 0U;
+    CHECK(memory.ProtectRange(image.guest_base + 0x1000U, 0x800U,
+              aml_asi::kGuestMemoryRead, &previous) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(previous == (aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute));
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::InvalidImage);
+    CHECK(memory.IsAddressMapped(image.guest_base, image.info.headers_size));
+    CHECK(memory.IsAddressMapped(image.guest_base + 0x1000U, 0x800U));
+
+    // Restore the original permission and remove the remaining test mappings.
+    CHECK(memory.ProtectRange(image.guest_base + 0x1000U, 0x800U,
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryExecute,
+              &previous) == aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::Unmapped);
+    CHECK(memory.UnmapRegion(image.guest_base + 0x1000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(image.guest_base) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
+
 }  // namespace
 
 int main() {
     const bool passed =
+        TestPeImageUnmappingRemovesOnlyItsExactRegions() &&
+        TestPeImageUnmappingPreflightsAllRegionsBeforeChangingMemory() &&
         TestGuestMemoryBoundariesAndPermissions() &&
         TestGuestMemoryRegionMetadataIsExposedSafely() &&
         TestPageMapPlanPreservesExactGuestAccessBoundaries() &&
@@ -556,6 +662,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (13 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (15 cases).\n";
     return 0;
 }

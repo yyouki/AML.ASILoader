@@ -813,6 +813,150 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
     return GuestMemoryError::None;
 }
 
+
+GuestMemoryError UnmapPe32ImageFromGuestMemory(const PeMappedImage& image,
+                                               X86GuestMemory* memory) {
+    constexpr std::uint16_t kMachineI386 = 0x014cU;
+    constexpr std::size_t kSectionHeaderSize = 40U;
+    constexpr std::uint32_t kSectionMemExecute = 0x20000000U;
+    constexpr std::uint32_t kSectionMemRead = 0x40000000U;
+    constexpr std::uint32_t kSectionMemWrite = 0x80000000U;
+
+    if (memory == nullptr) {
+        return GuestMemoryError::InvalidArgument;
+    }
+    if (image.guest_base == 0U || image.info.machine != kMachineI386 ||
+        image.bytes.empty() || image.info.image_size == 0U ||
+        image.bytes.size() != image.info.image_size ||
+        image.info.headers_size == 0U ||
+        image.info.headers_size > image.bytes.size() ||
+        image.info.section_count == 0U || image.info.section_count > 96U) {
+        return GuestMemoryError::InvalidImage;
+    }
+
+    const std::uint64_t guest_end =
+        static_cast<std::uint64_t>(image.guest_base) + image.bytes.size();
+    const std::uint64_t section_table_size =
+        static_cast<std::uint64_t>(image.info.section_count) * kSectionHeaderSize;
+    if (guest_end > kGuestAddressSpaceSize ||
+        image.info.section_table_offset > image.info.headers_size ||
+        section_table_size >
+            image.info.headers_size - image.info.section_table_offset ||
+        !HasBufferRange(image.bytes.size(),
+                        image.info.section_table_offset,
+                        static_cast<std::size_t>(section_table_size))) {
+        return GuestMemoryError::InvalidImage;
+    }
+
+    struct ExpectedRegion {
+        std::uint32_t base = 0U;
+        std::size_t size = 0U;
+        GuestMemoryPermissions permissions = 0U;
+    };
+
+    try {
+        std::vector<ExpectedRegion> expected;
+        expected.reserve(static_cast<std::size_t>(image.info.section_count) + 1U);
+        expected.push_back(
+            {image.guest_base, image.info.headers_size, kGuestMemoryRead});
+
+        for (std::uint16_t index = 0U; index < image.info.section_count; ++index) {
+            const std::size_t section_offset =
+                static_cast<std::size_t>(image.info.section_table_offset) +
+                static_cast<std::size_t>(index) * kSectionHeaderSize;
+            const std::uint32_t virtual_size =
+                ReadU32(image.bytes.data(), section_offset + 8U);
+            const std::uint32_t virtual_address =
+                ReadU32(image.bytes.data(), section_offset + 12U);
+            const std::uint32_t raw_size =
+                ReadU32(image.bytes.data(), section_offset + 16U);
+            const std::uint32_t characteristics =
+                ReadU32(image.bytes.data(), section_offset + 36U);
+            const std::uint32_t mapped_size = std::max(virtual_size, raw_size);
+            if (mapped_size == 0U) {
+                continue;
+            }
+            if (virtual_address < image.info.headers_size ||
+                virtual_address >= image.info.image_size ||
+                mapped_size > image.info.image_size - virtual_address) {
+                return GuestMemoryError::InvalidImage;
+            }
+
+            const std::uint64_t section_base =
+                static_cast<std::uint64_t>(image.guest_base) + virtual_address;
+            if (section_base > std::numeric_limits<std::uint32_t>::max()) {
+                return GuestMemoryError::AddressOverflow;
+            }
+
+            GuestMemoryPermissions permissions = 0U;
+            if ((characteristics & kSectionMemRead) != 0U) {
+                permissions |= kGuestMemoryRead;
+            }
+            if ((characteristics & kSectionMemWrite) != 0U) {
+                permissions |= kGuestMemoryWrite;
+            }
+            if ((characteristics & kSectionMemExecute) != 0U) {
+                permissions |= kGuestMemoryExecute;
+            }
+            expected.push_back({static_cast<std::uint32_t>(section_base),
+                                mapped_size, permissions});
+        }
+
+        std::sort(expected.begin(), expected.end(),
+                  [](const ExpectedRegion& left, const ExpectedRegion& right) {
+                      return left.base < right.base;
+                  });
+
+        // Refuse overlapping section metadata before inspecting or removing mappings.
+        std::uint64_t previous_end = 0U;
+        bool first_region = true;
+        for (const ExpectedRegion& region : expected) {
+            const std::uint64_t region_end =
+                static_cast<std::uint64_t>(region.base) + region.size;
+            if (!first_region && region.base < previous_end) {
+                return GuestMemoryError::InvalidImage;
+            }
+            previous_end = region_end;
+            first_region = false;
+        }
+
+        // Verify every expected map as one intact region before unmapping any.
+        for (const ExpectedRegion& region : expected) {
+            bool found = false;
+            for (std::size_t index = 0U; index < memory->GetRegionCount(); ++index) {
+                GuestMemoryRegionInfo actual{};
+                if (!memory->GetRegionInfo(index, &actual)) {
+                    return GuestMemoryError::InvalidImage;
+                }
+                if (actual.base != region.base) {
+                    continue;
+                }
+                if (actual.size != region.size ||
+                    actual.permissions != region.permissions) {
+                    return GuestMemoryError::InvalidImage;
+                }
+                found = true;
+                break;
+            }
+            if (!found) {
+                return GuestMemoryError::Unmapped;
+            }
+        }
+
+        // All regions are known to be exact matches, so cleanup cannot touch
+        // neighboring modules or partially remove an image on ordinary failures.
+        for (auto iterator = expected.rbegin(); iterator != expected.rend(); ++iterator) {
+            const GuestMemoryError error = memory->UnmapRegion(iterator->base);
+            if (error != GuestMemoryError::None) {
+                return error;
+            }
+        }
+        return GuestMemoryError::None;
+    } catch (...) {
+        return GuestMemoryError::OutOfMemory;
+    }
+}
+
 DllEntryResult RunPe32DllMain(const PeMappedImage& image,
                               X86GuestMemory* memory,
                               X86ExecutionBackend* backend,
