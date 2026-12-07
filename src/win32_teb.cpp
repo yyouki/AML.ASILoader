@@ -410,10 +410,8 @@ Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
 
     if (!append_link(kWin32PebLdrData32InLoadOrderListOffset,
                      kWin32LdrDataTableEntry32InLoadOrderLinksOffset)) {
-        (void)memory_->WriteBytes(entry_address,
-                                  std::array<std::uint8_t,
-                                      kWin32Peb32LoaderEntrySlotSize>{}.data(),
-                                  0U);
+        std::array<std::uint8_t, kWin32Peb32LoaderEntrySlotSize> empty{};
+        (void)memory_->WriteBytes(entry_address, empty.data(), empty.size());
         slot = LoaderModuleRecord{};
         return Win32PebLoaderStatus::AccessFailed;
     }
