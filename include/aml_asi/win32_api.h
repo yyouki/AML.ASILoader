@@ -105,6 +105,23 @@ constexpr std::uint32_t kWin32Teb32LastErrorOffset = 0x34U;
 constexpr std::size_t kWin32Teb32StaticTlsCapacity = 64U;
 constexpr std::uint32_t kWin32Teb32StaticTlsVectorSize =
     static_cast<std::uint32_t>(kWin32Teb32StaticTlsCapacity * sizeof(std::uint32_t));
+// Verified 32-bit TEB layout: 64 inline Win32 TLS slots and a pointer to a
+// lazily allocated 1,024-entry expansion array.
+constexpr std::uint32_t kWin32Teb32TlsSlotsOffset = 0xE10U;
+constexpr std::size_t kWin32Teb32TlsSlotsCount = 64U;
+constexpr std::uint32_t kWin32Teb32TlsExpansionSlotsOffset = 0xF94U;
+constexpr std::size_t kWin32Teb32TlsExpansionSlotCount = 1024U;
+constexpr std::uint32_t kWin32Teb32TlsExpansionSlotsSize =
+    static_cast<std::uint32_t>(kWin32Teb32TlsExpansionSlotCount * sizeof(std::uint32_t));
+constexpr std::size_t kWin32Teb32DynamicTlsCapacity =
+    kWin32Teb32TlsSlotsCount + kWin32Teb32TlsExpansionSlotCount;
+static_assert(kWin32Teb32TlsSlotsOffset +
+                  kWin32Teb32TlsSlotsCount * sizeof(std::uint32_t) <=
+              kWin32Teb32TlsExpansionSlotsOffset,
+              "x86 TEB TLS slots must not overlap TlsExpansionSlots pointer");
+static_assert(kWin32Teb32TlsExpansionSlotsOffset + sizeof(std::uint32_t) <=
+              kWin32Teb32Size,
+              "x86 TEB TlsExpansionSlots pointer must fit within the TEB");
 constexpr std::uint16_t kWin32Teb32DefaultFsSelector = 0x3bU;
 
 enum class Win32TebStatus : std::uint8_t {
@@ -120,9 +137,10 @@ enum class Win32TebStatus : std::uint8_t {
     CleanupFailed,
 };
 
-// Owns one guest TEB page and a bounded 64-entry static TLS vector.
-// Per-module indices and per-thread blocks are managed separately by
-// Win32StaticTlsManager; this class does not run TLS callbacks.
+// Owns one guest TEB page, a bounded 64-entry static TLS vector, and
+// lazy Win32 dynamic-TLS expansion storage. Per-module static-TLS indices and
+// blocks are managed separately by Win32StaticTlsManager; this class does not
+// run TLS callbacks.
 class Win32TebContext final {
 public:
     Win32TebContext(X86GuestMemory* memory,
@@ -157,6 +175,13 @@ public:
     bool GetStaticTlsBlock(std::size_t index,
                            std::uint32_t* out_guest_address) const noexcept;
 
+    // Mirrors the Win32 TlsSlots/TlsExpansionSlots array for this guest thread.
+    bool GetDynamicTlsValue(std::size_t index,
+                            std::uint32_t* out_value) const noexcept;
+    bool SetDynamicTlsValue(std::size_t index,
+                            std::uint32_t value) noexcept;
+    bool ClearDynamicTlsValues() noexcept;
+
 private:
     X86GuestMemory* memory_;
     Win32ThreadContext* thread_context_;
@@ -167,9 +192,13 @@ private:
     std::uint32_t stack_limit_;
     std::uint32_t peb_address_;
     std::uint16_t fs_selector_;
+    std::uint32_t tls_expansion_slots_address_ = 0U;
     bool teb_mapped_ = false;
     bool tls_vector_mapped_ = false;
+    bool tls_expansion_slots_mapped_ = false;
     bool initialized_ = false;
+
+    bool EnsureTlsExpansionSlots(std::uint32_t* out_address) noexcept;
 };
 
 // Process-wide static TLS allocator for one shared guest address space.
@@ -263,18 +292,21 @@ private:
 // Values are kept in host-owned per-thread records, not in guessed TEB offsets.
 // Register every guest thread before using this manager and unregister it only
 // after that thread has completed all guest TLS API calls. Calls are host-serialized.
-constexpr std::size_t kWin32DynamicTlsSlotCount = 1088U;
+constexpr std::size_t kWin32DynamicTlsSlotCount =
+    kWin32Teb32DynamicTlsCapacity;
 constexpr std::size_t kWin32MaximumDynamicTlsThreads = 64U;
 
 enum class Win32DynamicTlsStatus : std::uint8_t {
     Success = 0, InvalidArgument, DuplicateThread, ThreadNotFound,
     CapacityExceeded, NoAvailableIndices, IndexNotAllocated, OutOfMemory,
-    LastErrorUpdateFailed,
+    LastErrorUpdateFailed, TebAccessFailed, RollbackFailed,
 };
 
 class Win32DynamicTlsManager final {
 public:
-    Win32DynamicTlsStatus RegisterThread(Win32ThreadContext* thread) noexcept;
+    Win32DynamicTlsStatus RegisterThread(
+        Win32ThreadContext* thread,
+        Win32TebContext* teb = nullptr) noexcept;
     Win32DynamicTlsStatus UnregisterThread(Win32ThreadContext* thread) noexcept;
     Win32DynamicTlsStatus Allocate(Win32ThreadContext* thread,
                                    std::uint32_t* out_index) noexcept;
@@ -292,6 +324,8 @@ public:
 private:
     struct ThreadRecord {
         Win32ThreadContext* context = nullptr;
+        Win32TebContext* teb = nullptr;
+        // Retains the legacy host-backed path when no TEB is supplied.
         std::array<std::uint32_t, kWin32DynamicTlsSlotCount> values{};
     };
     ThreadRecord* FindThread(Win32ThreadContext* thread) noexcept;
