@@ -55,6 +55,12 @@ The bounded PEB profile exposes `Win32PebContext::ValidateLoaderLists` to verify
 
 Unregistration snapshots the loader entry and clears its guest metadata before unlinking neighboring list pointers. A guest-memory write denial therefore leaves the existing list topology and host registry intact. Failed later unlink steps restore the entry snapshot and saved list positions before returning an access error. PEB destruction uses range unmapping so permission changes that split the owned mapping do not leave fragments behind.
 
+## PEB loader-entry metadata integrity
+
+Each host-owned loader registry record retains the expected image base, entry point, image size, timestamp, basename length, and ASCII basename. `ValidateLoaderEntries` compares these values with the guest-visible `LDR_DATA_TABLE_ENTRY32`, including the DLL flag, both `UNICODE_STRING` descriptors, their expected in-slot buffer pointers, and the UTF-16LE basename plus terminator. `ValidateLoaderLists` performs this metadata validation before checking the three list topologies, so loader mutations fail closed if either the guest metadata or list links have drifted from the host registry. A nonzero entry-point VA must fall inside the registered image range.
+
+The metadata check intentionally validates only fields owned by this compatibility profile. It does not claim that version-sensitive Windows loader fields such as load counts, hash links, or undocumented flag bits are fully modeled.
+
 ## Compatibility roadmap
 
 | Stage | Scope | Exit condition |
