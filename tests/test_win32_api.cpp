@@ -2715,6 +2715,41 @@ bool TestWin32TebInitializesGuestLayoutTlsAndFsState() {
     return true;
 }
 
+bool TestWin32TebDestroyUnmapsProtectedMappingFragments() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context(0U, 305U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 32U, 0x51200000U, 0x51201000U,
+        0x62200000U, 0x621f0000U);
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 2U);
+
+    // Partial protection changes split each owned page into adjacent regions.
+    aml_asi::GuestMemoryPermissions previous_teb_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              teb.GetTebAddress() + aml_asi::kGuestMemoryPageSize / 2U,
+              aml_asi::kGuestMemoryPageSize / 2U,
+              aml_asi::kGuestMemoryRead,
+              &previous_teb_permissions) == aml_asi::GuestMemoryError::None);
+    aml_asi::GuestMemoryPermissions previous_tls_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              teb.GetStaticTlsVectorAddress() +
+                  aml_asi::kGuestMemoryPageSize / 2U,
+              aml_asi::kGuestMemoryPageSize / 2U,
+              aml_asi::kGuestMemoryRead,
+              &previous_tls_permissions) == aml_asi::GuestMemoryError::None);
+
+    CHECK(memory.GetRegionCount() > 2U);
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(!memory.IsAddressMapped(
+        0x51200000U, aml_asi::kWin32Teb32Size));
+    CHECK(!memory.IsAddressMapped(
+        0x51201000U, aml_asi::kGuestMemoryPageSize));
+    CHECK(memory.GetRegionCount() == 0U);
+    CHECK(thread_context.GetLastError() == 0U);
+    return true;
+}
+
 bool TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context(7U, 9U);
@@ -3605,6 +3640,7 @@ int main() {
         !TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() ||
         !TestWin32TebInitializesGuestLayoutTlsAndFsState() ||
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
+        !TestWin32TebDestroyUnmapsProtectedMappingFragments() ||
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
         !TestWin32TebMirrorsInlineAndExpansionTlsSlots() ||
@@ -3617,6 +3653,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (35 cases).\n";
+    std::cout << "All Win32 API tests passed (36 cases).\n";
     return 0;
 }
