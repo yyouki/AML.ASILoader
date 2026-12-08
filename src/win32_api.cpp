@@ -2080,7 +2080,7 @@ Win32MappedImportBindingResult Win32ModuleContext::BindMappedImageSetImports(
         return result;
     }
     if (process_peb_binding_lost_) {
-        result.status = Win32MappedImportBindingStatus::ImportResolutionFailed;
+        result.status = Win32MappedImportBindingStatus::ProcessPebBindingLost;
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorInvalidAddress);
         }
@@ -2389,6 +2389,7 @@ const char* Win32MappedImportBindingStatusName(
         case Win32MappedImportBindingStatus::GuestMemoryWriteFailed: return "unable to commit mapped IAT writes";
         case Win32MappedImportBindingStatus::RollbackFailed: return "mapped IAT rollback failed";
         case Win32MappedImportBindingStatus::OutOfMemory: return "unable to allocate mapped import transaction";
+        case Win32MappedImportBindingStatus::ProcessPebBindingLost: return "process PEB binding was invalidated";
     }
     return "unknown mapped import binding status";
 }
