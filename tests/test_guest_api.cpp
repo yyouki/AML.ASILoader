@@ -180,6 +180,80 @@ bool TestThunkTableBuildsCdeclAndStdcallStubs() {
     return true;
 }
 
+bool IsThunkInfoCleared(const aml_asi::GuestApiThunkInfo& info) {
+    return info.guest_address == 0U &&
+           info.library_name == nullptr &&
+           info.function_name == nullptr &&
+           info.ordinal == 0U &&
+           info.argument_bytes == 0U &&
+           info.calling_convention ==
+               aml_asi::GuestApiCallingConvention::Cdecl &&
+           !info.by_ordinal;
+}
+
+bool TestThunkInfoOutputsResetOnFailure() {
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName("kernel32.dll", "GetTickCount",
+                          aml_asi::GuestApiCallingConvention::Stdcall) ==
+          aml_asi::GuestApiThunkError::None);
+
+    constexpr std::uint32_t kThunkBase = 0x71500000U;
+    const auto stale_info = []() {
+        return aml_asi::GuestApiThunkInfo{
+            0xdeadbeefU, "stale.dll", "OldProcedure",
+            0x1234U, 0x5678U,
+            aml_asi::GuestApiCallingConvention::Stdcall, true};
+    };
+
+    // Queries before Build must clear the caller's previous output.
+    aml_asi::GuestApiThunkInfo info = stale_info();
+    CHECK(!table.GetThunkInfo(0U, &info));
+    CHECK(IsThunkInfoCleared(info));
+    info = stale_info();
+    CHECK(!table.ResolveTrap(kThunkBase + 2U, &info));
+    CHECK(IsThunkInfoCleared(info));
+
+    aml_asi::X86GuestMemory memory;
+    CHECK(table.Build(&memory, kThunkBase) ==
+          aml_asi::GuestApiThunkError::None);
+
+    // The valid path still fills all thunk metadata.
+    info = stale_info();
+    CHECK(table.GetThunkInfo(0U, &info));
+    CHECK(info.guest_address == kThunkBase);
+    CHECK(std::string(info.library_name) == "kernel32.dll");
+    CHECK(std::string(info.function_name) == "GetTickCount");
+
+    // Invalid table indices and trap addresses each clear stale metadata.
+    info = stale_info();
+    CHECK(!table.GetThunkInfo(1U, &info));
+    CHECK(IsThunkInfoCleared(info));
+
+    const std::uint32_t invalid_trap_addresses[] = {
+        1U, kThunkBase, kThunkBase + 3U, kThunkBase + 10U
+    };
+    for (const std::uint32_t trap_address : invalid_trap_addresses) {
+        info = stale_info();
+        CHECK(!table.ResolveTrap(trap_address, &info));
+        CHECK(IsThunkInfoCleared(info));
+    }
+
+    // A successful trap lookup remains unchanged.
+    info = stale_info();
+    CHECK(table.ResolveTrap(kThunkBase + 2U, &info));
+    CHECK(info.guest_address == kThunkBase);
+    CHECK(info.by_ordinal == false);
+
+    CHECK(table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    info = stale_info();
+    CHECK(!table.GetThunkInfo(0U, &info));
+    CHECK(IsThunkInfoCleared(info));
+    info = stale_info();
+    CHECK(!table.ResolveTrap(kThunkBase + 2U, &info));
+    CHECK(IsThunkInfoCleared(info));
+    return true;
+}
+
 bool TestThunkTableBindsPeImportsToGeneratedStubs() {
     aml_asi::GuestApiThunkTable table;
     CHECK(table.AddByName("KERNEL32.dll", "GetTickCount",
@@ -340,6 +414,7 @@ int main() {
         TestRegistrationValidationAndDuplicateProtection() &&
         TestImportBindingUsesGuestOnlyAddresses() &&
         TestThunkTableBuildsCdeclAndStdcallStubs() &&
+        TestThunkInfoOutputsResetOnFailure() &&
         TestThunkTableBindsPeImportsToGeneratedStubs() &&
         TestThunkTableBindingIsAtomic() &&
         TestThunkTableValidatesMetadataAndCapacity() &&
@@ -351,6 +426,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All guest API registry/thunk tests passed (12 cases).\n";
+    std::cout << "All guest API registry/thunk tests passed (13 cases).\n";
     return 0;
 }
