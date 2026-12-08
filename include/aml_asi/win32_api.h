@@ -147,6 +147,8 @@ private:
 // Each emulated guest thread owns its own Win32 last-error value and thread ID.
 class Win32TebContext;
 class Win32DynamicTlsManager;
+class Win32ModuleContext;
+class Pe32DllLoadSession;
 
 // Owns a bounded PE32 PEB mapping, RTL_BITMAP descriptors, and fixed loader
 // entry slots. Bitmap backing words live in the PEB; descriptors and loader
@@ -156,6 +158,8 @@ enum class Win32PebStatus : std::uint8_t {
     MappingFailed, InitializationWriteFailed, UnmapFailed,
     ModulesStillRegistered, TebsStillRegistered, TebCapacityExceeded,
     TlsManagerStillBound, DynamicTlsManagerAlreadyBound,
+    ModuleContextStillBound, ModuleContextAlreadyBound,
+    LoadSessionStillBound, LoadSessionAlreadyBound,
 };
 
 enum class Win32PebTlsStatus : std::uint8_t {
@@ -178,7 +182,8 @@ public:
     Win32PebContext& operator=(const Win32PebContext&) = delete;
 
     Win32PebStatus Initialize() noexcept;
-    // Refuses teardown while loader modules, TEBs, or the dynamic TLS manager remain bound.
+    // Refuses teardown while loader modules, TEBs, managers, module contexts,
+    // or load sessions remain bound.
     Win32PebStatus Destroy() noexcept;
     bool IsInitialized() const noexcept;
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
@@ -213,9 +218,15 @@ public:
 private:
     friend class Win32TebContext;
     friend class Win32DynamicTlsManager;
+    friend class Win32ModuleContext;
+    friend class Pe32DllLoadSession;
 
     Win32PebStatus RegisterDynamicTlsManager(Win32DynamicTlsManager* manager) noexcept;
     void UnregisterDynamicTlsManager(Win32DynamicTlsManager* manager) noexcept;
+    Win32PebStatus RegisterModuleContext(Win32ModuleContext* context) noexcept;
+    void UnregisterModuleContext(Win32ModuleContext* context) noexcept;
+    Win32PebStatus RegisterLoadSession(Pe32DllLoadSession* session) noexcept;
+    void UnregisterLoadSession(Pe32DllLoadSession* session) noexcept;
     Win32PebStatus RegisterTebReference(Win32TebContext* teb) noexcept;
     Win32PebStatus UnregisterTebReference(Win32TebContext* teb) noexcept;
 
@@ -245,6 +256,8 @@ private:
     std::array<LoaderModuleRecord, kWin32Peb32LoaderEntryCapacity> loader_modules_{};
     std::array<Win32TebContext*, kWin32Peb32TebReferenceCapacity> teb_references_{};
     Win32DynamicTlsManager* dynamic_tls_manager_ = nullptr;
+    Win32ModuleContext* module_context_ = nullptr;
+    Pe32DllLoadSession* load_session_ = nullptr;
 };
 
 class Win32ThreadContext final {
@@ -659,12 +672,19 @@ class Win32ModuleContext final {
 public:
     Win32ModuleContext(GuestApiThunkTable* thunk_table,
                        Win32ThreadContext* thread_context) noexcept;
+    ~Win32ModuleContext();
+    Win32ModuleContext(const Win32ModuleContext&) = delete;
+    Win32ModuleContext& operator=(const Win32ModuleContext&) = delete;
+    Win32ModuleContext(Win32ModuleContext&&) = delete;
+    Win32ModuleContext& operator=(Win32ModuleContext&&) = delete;
 
     bool IsBoundTo(const GuestApiThunkTable* thunk_table,
                    const Win32ThreadContext* thread_context) const noexcept;
     // Binds the module registry to the process-owned PEB loader lists.
     // The PEB must remain alive until every registered module is unregistered.
     bool BindProcessPeb(Win32PebContext* process_peb) noexcept;
+    // Releases the PEB lease only after all mapped modules are unregistered.
+    bool UnbindProcessPeb() noexcept;
     // Mirrors successful DLL_PROCESS_ATTACH/DETACH transitions into the PEB.
     bool SetMappedModuleInitialized(
         std::uint32_t module_handle, bool initialized) noexcept;
@@ -731,6 +751,9 @@ public:
     void SetLastError(std::uint32_t error) noexcept;
 
 private:
+    friend class Win32PebContext;
+    void OnProcessPebDestroyed(Win32PebContext* peb) noexcept;
+
     struct RegisteredModule {
         std::string name;
         std::uint32_t guest_base = 0U;
@@ -742,6 +765,7 @@ private:
     GuestApiThunkTable* thunk_table_;
     Win32ThreadContext* thread_context_;
     Win32PebContext* process_peb_ = nullptr;
+    bool process_peb_binding_lost_ = false;
     std::vector<RegisteredModule> modules_;
 };
 
