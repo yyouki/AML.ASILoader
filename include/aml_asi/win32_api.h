@@ -90,6 +90,7 @@ constexpr std::uint32_t kWin32LdrDataTableEntry32ImageIsDllFlag = 0x00000004U;
 constexpr std::uint32_t kWin32Peb32LoaderEntryTableOffset = 0x3000U;
 constexpr std::uint32_t kWin32Peb32LoaderEntrySlotSize = 0x300U;
 constexpr std::uint32_t kWin32Peb32LoaderEntryCapacity = 256U;
+constexpr std::size_t kWin32Peb32TebReferenceCapacity = 64U;
 constexpr std::uint32_t kWin32LdrDataTableEntry32NameBufferOffset =
     kWin32LdrDataTableEntry32Size;
 constexpr std::uint32_t kWin32LdrDataTableEntry32NameBufferCapacity = 0x210U;
@@ -152,7 +153,7 @@ class Win32TebContext;
 enum class Win32PebStatus : std::uint8_t {
     Success = 0, InvalidArgument, AlreadyInitialized, NotInitialized,
     MappingFailed, InitializationWriteFailed, UnmapFailed,
-    ModulesStillRegistered,
+    ModulesStillRegistered, TebsStillRegistered, TebCapacityExceeded,
 };
 
 enum class Win32PebTlsStatus : std::uint8_t {
@@ -180,6 +181,8 @@ public:
     bool IsInitialized() const noexcept;
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
     bool OwnsTeb(const Win32TebContext* teb) const noexcept;
+    // Number of live TEB contexts currently holding this PEB reference.
+    std::size_t GetRegisteredTebCount() const noexcept;
     std::uint32_t GetPebAddress() const noexcept;
     std::uint32_t GetLoaderDataAddress() const noexcept;
     // Adds a basename-only LDR entry to load-order and memory-order lists.
@@ -206,6 +209,11 @@ public:
                                          bool* out_allocated) const noexcept;
 
 private:
+    friend class Win32TebContext;
+
+    Win32PebStatus RegisterTebReference(const Win32TebContext* teb) noexcept;
+    Win32PebStatus UnregisterTebReference(const Win32TebContext* teb) noexcept;
+
     struct LoaderModuleRecord {
         bool used = false;
         std::uint32_t image_base = 0U;
@@ -230,6 +238,7 @@ private:
     bool mapped_ = false;
     bool initialized_ = false;
     std::array<LoaderModuleRecord, kWin32Peb32LoaderEntryCapacity> loader_modules_{};
+    std::array<const Win32TebContext*, kWin32Peb32TebReferenceCapacity> teb_references_{};
 };
 
 class Win32ThreadContext final {
@@ -326,6 +335,8 @@ public:
     bool IsInitialized() const noexcept;
     // Confirms this initialized TEB belongs to the supplied shared guest address space.
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
+    // Binds this initialized TEB to the PEB it already references in guest memory.
+    bool BindProcessPebContext(Win32PebContext* peb) noexcept;
 
     std::uint32_t GetTebAddress() const noexcept;
     std::uint32_t GetPebAddress() const noexcept;
@@ -360,6 +371,7 @@ private:
     std::uint32_t stack_base_;
     std::uint32_t stack_limit_;
     std::uint32_t peb_address_;
+    Win32PebContext* peb_context_ = nullptr;
     std::uint16_t fs_selector_;
     std::uint32_t tls_expansion_slots_address_ = 0U;
     bool teb_mapped_ = false;
