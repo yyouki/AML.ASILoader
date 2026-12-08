@@ -259,6 +259,16 @@ Win32PebLoaderStatus Win32PebContext::ValidateLoaderLists() const noexcept {
             return Win32PebLoaderStatus::AccessFailed;
         }
 
+        const auto is_owned_link = [&](std::uint32_t address) noexcept {
+            for (const LoaderModuleRecord& record : loader_modules_) {
+                if (record.used &&
+                    record.entry_address + list.link_offset == address) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         std::array<bool, kWin32Peb32LoaderEntryCapacity> visited{};
         std::uint32_t current = first;
         std::uint32_t previous = head;
@@ -288,6 +298,7 @@ Win32PebLoaderStatus Win32PebContext::ValidateLoaderLists() const noexcept {
             if (!read_u32(current, &forward) ||
                 !read_u32(current + sizeof(std::uint32_t), &backward) ||
                 backward != previous ||
+                (forward != head && !is_owned_link(forward)) ||
                 !read_u32(forward + sizeof(std::uint32_t), &forward_back) ||
                 forward_back != current) {
                 return Win32PebLoaderStatus::AccessFailed;
@@ -662,25 +673,25 @@ Win32PebLoaderStatus Win32PebContext::UnregisterLoaderModule(
                          state.node);
     };
 
+    // Clear the entry first: a denied guest write must not leave list links half-mutated.
+    std::array<std::uint8_t, kWin32Peb32LoaderEntrySlotSize> empty{};
+    if (memory_->WriteBytes(slot.entry_address, empty.data(), empty.size()) !=
+        GuestMemoryError::None) {
+        return Win32PebLoaderStatus::AccessFailed;
+    }
+
     if (!unlink(load_state)) {
+        (void)memory_->WriteBytes(slot.entry_address, entry_snapshot.data(),
+                                  entry_snapshot.size());
         (void)restore_link(load_state);
         return Win32PebLoaderStatus::AccessFailed;
     }
     if (!unlink(memory_state)) {
-        // Restore both links because a failed guest write may have partially updated one.
-        (void)restore_link(memory_state);
-        (void)restore_link(load_state);
-        return Win32PebLoaderStatus::AccessFailed;
-    }
-
-    std::array<std::uint8_t, kWin32Peb32LoaderEntrySlotSize> empty{};
-    if (memory_->WriteBytes(slot.entry_address, empty.data(), empty.size()) !=
-        GuestMemoryError::None) {
-        // Keep the host registry entry and restore its guest metadata and list links.
+        // Restore metadata and both links because a failed guest write may have partially updated one.
         (void)memory_->WriteBytes(slot.entry_address, entry_snapshot.data(),
                                   entry_snapshot.size());
-        (void)restore_link(load_state);
         (void)restore_link(memory_state);
+        (void)restore_link(load_state);
         return Win32PebLoaderStatus::AccessFailed;
     }
 
