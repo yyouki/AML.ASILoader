@@ -82,6 +82,14 @@ public:
                        Win32StaticTlsManager* static_tls_manager = nullptr,
                        Win32DynamicTlsManager* dynamic_tls_manager = nullptr,
                        Win32PebContext* process_peb = nullptr) noexcept;
+    ~Pe32DllLoadSession();
+    Pe32DllLoadSession(const Pe32DllLoadSession&) = delete;
+    Pe32DllLoadSession& operator=(const Pe32DllLoadSession&) = delete;
+    Pe32DllLoadSession(Pe32DllLoadSession&&) = delete;
+    Pe32DllLoadSession& operator=(Pe32DllLoadSession&&) = delete;
+
+    // Releases this session's PEB lease after its thread and image resources are idle.
+    bool UnbindProcessPeb() noexcept;
 
     // Must be called before LoadAndAttach when either TLS manager is enabled.
     // When process_peb is supplied, it is bound to the dynamic TLS manager
@@ -122,6 +130,9 @@ public:
     std::size_t GetLoadedDependencyCount() const noexcept;
 
 private:
+    friend class Win32PebContext;
+    void OnProcessPebDestroyed(Win32PebContext* peb) noexcept;
+
     struct ModuleRecord {
         std::string name;
         PeMappedImage* image = nullptr;
@@ -143,6 +154,7 @@ private:
     Win32StaticTlsManager* static_tls_manager_;
     Win32DynamicTlsManager* dynamic_tls_manager_;
     Win32PebContext* process_peb_;
+    bool process_peb_binding_lost_ = false;
     Win32TebContext* initial_teb_ = nullptr;
     bool initial_thread_registered_ = false;
     bool initial_dynamic_tls_registered_ = false;

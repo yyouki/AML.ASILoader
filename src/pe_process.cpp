@@ -16,11 +16,43 @@ Pe32DllLoadSession::Pe32DllLoadSession(
       static_tls_manager_(static_tls_manager),
       dynamic_tls_manager_(dynamic_tls_manager),
       process_peb_(process_peb),
-      lifecycle_(memory, backend, module_context) {}
+      lifecycle_(memory, backend, module_context) {
+    if (process_peb_ != nullptr &&
+        process_peb_->RegisterLoadSession(this) != Win32PebStatus::Success) {
+        process_peb_ = nullptr;
+        process_peb_binding_lost_ = true;
+    }
+}
+
+Pe32DllLoadSession::~Pe32DllLoadSession() {
+    if (process_peb_ != nullptr) {
+        process_peb_->UnregisterLoadSession(this);
+        process_peb_ = nullptr;
+    }
+}
+
+void Pe32DllLoadSession::OnProcessPebDestroyed(
+    Win32PebContext* peb) noexcept {
+    if (peb == nullptr || process_peb_ != peb) return;
+    process_peb_ = nullptr;
+    process_peb_binding_lost_ = true;
+}
+
+bool Pe32DllLoadSession::UnbindProcessPeb() noexcept {
+    if (process_peb_ == nullptr) return !process_peb_binding_lost_;
+    if (HasResources() || lifecycle_.GetAttachedModuleCount() != 0U) return false;
+    process_peb_->UnregisterLoadSession(this);
+    process_peb_ = nullptr;
+    return true;
+}
 
 Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
     Win32TebContext* teb) noexcept {
     Pe32DllThreadLifecycleResult result{};
+    if (process_peb_binding_lost_) {
+        result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        return result;
+    }
     if ((static_tls_manager_ == nullptr && dynamic_tls_manager_ == nullptr) ||
         memory_ == nullptr || teb == nullptr || !teb->IsBackedBy(memory_) ||
         teb->GetThreadContext() == nullptr) {
@@ -91,6 +123,10 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::AttachThread(
     Win32TebContext* teb,
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
+    if (process_peb_binding_lost_) {
+        result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        return result;
+    }
     if (!initial_thread_registered_ ||
         (static_tls_manager_ == nullptr && dynamic_tls_manager_ == nullptr)) {
         result.status = Pe32DllThreadLifecycleStatus::InitialThreadNotRegistered;
@@ -196,6 +232,10 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
     std::size_t candidate_count,
     const DllMainCallOptions& options) noexcept {
     Pe32DllLoadSessionResult result{};
+    if (process_peb_binding_lost_) {
+        result.status = Pe32DllLoadSessionStatus::InvalidArgument;
+        return result;
+    }
     if (memory_ == nullptr || module_context_ == nullptr ||
         root_module_name == nullptr || root_module_name[0] == '\0' ||
         root_image == nullptr ||

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -260,6 +261,8 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     CHECK(modules.GetMappedModuleCount() == 0U);
     CHECK(ReadGuestU32(memory, initialization_head) == initialization_head);
     CHECK(ReadGuestU32(memory, initialization_head + 4U) == initialization_head);
+    CHECK(modules.UnbindProcessPeb());
+    CHECK(session.UnbindProcessPeb());
     CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     CHECK(backend.events.size() == 5U);
@@ -883,9 +886,57 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     CHECK(peb.GetRegisteredTebCount() == 0U);
     CHECK(dynamic_tls_manager.UnbindProcessPeb() ==
           aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(modules.UnbindProcessPeb());
+    CHECK(session.UnbindProcessPeb());
     CHECK(other_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestPebTracksLoadSessionLifetime() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t peb_address = 0x47000000U;
+    aml_asi::Win32PebContext peb(&memory, peb_address);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    ProcessTestBackend backend(0U);
+    {
+        aml_asi::Pe32DllLoadSession session(
+            &memory, &modules, &backend, nullptr, nullptr, &peb);
+        CHECK(peb.Destroy() == aml_asi::Win32PebStatus::LoadSessionStillBound);
+        CHECK(session.UnbindProcessPeb());
+        CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    }
+
+    // The session destructor releases the PEB lease when explicit unbind is not used.
+    aml_asi::Win32PebContext second_peb(&memory, 0x47010000U);
+    CHECK(second_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    {
+        aml_asi::Pe32DllLoadSession scoped_session(
+            &memory, &modules, &backend, nullptr, nullptr, &second_peb);
+        CHECK(second_peb.Destroy() == aml_asi::Win32PebStatus::LoadSessionStillBound);
+    }
+    CHECK(second_peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestPebDestructorInvalidatesLoadSession() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    ProcessTestBackend backend(0U);
+    auto peb = std::make_unique<aml_asi::Win32PebContext>(
+        &memory, 0x47100000U);
+    CHECK(peb->Initialize() == aml_asi::Win32PebStatus::Success);
+    aml_asi::Pe32DllLoadSession session(
+        &memory, &modules, &backend, nullptr, nullptr, peb.get());
+    CHECK(peb->Destroy() == aml_asi::Win32PebStatus::LoadSessionStillBound);
+    peb.reset();  // PEB notifies the still-live session before unmapping.
+    CHECK(session.RegisterInitialThread(nullptr).status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::InvalidArgument);
     return true;
 }
 
@@ -971,6 +1022,8 @@ int main() {
         TestLoadSessionRequiresInitialTebWhenManagerIsConfigured() &&
         TestLoadSessionRollsBackStaticTlsRegistrationFailure() &&
         TestLoadSessionManagesDynamicTlsWithoutStaticManager() &&
+        TestPebTracksLoadSessionLifetime() &&
+        TestPebDestructorInvalidatesLoadSession() &&
         TestLoadSessionBindsProcessPebForDynamicTls() &&
         TestLoadSessionRequiresInitialThreadForDynamicTls() &&
         TestLoadSessionReportsDynamicTlsThreadCapacityFailure();
