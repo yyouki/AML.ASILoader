@@ -1122,6 +1122,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (15 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (17 cases).\n";
     return 0;
 }
