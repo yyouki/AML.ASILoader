@@ -67,8 +67,16 @@ Win32PebContext::Win32PebContext(
       debugger_present_(debugger_present) {}
 
 Win32PebContext::~Win32PebContext() {
-    // The guest memory must outlive this owning context.
-    if (mapped_ || initialized_) (void)Destroy();
+    // Callers must keep the PEB alive until registered modules are unloaded.
+    // Destruction is the final ownership boundary, so release the mapping even
+    // when explicit Destroy() would reject the still-populated module registry.
+    initialized_ = false;
+    if (mapped_ && memory_ != nullptr &&
+        memory_->UnmapRange(peb_address_, kWin32Peb32MappingSize) ==
+            GuestMemoryError::None) {
+        mapped_ = false;
+        loader_modules_ = {};
+    }
 }
 
 Win32PebStatus Win32PebContext::Initialize() noexcept {
