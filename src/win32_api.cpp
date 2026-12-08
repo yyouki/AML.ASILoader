@@ -1003,7 +1003,8 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::RegisterThread(
         (teb != nullptr && teb->GetThreadContext() != thread)) {
         return Win32DynamicTlsStatus::InvalidArgument;
     }
-    if (peb_ != nullptr && !peb_->OwnsTeb(teb)) {
+    if (peb_ != nullptr &&
+        (!peb_->OwnsTeb(teb) || !teb->BindProcessPebContext(peb_))) {
         return Win32DynamicTlsStatus::PebAccessFailed;
     }
     if (FindThread(thread) != nullptr) return Win32DynamicTlsStatus::DuplicateThread;
