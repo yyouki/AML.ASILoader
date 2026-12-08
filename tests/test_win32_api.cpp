@@ -1176,8 +1176,6 @@ bool TestModuleLookupsFailAfterPebInvalidation() {
     CHECK(std::string(aml_asi::Win32ModuleRegistrationStatusName(
               aml_asi::Win32ModuleRegistrationStatus::ProcessPebBindingLost)) ==
           "process PEB binding was invalidated");
-    CHECK(modules.GetMappedModuleCount() == 1U);
-
     // Host metadata can still be removed so the mapped image can be released.
     CHECK(modules.GetMappedModuleCount() == 1U);
     CHECK(modules.UnregisterMappedModule(image.guest_base));
