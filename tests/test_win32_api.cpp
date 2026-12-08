@@ -133,6 +133,9 @@ bool TestPebLoaderListsPreserveMultiModuleOrder() {
     constexpr std::uint32_t kBravoBase = 0x11000000U;
     constexpr std::uint32_t kCharlieBase = 0x12000000U;
     constexpr std::uint32_t kImageSize = 0x4000U;
+    CHECK(peb.RegisterLoaderModule("invalid-entry.dll", 0x13000000U,
+                                   kImageSize, 0x13004000U, 0U) ==
+          aml_asi::Win32PebLoaderStatus::InvalidArgument);
     CHECK(peb.RegisterLoaderModule("alpha.dll", kAlphaBase, kImageSize,
                                    kAlphaBase + 0x1000U, 0x11111111U) ==
           aml_asi::Win32PebLoaderStatus::Success);
@@ -1106,6 +1109,22 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(memory.WriteBytes(sample_name_pointer_address,
                             restored_name_pointer,
                             sizeof(restored_name_pointer)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // Verify the inline UTF-16 basename bytes, not only their descriptor.
+    const std::uint32_t sample_name_buffer =
+        sample_entry + aml_asi::kWin32LdrDataTableEntry32NameBufferOffset;
+    const std::uint8_t bad_first_name_unit[] = {'X', 0U};
+    CHECK(memory.WriteBytes(sample_name_buffer, bad_first_name_unit,
+                            sizeof(bad_first_name_unit)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    const std::uint8_t restored_first_name_unit[] = {'s', 0U};
+    CHECK(memory.WriteBytes(sample_name_buffer, restored_first_name_unit,
+                            sizeof(restored_first_name_unit)) ==
           aml_asi::GuestMemoryError::None);
     CHECK(process_peb.ValidateLoaderLists() ==
           aml_asi::Win32PebLoaderStatus::Success);
