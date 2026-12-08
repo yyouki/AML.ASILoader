@@ -238,6 +238,9 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
     Pe32DllLoadSessionResult result{};
     if (IsProcessPebBindingLost()) {
         result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
+        // Report any mappings still owned by this session; the PEB loss blocks cleanup.
+        result.resources_retained = HasResources();
+        result.loaded_dependency_count = GetLoadedDependencyCount();
         // Preserve the detailed cause when the module registry's PEB lease was lost.
         if (module_context_ != nullptr &&
             module_context_->IsProcessPebBindingLost()) {
