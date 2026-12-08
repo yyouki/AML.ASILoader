@@ -87,6 +87,55 @@ bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
            aml_asi::GuestMemoryError::None;
 }
 
+bool TestWin32PebTlsOutputsResetOnFailure() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32PebContext peb(&memory, 0x4c100000U);
+
+    // Uninitialized operations must still write deterministic failure outputs.
+    std::uint32_t index = 17U;
+    CHECK(peb.AllocateTlsIndex(&index) ==
+          aml_asi::Win32PebTlsStatus::InvalidArgument);
+    CHECK(index == 0xffffffffU);
+
+    bool allocated = true;
+    CHECK(peb.IsTlsIndexAllocated(1U, &allocated) ==
+          aml_asi::Win32PebTlsStatus::InvalidArgument);
+    CHECK(!allocated);
+
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    index = 22U;
+    CHECK(peb.AllocateTlsIndex(&index) ==
+          aml_asi::Win32PebTlsStatus::Success);
+    CHECK(index == 1U);
+
+    allocated = false;
+    CHECK(peb.IsTlsIndexAllocated(index, &allocated) ==
+          aml_asi::Win32PebTlsStatus::Success);
+    CHECK(allocated);
+
+    // Invalid indices clear the output instead of exposing stale state.
+    allocated = true;
+    CHECK(peb.IsTlsIndexAllocated(
+              static_cast<std::uint32_t>(aml_asi::kWin32Teb32DynamicTlsCapacity),
+              &allocated) == aml_asi::Win32PebTlsStatus::InvalidArgument);
+    CHECK(!allocated);
+
+    CHECK(peb.FreeTlsIndex(index) == aml_asi::Win32PebTlsStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+
+    // Calls after teardown retain the same deterministic failure contract.
+    index = 33U;
+    CHECK(peb.AllocateTlsIndex(&index) ==
+          aml_asi::Win32PebTlsStatus::InvalidArgument);
+    CHECK(index == 0xffffffffU);
+    allocated = true;
+    CHECK(peb.IsTlsIndexAllocated(1U, &allocated) ==
+          aml_asi::Win32PebTlsStatus::InvalidArgument);
+    CHECK(!allocated);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestDynamicTlsManagerKeepsPebAlive() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kPebAddress = 0x4c000000U;
@@ -3484,7 +3533,8 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 }  // namespace
 
 int main() {
-    if (!TestDynamicTlsManagerKeepsPebAlive() ||
+    if (!TestWin32PebTlsOutputsResetOnFailure() ||
+        !TestDynamicTlsManagerKeepsPebAlive() ||
         !TestDynamicTlsManagerDestructorReleasesPebLease() ||
         !TestPebDestructorInvalidatesBoundDynamicTlsManager() ||
         !TestDynamicTlsManagerUnbindRequiresEmptyResources() ||

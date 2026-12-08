@@ -1206,9 +1206,10 @@ bool Win32PebContext::WriteTlsBit(
 
 Win32PebTlsStatus Win32PebContext::AllocateTlsIndex(
     std::uint32_t* out_index) noexcept {
-    if (!initialized_ || out_index == nullptr) {
-        return Win32PebTlsStatus::InvalidArgument;
-    }
+    if (out_index == nullptr) return Win32PebTlsStatus::InvalidArgument;
+    // Match the Win32 TLS_OUT_OF_INDEXES failure value on every failed allocation.
+    *out_index = 0xffffffffU;
+    if (!initialized_) return Win32PebTlsStatus::InvalidArgument;
     for (std::uint32_t index = 1U;
          index < kWin32Peb32TlsBitmapCount; ++index) {
         bool allocated = false;
@@ -1248,8 +1249,10 @@ Win32PebTlsStatus Win32PebContext::FreeTlsIndex(
 
 Win32PebTlsStatus Win32PebContext::IsTlsIndexAllocated(
     std::uint32_t index, bool* out_allocated) const noexcept {
-    if (!initialized_ || out_allocated == nullptr ||
-        index >= kWin32Teb32DynamicTlsCapacity) {
+    if (out_allocated == nullptr) return Win32PebTlsStatus::InvalidArgument;
+    // A failed query must not preserve a caller's previous allocation state.
+    *out_allocated = false;
+    if (!initialized_ || index >= kWin32Teb32DynamicTlsCapacity) {
         return Win32PebTlsStatus::InvalidArgument;
     }
     return ReadTlsBit(index, out_allocated) ? Win32PebTlsStatus::Success
