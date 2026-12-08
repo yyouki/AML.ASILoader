@@ -1088,8 +1088,10 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::UnregisterThread(
 
 Win32DynamicTlsStatus Win32DynamicTlsManager::Allocate(
     Win32ThreadContext* thread, std::uint32_t* out_index) noexcept {
-    if (thread == nullptr || out_index == nullptr)
-        return Win32DynamicTlsStatus::InvalidArgument;
+    if (out_index == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    // Keep failed calls from exposing a stale TLS index to the caller.
+    *out_index = 0xffffffffU;
+    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
     ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
 
@@ -1218,8 +1220,10 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::Free(
 Win32DynamicTlsStatus Win32DynamicTlsManager::GetValue(
     Win32ThreadContext* thread, std::uint32_t index,
     std::uint32_t* out_value) noexcept {
-    if (thread == nullptr || out_value == nullptr)
-        return Win32DynamicTlsStatus::InvalidArgument;
+    if (out_value == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
+    // Clear failed reads so callers never observe a stale thread-local value.
+    *out_value = 0U;
+    if (thread == nullptr) return Win32DynamicTlsStatus::InvalidArgument;
     ThreadRecord* record = FindThread(thread);
     if (record == nullptr) return Win32DynamicTlsStatus::ThreadNotFound;
     if (!MatchesProcessPebState()) return Win32DynamicTlsStatus::PebAccessFailed;
