@@ -1791,7 +1791,12 @@ Win32DependencyLoadResult Win32ModuleContext::MapAndRegisterDependencies(
     result.plan_status = BuildDependencyLoadOrder(
         root_image, candidates, candidate_count, &load_order);
     if (result.plan_status != Win32DependencyPlanStatus::Success) {
-        result.status = Win32DependencyLoadStatus::PlanFailed;
+        if (result.plan_status == Win32DependencyPlanStatus::ProcessPebBindingLost) {
+            result.status = Win32DependencyLoadStatus::ProcessPebBindingLost;
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        } else {
+            result.status = Win32DependencyLoadStatus::PlanFailed;
+        }
         return result;
     }
     result.status = Win32DependencyLoadStatus::Success;
@@ -2374,6 +2379,7 @@ const char* Win32DependencyLoadStatusName(
         case Win32DependencyLoadStatus::ImageMappingFailed: return "dependency image mapping failed";
         case Win32DependencyLoadStatus::ModuleRegistrationFailed: return "dependency module registration failed";
         case Win32DependencyLoadStatus::RollbackFailed: return "dependency rollback failed";
+        case Win32DependencyLoadStatus::ProcessPebBindingLost: return "process PEB binding was invalidated";
     }
     return "unknown dependency load status";
 }
