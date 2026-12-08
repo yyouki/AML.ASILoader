@@ -894,6 +894,39 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     return true;
 }
 
+bool TestLoadSessionPropagatesModuleContextPebLoss() {
+    aml_asi::X86GuestMemory memory;
+    auto peb = std::make_unique<aml_asi::Win32PebContext>(
+        &memory, 0x47300000U);
+    CHECK(peb->Initialize() == aml_asi::Win32PebStatus::Success);
+
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    CHECK(modules.BindProcessPeb(peb.get()));
+
+    // The module context loses its PEB independently of the load session.
+    peb.reset();
+
+    ProcessTestBackend backend(0U);
+    aml_asi::Pe32DllLoadSession session(&memory, &modules, &backend);
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    const auto result = session.LoadAndAttach(
+        "root.dll", &root, nullptr, 0U, MakeCallOptions());
+
+    CHECK(result.status == aml_asi::Pe32DllLoadSessionStatus::ProcessPebBindingLost);
+    CHECK(result.registration_status ==
+          aml_asi::Win32ModuleRegistrationStatus::ProcessPebBindingLost);
+    CHECK(!result.resources_retained);
+    CHECK(!session.IsActive());
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+    CHECK(std::string(aml_asi::Pe32DllLoadSessionStatusName(result.status)) ==
+          "process PEB binding was invalidated; DLL callbacks are blocked");
+    CHECK(memory.GetRegionCount() == 0U);
+    CHECK(backend.events.empty());
+    return true;
+}
+
 bool TestPebTracksLoadSessionLifetime() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t peb_address = 0x47000000U;
@@ -1081,6 +1114,7 @@ int main() {
         TestLoadSessionManagesDynamicTlsWithoutStaticManager() &&
         TestPebTracksLoadSessionLifetime() &&
         TestPebDestructorInvalidatesLoadSession() &&
+        TestLoadSessionPropagatesModuleContextPebLoss() &&
         TestPebInvalidationBlocksDllDetachCallbacks() &&
         TestLoadSessionBindsProcessPebForDynamicTls() &&
         TestLoadSessionRequiresInitialThreadForDynamicTls() &&
@@ -1088,6 +1122,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (14 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (15 cases).\n";
     return 0;
 }
