@@ -900,7 +900,8 @@ bool TestLoadSessionPropagatesModuleContextPebLoss() {
         &memory, 0x47300000U);
     CHECK(peb->Initialize() == aml_asi::Win32PebStatus::Success);
 
-    aml_asi::Win32ThreadContext thread_context;
+    constexpr std::uint32_t initial_last_error = 0x12345678U;
+    aml_asi::Win32ThreadContext thread_context(initial_last_error);
     aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
     CHECK(modules.BindProcessPeb(peb.get()));
 
@@ -919,7 +920,7 @@ bool TestLoadSessionPropagatesModuleContextPebLoss() {
     CHECK(!result.resources_retained);
     CHECK(!session.IsActive());
     CHECK(modules.GetMappedModuleCount() == 0U);
-    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+    CHECK(thread_context.GetLastError() == initial_last_error);
     CHECK(std::string(aml_asi::Pe32DllLoadSessionStatusName(result.status)) ==
           "process PEB binding was invalidated; DLL callbacks are blocked");
     CHECK(memory.GetRegionCount() == 0U);
@@ -998,6 +999,21 @@ bool TestModuleContextPebInvalidationBlocksUnboundSessionDetach() {
     CHECK(modules.GetMappedModuleCount() == 1U);
 
     peb.reset();  // Invalidates the module context, but not a directly bound session.
+
+    // A rejected reload must report the mappings retained from the earlier load.
+    aml_asi::PeMappedImage rejected_root = MakeDll(0x00410000U);
+    const auto rejected_load = session.LoadAndAttach(
+        "rejected.dll", &rejected_root, nullptr, 0U, options);
+    CHECK(rejected_load.status ==
+          aml_asi::Pe32DllLoadSessionStatus::ProcessPebBindingLost);
+    CHECK(rejected_load.registration_status ==
+          aml_asi::Win32ModuleRegistrationStatus::ProcessPebBindingLost);
+    CHECK(rejected_load.resources_retained);
+    CHECK(rejected_load.loaded_dependency_count ==
+          session.GetLoadedDependencyCount());
+    CHECK(session.IsActive());
+    CHECK(!memory.IsAddressMapped(
+        rejected_root.guest_base, rejected_root.info.headers_size));
 
     CHECK(session.RegisterInitialThread(nullptr).status ==
           aml_asi::Pe32DllThreadLifecycleStatus::ProcessPebBindingLost);
