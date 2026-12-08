@@ -1444,7 +1444,9 @@ Win32TebStatus Win32TebContext::Destroy() noexcept {
     // Remove the TEB first so no guest-visible pointer can target a TLS vector
     // after its backing mapping is released.
     if (teb_mapped_) {
-        const GuestMemoryError error = memory_->UnmapRegion(teb_address_);
+        // UnmapRange also handles fragments left by guest VirtualProtect calls.
+        const GuestMemoryError error = memory_->UnmapRange(
+            teb_address_, kWin32Teb32Size);
         if (error != GuestMemoryError::None) {
             if (thread_context_ != nullptr &&
                 thread_context_->BindGuestTeb(memory_, teb_address_)) {
@@ -1474,8 +1476,9 @@ Win32TebStatus Win32TebContext::Destroy() noexcept {
     }
 
     if (tls_vector_mapped_) {
-        const GuestMemoryError error =
-            memory_->UnmapRegion(tls_vector_address_);
+        // The guest may have changed permissions and split this owned page.
+        const GuestMemoryError error = memory_->UnmapRange(
+            tls_vector_address_, kGuestMemoryPageSize);
         if (error != GuestMemoryError::None) {
             return Win32TebStatus::UnmapFailed;
         }

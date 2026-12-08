@@ -352,6 +352,7 @@ public:
     Win32TebContext& operator=(const Win32TebContext&) = delete;
 
     Win32TebStatus Initialize() noexcept;
+    // Releases owned mappings, including fragments split by guest protection changes.
     Win32TebStatus Destroy() noexcept;
     bool IsInitialized() const noexcept;
     // Confirms this initialized TEB belongs to the supplied shared guest address space.
