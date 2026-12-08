@@ -826,6 +826,7 @@ public:
 
     // Changes page-rounded protection only inside one allocation from this arena.
     // Returns the prior protection of the first affected page.
+    // On failure with a non-null output, resets out_old_protection to zero.
     bool Protect(std::uint32_t address,
                  std::uint32_t size,
                  std::uint32_t protection,
@@ -833,6 +834,7 @@ public:
 
     // Queries committed regions owned by this guest allocation arena.
     // Adjacent regions with equal permissions are reported as one region.
+    // On failure with a non-null output, resets out_information to a zeroed structure.
     bool Query(std::uint32_t address,
                Win32MemoryBasicInformation* out_information) noexcept;
 
