@@ -3336,6 +3336,57 @@ bool TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() {
     return true;
 }
 
+bool TestWin32DynamicTlsManagerResetsOutputsOnFailure() {
+    aml_asi::Win32DynamicTlsManager manager;
+    aml_asi::Win32ThreadContext registered_thread(0U, 111U);
+    aml_asi::Win32ThreadContext unregistered_thread(0U, 112U);
+    CHECK(manager.RegisterThread(&registered_thread) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+
+    // Allocation failure must not leak a previously valid index.
+    std::uint32_t index = 7U;
+    CHECK(manager.Allocate(&unregistered_thread, &index) ==
+          aml_asi::Win32DynamicTlsStatus::ThreadNotFound);
+    CHECK(index == 0xffffffffU);
+
+    index = 9U;
+    CHECK(manager.Allocate(nullptr, &index) ==
+          aml_asi::Win32DynamicTlsStatus::InvalidArgument);
+    CHECK(index == 0xffffffffU);
+
+    // Failed reads clear the value regardless of why the lookup failed.
+    std::uint32_t value = 0xdeadbeefU;
+    CHECK(manager.GetValue(&registered_thread, 1U, &value) ==
+          aml_asi::Win32DynamicTlsStatus::IndexNotAllocated);
+    CHECK(value == 0U);
+
+    value = 0xcafebabeU;
+    CHECK(manager.GetValue(&unregistered_thread, 1U, &value) ==
+          aml_asi::Win32DynamicTlsStatus::ThreadNotFound);
+    CHECK(value == 0U);
+
+    value = 0x12345678U;
+    CHECK(manager.GetValue(nullptr, 1U, &value) ==
+          aml_asi::Win32DynamicTlsStatus::InvalidArgument);
+    CHECK(value == 0U);
+
+    // Successful operations still return the allocated index and stored value.
+    CHECK(manager.Allocate(&registered_thread, &index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(index == 1U);
+    CHECK(manager.SetValue(&registered_thread, index, 0x87654321U) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.GetValue(&registered_thread, index, &value) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(value == 0x87654321U);
+
+    CHECK(manager.Free(&registered_thread, index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&registered_thread) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    return true;
+}
+
 bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::GuestApiDispatcher dispatcher;
@@ -3466,10 +3517,11 @@ int main() {
         !TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() ||
         !TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() ||
         !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() ||
+        !TestWin32DynamicTlsManagerResetsOutputsOnFailure() ||
         !TestKernel32DynamicTlsApisDispatchThroughThunks()) {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (33 cases).\n";
+    std::cout << "All Win32 API tests passed (34 cases).\n";
     return 0;
 }
