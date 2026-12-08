@@ -86,6 +86,43 @@ bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
            aml_asi::GuestMemoryError::None;
 }
 
+bool TestPebDestroyRejectsRegisteredModules() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4f000000U;
+    constexpr std::uint32_t kImageBase = 0x14000000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+
+    // A mapped but unattached module still owns an entry in the PEB loader lists.
+    CHECK(peb.RegisterLoaderModule("teardown.dll", kImageBase, 0x4000U,
+                                   kImageBase + 0x1000U, 0x12345678U) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.Destroy() ==
+          aml_asi::Win32PebStatus::ModulesStillRegistered);
+    CHECK(peb.IsInitialized());
+    CHECK(peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // An attached module must also keep the PEB alive until detach/unregister.
+    CHECK(peb.SetLoaderModuleInitialized(kImageBase, true) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.Destroy() ==
+          aml_asi::Win32PebStatus::ModulesStillRegistered);
+    CHECK(peb.IsInitialized());
+    CHECK(peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    CHECK(peb.SetLoaderModuleInitialized(kImageBase, false) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.UnregisterLoaderModule(kImageBase) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(!peb.IsInitialized());
+    return true;
+}
+
 bool TestPebLoaderListsPreserveMultiModuleOrder() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kPebAddress = 0x50000000U;
@@ -3011,7 +3048,8 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 }  // namespace
 
 int main() {
-    if (!TestPebLoaderListsPreserveMultiModuleOrder() ||
+    if (!TestPebDestroyRejectsRegisteredModules() ||
+        !TestPebLoaderListsPreserveMultiModuleOrder() ||
         !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
         !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
@@ -3036,6 +3074,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (22 cases).\n";
+    std::cout << "All Win32 API tests passed (23 cases).\n";
     return 0;
 }
