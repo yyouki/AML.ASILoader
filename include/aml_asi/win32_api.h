@@ -372,10 +372,12 @@ public:
 
     bool SetStaticTlsBlock(std::size_t index,
                            std::uint32_t guest_address) noexcept;
+    // On failure, out_guest_address is reset to zero.
     bool GetStaticTlsBlock(std::size_t index,
                            std::uint32_t* out_guest_address) const noexcept;
 
     // Mirrors the Win32 TlsSlots/TlsExpansionSlots array for this guest thread.
+    // On failure, out_value is reset to zero.
     bool GetDynamicTlsValue(std::size_t index,
                             std::uint32_t* out_value) const noexcept;
     bool SetDynamicTlsValue(std::size_t index,

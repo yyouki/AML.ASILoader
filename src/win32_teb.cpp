@@ -1586,8 +1586,12 @@ bool Win32TebContext::SetStaticTlsBlock(
 bool Win32TebContext::GetStaticTlsBlock(
     std::size_t index,
     std::uint32_t* out_guest_address) const noexcept {
-    if (!initialized_ || out_guest_address == nullptr ||
-        index >= kWin32Teb32StaticTlsCapacity) {
+    if (out_guest_address == nullptr) {
+        return false;
+    }
+    // Failed vector reads must not leave an earlier guest address in output.
+    *out_guest_address = 0U;
+    if (!initialized_ || index >= kWin32Teb32StaticTlsCapacity) {
         return false;
     }
     std::uint8_t bytes[sizeof(std::uint32_t)]{};
@@ -1701,8 +1705,12 @@ bool Win32TebContext::EnsureTlsExpansionSlots(
 
 bool Win32TebContext::GetDynamicTlsValue(
     std::size_t index, std::uint32_t* out_value) const noexcept {
-    if (!initialized_ || out_value == nullptr ||
-        index >= kWin32Teb32DynamicTlsCapacity) {
+    if (out_value == nullptr) {
+        return false;
+    }
+    // Failed guest TLS reads must not expose a caller's stale slot value.
+    *out_value = 0U;
+    if (!initialized_ || index >= kWin32Teb32DynamicTlsCapacity) {
         return false;
     }
 
