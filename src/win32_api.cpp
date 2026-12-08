@@ -922,6 +922,22 @@ Win32DynamicTlsManager::Win32DynamicTlsManager() noexcept {
     allocated_[0] = true;  // Reserve the primary PEB TLS bitmap's index zero.
 }
 
+Win32DynamicTlsManager::~Win32DynamicTlsManager() noexcept {
+    // Drop the reciprocal PEB lease before this manager storage disappears.
+    if (peb_ != nullptr) {
+        peb_->UnregisterDynamicTlsManager(this);
+        peb_ = nullptr;
+    }
+}
+
+void Win32DynamicTlsManager::OnProcessPebDestroyed(
+    Win32PebContext* peb) noexcept {
+    if (peb_ == peb) {
+        peb_ = nullptr;
+        peb_binding_lost_ = true;
+    }
+}
+
 Win32DynamicTlsStatus Win32DynamicTlsManager::BindProcessPeb(
     Win32PebContext* peb) noexcept {
     if (peb == nullptr || !peb->IsInitialized()) {
@@ -947,7 +963,29 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::BindProcessPeb(
             return Win32DynamicTlsStatus::InvalidArgument;
         }
     }
+
+    const Win32PebStatus lease_status =
+        peb->RegisterDynamicTlsManager(this);
+    if (lease_status != Win32PebStatus::Success) {
+        return lease_status == Win32PebStatus::DynamicTlsManagerAlreadyBound
+            ? Win32DynamicTlsStatus::InvalidArgument
+            : Win32DynamicTlsStatus::PebAccessFailed;
+    }
     peb_ = peb;
+    peb_binding_lost_ = false;
+    return Win32DynamicTlsStatus::Success;
+}
+
+Win32DynamicTlsStatus Win32DynamicTlsManager::UnbindProcessPeb() noexcept {
+    if (peb_binding_lost_) return Win32DynamicTlsStatus::PebAccessFailed;
+    if (peb_ == nullptr) return Win32DynamicTlsStatus::Success;
+    if (!threads_.empty()) return Win32DynamicTlsStatus::ThreadsStillRegistered;
+    if (GetAllocatedIndexCount() != 0U) {
+        return Win32DynamicTlsStatus::IndicesStillAllocated;
+    }
+
+    peb_->UnregisterDynamicTlsManager(this);
+    peb_ = nullptr;
     return Win32DynamicTlsStatus::Success;
 }
 
@@ -970,6 +1008,7 @@ bool Win32DynamicTlsManager::IsAllocated(std::uint32_t index) const noexcept {
 }
 
 bool Win32DynamicTlsManager::MatchesProcessPebState() const noexcept {
+    if (peb_binding_lost_) return false;
     if (peb_ == nullptr) return true;
 
     // The guest may modify TEB.ProcessEnvironmentBlock after registration.
@@ -1003,6 +1042,7 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::RegisterThread(
         (teb != nullptr && teb->GetThreadContext() != thread)) {
         return Win32DynamicTlsStatus::InvalidArgument;
     }
+    if (peb_binding_lost_) return Win32DynamicTlsStatus::PebAccessFailed;
     if (peb_ != nullptr &&
         (!peb_->OwnsTeb(teb) || !teb->BindProcessPebContext(peb_))) {
         return Win32DynamicTlsStatus::PebAccessFailed;
@@ -1247,6 +1287,8 @@ const char* Win32DynamicTlsStatusName(Win32DynamicTlsStatus status) noexcept {
         case Win32DynamicTlsStatus::TebAccessFailed: return "failed to access guest TEB TLS slots";
         case Win32DynamicTlsStatus::RollbackFailed: return "failed to restore TEB TLS slots after rollback";
         case Win32DynamicTlsStatus::PebAccessFailed: return "failed to access the guest PEB TLS bitmaps";
+        case Win32DynamicTlsStatus::ThreadsStillRegistered: return "dynamic TLS threads must be unregistered before PEB unbinding";
+        case Win32DynamicTlsStatus::IndicesStillAllocated: return "dynamic TLS indices must be freed before PEB unbinding";
     }
     return "unknown dynamic TLS status";
 }
