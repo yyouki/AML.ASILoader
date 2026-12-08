@@ -86,6 +86,141 @@ bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
            aml_asi::GuestMemoryError::None;
 }
 
+bool TestPebLoaderListsPreserveMultiModuleOrder() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x50000000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+
+    const auto read_u32 = [&](std::uint32_t address,
+                              std::uint32_t* out_value) {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        if (out_value == nullptr ||
+            memory.ReadBytes(address, bytes, sizeof(bytes)) !=
+                aml_asi::GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+    const auto collect_image_bases = [&](std::uint32_t list_offset,
+                                         std::uint32_t link_offset,
+                                         std::vector<std::uint32_t>* out_bases) {
+        if (out_bases == nullptr) return false;
+        out_bases->clear();
+        const std::uint32_t head =
+            peb.GetLoaderDataAddress() + list_offset;
+        std::uint32_t current = 0U;
+        if (!read_u32(head, &current)) return false;
+        while (current != head) {
+            if (out_bases->size() >= 3U ||
+                current < link_offset) {
+                return false;
+            }
+            const std::uint32_t entry = current - link_offset;
+            std::uint32_t image_base = 0U;
+            if (!read_u32(entry + aml_asi::kWin32LdrDataTableEntry32DllBaseOffset,
+                          &image_base)) {
+                return false;
+            }
+            out_bases->push_back(image_base);
+            if (!read_u32(current, &current)) return false;
+        }
+        return true;
+    };
+
+    constexpr std::uint32_t kAlphaBase = 0x10000000U;
+    constexpr std::uint32_t kBravoBase = 0x11000000U;
+    constexpr std::uint32_t kCharlieBase = 0x12000000U;
+    constexpr std::uint32_t kImageSize = 0x4000U;
+    CHECK(peb.RegisterLoaderModule("invalid-entry.dll", 0x13000000U,
+                                   kImageSize, 0x13004000U, 0U) ==
+          aml_asi::Win32PebLoaderStatus::InvalidArgument);
+    CHECK(peb.RegisterLoaderModule("alpha.dll", kAlphaBase, kImageSize,
+                                   kAlphaBase + 0x1000U, 0x11111111U) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.RegisterLoaderModule("bravo.dll", kBravoBase, kImageSize,
+                                   kBravoBase + 0x1000U, 0x22222222U) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.RegisterLoaderModule("charlie.dll", kCharlieBase, kImageSize,
+                                   kCharlieBase + 0x1000U, 0x33333333U) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    std::vector<std::uint32_t> bases;
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InLoadOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InLoadOrderLinksOffset,
+              &bases));
+    CHECK((bases == std::vector<std::uint32_t>{
+        kAlphaBase, kBravoBase, kCharlieBase}));
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InMemoryOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InMemoryOrderLinksOffset,
+              &bases));
+    CHECK((bases == std::vector<std::uint32_t>{
+        kAlphaBase, kBravoBase, kCharlieBase}));
+
+    // Initialization order follows successful attach order, not map order.
+    CHECK(peb.SetLoaderModuleInitialized(kBravoBase, true) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.SetLoaderModuleInitialized(kAlphaBase, true) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.SetLoaderModuleInitialized(kCharlieBase, true) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InInitializationOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InInitializationOrderLinksOffset,
+              &bases));
+    CHECK((bases == std::vector<std::uint32_t>{
+        kBravoBase, kAlphaBase, kCharlieBase}));
+
+    // Remove a middle initialization node, then a middle loader entry.
+    CHECK(peb.SetLoaderModuleInitialized(kAlphaBase, false) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InInitializationOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InInitializationOrderLinksOffset,
+              &bases));
+    CHECK((bases == std::vector<std::uint32_t>{
+        kBravoBase, kCharlieBase}));
+    CHECK(peb.SetLoaderModuleInitialized(kBravoBase, false) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.UnregisterLoaderModule(kBravoBase) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InLoadOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InLoadOrderLinksOffset,
+              &bases));
+    CHECK((bases == std::vector<std::uint32_t>{
+        kAlphaBase, kCharlieBase}));
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InMemoryOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InMemoryOrderLinksOffset,
+              &bases));
+    CHECK((bases == std::vector<std::uint32_t>{
+        kAlphaBase, kCharlieBase}));
+
+    CHECK(peb.SetLoaderModuleInitialized(kCharlieBase, false) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.UnregisterLoaderModule(kCharlieBase) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.SetLoaderModuleInitialized(kAlphaBase, false) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.UnregisterLoaderModule(kAlphaBase) ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(collect_image_bases(
+              aml_asi::kWin32PebLdrData32InLoadOrderListOffset,
+              aml_asi::kWin32LdrDataTableEntry32InLoadOrderLinksOffset,
+              &bases));
+    CHECK(bases.empty());
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    return true;
+}
+
 bool TestKernel32BaseApisDispatchAndRespectGuestMemory() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::GuestApiDispatcher dispatcher;
@@ -931,6 +1066,69 @@ bool TestKernel32ModuleAndProcedureLookup() {
               static_cast<std::uint8_t>(expected_sample_name[index]));
         CHECK(sample_name_utf16[index * 2U + 1U] == 0U);
     }
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // Guest-visible LDR metadata must stay synchronized with the host registry.
+    const std::uint32_t sample_timestamp_address =
+        sample_entry + aml_asi::kWin32LdrDataTableEntry32TimeDateStampOffset;
+    std::uint8_t corrupted_timestamp[sizeof(std::uint32_t)]{};
+    StoreU32(mapped_module.info.timestamp ^ 0x1U, corrupted_timestamp);
+    CHECK(memory.WriteBytes(sample_timestamp_address, corrupted_timestamp,
+                            sizeof(corrupted_timestamp)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    CHECK(process_peb.SetLoaderModuleInitialized(
+              mapped_module.guest_base, true) ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    std::uint8_t restored_timestamp[sizeof(std::uint32_t)]{};
+    StoreU32(mapped_module.info.timestamp, restored_timestamp);
+    CHECK(memory.WriteBytes(sample_timestamp_address, restored_timestamp,
+                            sizeof(restored_timestamp)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    const std::uint32_t sample_name_pointer_address =
+        sample_entry + aml_asi::kWin32LdrDataTableEntry32BaseDllNameOffset + 4U;
+    std::uint8_t corrupted_name_pointer[sizeof(std::uint32_t)]{};
+    StoreU32(sample_entry + 0x100U, corrupted_name_pointer);
+    CHECK(memory.WriteBytes(sample_name_pointer_address,
+                            corrupted_name_pointer,
+                            sizeof(corrupted_name_pointer)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    std::uint8_t restored_name_pointer[sizeof(std::uint32_t)]{};
+    StoreU32(sample_entry +
+                 aml_asi::kWin32LdrDataTableEntry32NameBufferOffset,
+             restored_name_pointer);
+    CHECK(memory.WriteBytes(sample_name_pointer_address,
+                            restored_name_pointer,
+                            sizeof(restored_name_pointer)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // Verify the inline UTF-16 basename bytes, not only their descriptor.
+    const std::uint32_t sample_name_buffer =
+        sample_entry + aml_asi::kWin32LdrDataTableEntry32NameBufferOffset;
+    const std::uint8_t bad_first_name_unit[] = {'X', 0U};
+    CHECK(memory.WriteBytes(sample_name_buffer, bad_first_name_unit,
+                            sizeof(bad_first_name_unit)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    const std::uint8_t restored_first_name_unit[] = {'s', 0U};
+    CHECK(memory.WriteBytes(sample_name_buffer, restored_first_name_unit,
+                            sizeof(restored_first_name_unit)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
     CHECK(read_peb_u32(initialization_head, &entry_value) &&
           entry_value == initialization_head);
     CHECK(read_peb_u32(initialization_head + 4U, &entry_value) &&
@@ -2813,7 +3011,8 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 }  // namespace
 
 int main() {
-    if (!TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
+    if (!TestPebLoaderListsPreserveMultiModuleOrder() ||
+        !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
         !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
         !TestKernel32ModuleAndProcedureLookup() ||
@@ -2837,6 +3036,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (21 cases).\n";
+    std::cout << "All Win32 API tests passed (22 cases).\n";
     return 0;
 }

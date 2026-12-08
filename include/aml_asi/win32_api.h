@@ -190,7 +190,9 @@ public:
         std::uint32_t time_date_stamp) noexcept;
     Win32PebLoaderStatus UnregisterLoaderModule(
         std::uint32_t image_base) noexcept;
-    // Verifies all three circular loader lists against the host-owned module table.
+    // Verifies guest LDR entries against their host-owned metadata records.
+    Win32PebLoaderStatus ValidateLoaderEntries() const noexcept;
+    // Verifies all three circular loader lists and their metadata registry.
     Win32PebLoaderStatus ValidateLoaderLists() const noexcept;
     // Adds/removes the module's initialization-order link after process notifications.
     // Repeated requests for the current state are idempotent.
@@ -207,6 +209,12 @@ private:
         std::uint32_t image_base = 0U;
         std::uint32_t image_size = 0U;
         std::uint32_t entry_address = 0U;
+        std::uint32_t entry_point = 0U;
+        std::uint32_t time_date_stamp = 0U;
+        std::uint16_t name_length = 0U;
+        std::array<char,
+            kWin32LdrDataTableEntry32NameBufferCapacity /
+                sizeof(std::uint16_t)> module_name{};
         bool initialized = false;
     };
 

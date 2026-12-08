@@ -221,9 +221,119 @@ std::uint32_t Win32PebContext::GetLoaderDataAddress() const noexcept {
 }
 
 
+Win32PebLoaderStatus Win32PebContext::ValidateLoaderEntries() const noexcept {
+    if (!initialized_ || memory_ == nullptr) {
+        return Win32PebLoaderStatus::NotInitialized;
+    }
+
+    const auto read_u16 = [&](std::uint32_t address,
+                              std::uint16_t* out_value) noexcept {
+        std::uint8_t bytes[sizeof(std::uint16_t)]{};
+        if (out_value == nullptr ||
+            memory_->ReadBytes(address, bytes, sizeof(bytes)) !=
+                GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = static_cast<std::uint16_t>(bytes[0]) |
+            static_cast<std::uint16_t>(
+                static_cast<std::uint16_t>(bytes[1]) << 8U);
+        return true;
+    };
+    const auto read_u32 = [&](std::uint32_t address,
+                              std::uint32_t* out_value) noexcept {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        if (out_value == nullptr ||
+            memory_->ReadBytes(address, bytes, sizeof(bytes)) !=
+                GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+
+    for (const LoaderModuleRecord& record : loader_modules_) {
+        if (!record.used) continue;
+        if (record.name_length == 0U ||
+            record.name_length > kWin32MaximumModuleNameLength) {
+            return Win32PebLoaderStatus::AccessFailed;
+        }
+
+        std::uint32_t value = 0U;
+        if (!read_u32(record.entry_address +
+                          kWin32LdrDataTableEntry32DllBaseOffset, &value) ||
+            value != record.image_base ||
+            !read_u32(record.entry_address +
+                          kWin32LdrDataTableEntry32EntryPointOffset, &value) ||
+            value != record.entry_point ||
+            !read_u32(record.entry_address +
+                          kWin32LdrDataTableEntry32SizeOfImageOffset, &value) ||
+            value != record.image_size ||
+            !read_u32(record.entry_address +
+                          kWin32LdrDataTableEntry32FlagsOffset, &value) ||
+            value != kWin32LdrDataTableEntry32ImageIsDllFlag ||
+            !read_u32(record.entry_address +
+                          kWin32LdrDataTableEntry32TimeDateStampOffset, &value) ||
+            value != record.time_date_stamp) {
+            return Win32PebLoaderStatus::AccessFailed;
+        }
+
+        const std::uint16_t expected_length = static_cast<std::uint16_t>(
+            record.name_length * sizeof(std::uint16_t));
+        const std::uint16_t expected_maximum = static_cast<std::uint16_t>(
+            expected_length + sizeof(std::uint16_t));
+        const std::uint32_t expected_name_buffer =
+            record.entry_address + kWin32LdrDataTableEntry32NameBufferOffset;
+        const std::uint32_t name_fields[] = {
+            kWin32LdrDataTableEntry32FullDllNameOffset,
+            kWin32LdrDataTableEntry32BaseDllNameOffset,
+        };
+        for (const std::uint32_t field_offset : name_fields) {
+            std::uint16_t length = 0U;
+            std::uint16_t maximum_length = 0U;
+            std::uint32_t buffer = 0U;
+            if (!read_u16(record.entry_address + field_offset, &length) ||
+                !read_u16(record.entry_address + field_offset +
+                              sizeof(std::uint16_t) * 1U, &maximum_length) ||
+                !read_u32(record.entry_address + field_offset +
+                              sizeof(std::uint32_t), &buffer) ||
+                length != expected_length ||
+                maximum_length != expected_maximum ||
+                buffer != expected_name_buffer) {
+                return Win32PebLoaderStatus::AccessFailed;
+            }
+        }
+
+        std::array<std::uint8_t,
+                   kWin32LdrDataTableEntry32NameBufferCapacity> name_bytes{};
+        if (memory_->ReadBytes(expected_name_buffer, name_bytes.data(),
+                               name_bytes.size()) != GuestMemoryError::None) {
+            return Win32PebLoaderStatus::AccessFailed;
+        }
+        for (std::size_t index = 0U; index < record.name_length; ++index) {
+            if (name_bytes[index * sizeof(std::uint16_t)] !=
+                    static_cast<std::uint8_t>(record.module_name[index]) ||
+                name_bytes[index * sizeof(std::uint16_t) + 1U] != 0U) {
+                return Win32PebLoaderStatus::AccessFailed;
+            }
+        }
+        const std::size_t terminator_offset =
+            static_cast<std::size_t>(record.name_length) *
+            sizeof(std::uint16_t);
+        if (name_bytes[terminator_offset] != 0U ||
+            name_bytes[terminator_offset + 1U] != 0U) {
+            return Win32PebLoaderStatus::AccessFailed;
+        }
+    }
+
+    return Win32PebLoaderStatus::Success;
+}
+
 Win32PebLoaderStatus Win32PebContext::ValidateLoaderLists() const noexcept {
     if (!initialized_ || memory_ == nullptr) {
         return Win32PebLoaderStatus::NotInitialized;
+    }
+    if (ValidateLoaderEntries() != Win32PebLoaderStatus::Success) {
+        return Win32PebLoaderStatus::AccessFailed;
     }
 
     const auto read_u32 = [&](std::uint32_t address,
@@ -360,7 +470,10 @@ Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
     const std::uint64_t image_end = image_begin + image_size;
     const std::uint64_t peb_begin = peb_address_;
     const std::uint64_t peb_end = peb_begin + kWin32Peb32MappingSize;
-    if (image_end > 0x100000000ULL) {
+    if (image_end > 0x100000000ULL ||
+        (entry_point != 0U &&
+         (static_cast<std::uint64_t>(entry_point) < image_begin ||
+          static_cast<std::uint64_t>(entry_point) >= image_end))) {
         return Win32PebLoaderStatus::InvalidArgument;
     }
     if (RangesOverlap(image_begin, image_end, peb_begin, peb_end)) {
@@ -436,6 +549,12 @@ Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
     slot.image_base = image_base;
     slot.image_size = image_size;
     slot.entry_address = entry_address;
+    slot.entry_point = entry_point;
+    slot.time_date_stamp = time_date_stamp;
+    slot.name_length = static_cast<std::uint16_t>(name_length);
+    for (std::size_t index = 0U; index < name_length; ++index) {
+        slot.module_name[index] = module_name[index];
+    }
 
     const auto read_u32 = [&](std::uint32_t address,
                               std::uint32_t* out_value) noexcept {
