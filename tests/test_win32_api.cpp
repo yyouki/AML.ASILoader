@@ -3096,6 +3096,93 @@ bool TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() {
     return true;
 }
 
+bool TestWin32TebTlsGettersResetOutputsOnFailure() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context(0U, 304U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 31U, 0x51300000U, 0x51301000U,
+        0x62300000U, 0x622f0000U);
+
+    // Uninitialized TEBs and out-of-range indices clear non-null outputs.
+    std::uint32_t value = 0xaaaaaaaaU;
+    CHECK(!teb.GetDynamicTlsValue(1U, &value));
+    CHECK(value == 0U);
+    std::uint32_t block = 0xbbbbbbbbU;
+    CHECK(!teb.GetStaticTlsBlock(1U, &block));
+    CHECK(block == 0U);
+
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    value = 0xccccccccU;
+    CHECK(!teb.GetDynamicTlsValue(
+        aml_asi::kWin32Teb32DynamicTlsCapacity, &value));
+    CHECK(value == 0U);
+    block = 0xddddddddU;
+    CHECK(!teb.GetStaticTlsBlock(
+        aml_asi::kWin32Teb32StaticTlsCapacity, &block));
+    CHECK(block == 0U);
+
+    CHECK(teb.SetDynamicTlsValue(1U, 0x11223344U));
+    CHECK(teb.SetDynamicTlsValue(64U, 0xaabbccddU));
+
+    // Deny reads from the inline slots while leaving the TEB mapping alive.
+    aml_asi::GuestMemoryPermissions previous_inline_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              teb.GetTebAddress() + aml_asi::kWin32Teb32TlsSlotsOffset,
+              aml_asi::kWin32Teb32TlsSlotsCount * sizeof(std::uint32_t),
+              aml_asi::kGuestMemoryWrite,
+              &previous_inline_permissions) == aml_asi::GuestMemoryError::None);
+    value = 0xeeeeeeeeU;
+    CHECK(!teb.GetDynamicTlsValue(1U, &value));
+    CHECK(value == 0U);
+    aml_asi::GuestMemoryPermissions ignored_inline_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              teb.GetTebAddress() + aml_asi::kWin32Teb32TlsSlotsOffset,
+              aml_asi::kWin32Teb32TlsSlotsCount * sizeof(std::uint32_t),
+              previous_inline_permissions,
+              &ignored_inline_permissions) == aml_asi::GuestMemoryError::None);
+
+    // A malformed expansion pointer also leaves a deterministic output.
+    std::uint8_t expansion_bytes[sizeof(std::uint32_t)]{};
+    const std::uint32_t expansion_pointer =
+        teb.GetTebAddress() + aml_asi::kWin32Teb32TlsExpansionSlotsOffset;
+    CHECK(memory.ReadBytes(expansion_pointer, expansion_bytes,
+                           sizeof(expansion_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    const std::uint32_t expansion_address = LoadU32(expansion_bytes);
+    CHECK(expansion_address != 0U);
+    std::uint8_t invalid_expansion[sizeof(std::uint32_t)]{};
+    StoreU32(expansion_address + 1U, invalid_expansion);
+    CHECK(memory.WriteBytes(expansion_pointer, invalid_expansion,
+                            sizeof(invalid_expansion)) ==
+          aml_asi::GuestMemoryError::None);
+    value = 0xffffffffU;
+    CHECK(!teb.GetDynamicTlsValue(64U, &value));
+    CHECK(value == 0U);
+    StoreU32(expansion_address, invalid_expansion);
+    CHECK(memory.WriteBytes(expansion_pointer, invalid_expansion,
+                            sizeof(invalid_expansion)) ==
+          aml_asi::GuestMemoryError::None);
+
+    // Deny reads from the static TLS vector to exercise its memory-failure path.
+    aml_asi::GuestMemoryPermissions previous_vector_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              teb.GetStaticTlsVectorAddress(), aml_asi::kGuestMemoryPageSize,
+              aml_asi::kGuestMemoryWrite, &previous_vector_permissions) ==
+          aml_asi::GuestMemoryError::None);
+    block = 0xffffffffU;
+    CHECK(!teb.GetStaticTlsBlock(0U, &block));
+    CHECK(block == 0U);
+    aml_asi::GuestMemoryPermissions ignored_vector_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              teb.GetStaticTlsVectorAddress(), aml_asi::kGuestMemoryPageSize,
+              previous_vector_permissions, &ignored_vector_permissions) ==
+          aml_asi::GuestMemoryError::None);
+
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32TebMirrorsInlineAndExpansionTlsSlots() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context(0U, 301U);
@@ -3726,6 +3813,7 @@ int main() {
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
         !TestWin32StaticTlsManagerUnmapsProtectedTlsBlocks() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
+        !TestWin32TebTlsGettersResetOutputsOnFailure() ||
         !TestWin32TebMirrorsInlineAndExpansionTlsSlots() ||
         !TestWin32TebClearTlsValuesValidatesExpansionBeforeMutation() ||
         !TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() ||
@@ -3736,6 +3824,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (37 cases).\n";
+    std::cout << "All Win32 API tests passed (38 cases).\n";
     return 0;
 }
