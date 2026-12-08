@@ -1299,6 +1299,20 @@ Win32ModuleContext::Win32ModuleContext(
     : thunk_table_(thunk_table),
       thread_context_(thread_context) {}
 
+Win32ModuleContext::~Win32ModuleContext() {
+    if (process_peb_ != nullptr) {
+        process_peb_->UnregisterModuleContext(this);
+        process_peb_ = nullptr;
+    }
+}
+
+void Win32ModuleContext::OnProcessPebDestroyed(
+    Win32PebContext* peb) noexcept {
+    if (peb == nullptr || process_peb_ != peb) return;
+    process_peb_ = nullptr;
+    process_peb_binding_lost_ = true;
+}
+
 bool Win32ModuleContext::IsBoundTo(
     const GuestApiThunkTable* thunk_table,
     const Win32ThreadContext* thread_context) const noexcept {
@@ -1308,14 +1322,29 @@ bool Win32ModuleContext::IsBoundTo(
 
 bool Win32ModuleContext::BindProcessPeb(
     Win32PebContext* process_peb) noexcept {
-    if (process_peb == nullptr || !process_peb->IsInitialized() ||
-        (!modules_.empty() && process_peb_ != process_peb)) {
-        if (thread_context_ != nullptr) {
-            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
-        }
+    if (process_peb_binding_lost_ || process_peb == nullptr ||
+        !process_peb->IsInitialized()) {
+        if (thread_context_ != nullptr) thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return false;
+    }
+    if (process_peb_ == process_peb) return true;
+    if (process_peb_ != nullptr || !modules_.empty()) {
+        if (thread_context_ != nullptr) thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        return false;
+    }
+    if (process_peb->RegisterModuleContext(this) != Win32PebStatus::Success) {
+        if (thread_context_ != nullptr) thread_context_->SetLastError(kWin32ErrorInvalidParameter);
         return false;
     }
     process_peb_ = process_peb;
+    return true;
+}
+
+bool Win32ModuleContext::UnbindProcessPeb() noexcept {
+    if (process_peb_ == nullptr) return !process_peb_binding_lost_;
+    if (!modules_.empty()) return false;
+    process_peb_->UnregisterModuleContext(this);
+    process_peb_ = nullptr;
     return true;
 }
 
@@ -1334,6 +1363,7 @@ bool Win32ModuleContext::SetMappedModuleInitialized(
         return false;
     }
 
+    if (process_peb_binding_lost_) return false;
     // Without a process PEB, retain the host-only compatibility behavior.
     if (process_peb_ == nullptr) return true;
     if (!process_peb_->IsInitialized()) {
@@ -1360,6 +1390,9 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     if (thread_context_ == nullptr || guest_memory == nullptr ||
         !IsValidModuleName(module_name)) {
         return Win32ModuleRegistrationStatus::InvalidArgument;
+    }
+    if (process_peb_binding_lost_) {
+        return Win32ModuleRegistrationStatus::LoaderRegistryFailed;
     }
     if (process_peb_ != nullptr &&
         (!process_peb_->IsInitialized() ||
