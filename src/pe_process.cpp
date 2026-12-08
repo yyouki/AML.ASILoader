@@ -298,7 +298,11 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
         result.registration_status = module_context_->RegisterMappedModule(
             root_.name.c_str(), *root_image, memory_);
         if (result.registration_status != Win32ModuleRegistrationStatus::Success) {
-            result.status = Pe32DllLoadSessionStatus::RootRegistrationFailed;
+            result.status =
+                result.registration_status ==
+                        Win32ModuleRegistrationStatus::ProcessPebBindingLost
+                    ? Pe32DllLoadSessionStatus::ProcessPebBindingLost
+                    : Pe32DllLoadSessionStatus::RootRegistrationFailed;
             CleanupResources(&result);
             return result;
         }
@@ -308,7 +312,13 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
         result.plan_status = module_context_->BuildDependencyLoadOrder(
             *root_image, catalog.data(), catalog.size(), &load_order);
         if (result.plan_status != Win32DependencyPlanStatus::Success) {
-            result.status = Pe32DllLoadSessionStatus::DependencyPlanningFailed;
+            if (result.plan_status ==
+                Win32DependencyPlanStatus::ProcessPebBindingLost) {
+                result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
+                module_context_->SetLastError(kWin32ErrorInvalidAddress);
+            } else {
+                result.status = Pe32DllLoadSessionStatus::DependencyPlanningFailed;
+            }
             CleanupResources(&result);
             return result;
         }
@@ -359,7 +369,10 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
             if (result.registration_status != Win32ModuleRegistrationStatus::Success) {
                 result.failed_candidate_index = candidate_index;
                 result.status =
-                    Pe32DllLoadSessionStatus::DependencyRegistrationFailed;
+                    result.registration_status ==
+                            Win32ModuleRegistrationStatus::ProcessPebBindingLost
+                        ? Pe32DllLoadSessionStatus::ProcessPebBindingLost
+                        : Pe32DllLoadSessionStatus::DependencyRegistrationFailed;
                 CleanupResources(&result);
                 result.loaded_dependency_count = GetLoadedDependencyCount();
                 return result;
@@ -414,7 +427,11 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
                 import_images_.data(), import_images_.size(), memory_);
         if (result.import_binding_result.status !=
             Win32MappedImportBindingStatus::Success) {
-            result.status = Pe32DllLoadSessionStatus::ImportBindingFailed;
+            result.status =
+                result.import_binding_result.status ==
+                        Win32MappedImportBindingStatus::ProcessPebBindingLost
+                    ? Pe32DllLoadSessionStatus::ProcessPebBindingLost
+                    : Pe32DllLoadSessionStatus::ImportBindingFailed;
             const std::size_t failed_image_index =
                 result.import_binding_result.failed_image_index;
             if (failed_image_index > 0U &&
