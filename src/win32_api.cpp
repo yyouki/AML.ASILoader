@@ -2549,8 +2549,16 @@ bool Win32VirtualMemoryContext::Protect(
     std::uint32_t size,
     std::uint32_t protection,
     std::uint32_t* out_old_protection) noexcept {
+    if (out_old_protection == nullptr) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
+        return false;
+    }
+    // A failed protection change must not expose a stale previous value.
+    *out_old_protection = 0U;
     if (memory_ == nullptr || thread_context_ == nullptr ||
-        address == 0U || size == 0U || out_old_protection == nullptr) {
+        address == 0U || size == 0U) {
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorInvalidParameter);
         }
@@ -2621,8 +2629,15 @@ bool Win32VirtualMemoryContext::Protect(
 bool Win32VirtualMemoryContext::Query(
     std::uint32_t address,
     Win32MemoryBasicInformation* out_information) noexcept {
-    if (memory_ == nullptr || thread_context_ == nullptr ||
-        address == 0U || out_information == nullptr) {
+    if (out_information == nullptr) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
+        return false;
+    }
+    // A failed query must not preserve stale region metadata.
+    *out_information = Win32MemoryBasicInformation{};
+    if (memory_ == nullptr || thread_context_ == nullptr || address == 0U) {
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorInvalidParameter);
         }
