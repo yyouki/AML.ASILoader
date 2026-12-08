@@ -1,3 +1,4 @@
+#include "aml_asi/pe_process.h"
 #include "aml_asi/win32_api.h"
 
 #include <algorithm>
@@ -67,6 +68,19 @@ Win32PebContext::Win32PebContext(
       debugger_present_(debugger_present) {}
 
 Win32PebContext::~Win32PebContext() {
+    // Host-side registries may outlive the PEB object; invalidate their
+    // reciprocal bindings before releasing the guest mapping.
+    if (module_context_ != nullptr) {
+        Win32ModuleContext* context = module_context_;
+        module_context_ = nullptr;
+        context->OnProcessPebDestroyed(this);
+    }
+    if (load_session_ != nullptr) {
+        Pe32DllLoadSession* session = load_session_;
+        load_session_ = nullptr;
+        session->OnProcessPebDestroyed(this);
+    }
+
     // A tracked TEB may outlive the PEB object. Invalidate its host binding
     // before the final mapping cleanup so later TEB teardown cannot dereference
     // a stale PEB pointer.
@@ -222,6 +236,12 @@ Win32PebStatus Win32PebContext::Destroy() noexcept {
     if (dynamic_tls_manager_ != nullptr) {
         return Win32PebStatus::TlsManagerStillBound;
     }
+    if (module_context_ != nullptr) {
+        return Win32PebStatus::ModuleContextStillBound;
+    }
+    if (load_session_ != nullptr) {
+        return Win32PebStatus::LoadSessionStillBound;
+    }
 
     initialized_ = false;
     if (mapped_) {
@@ -271,6 +291,38 @@ void Win32PebContext::UnregisterDynamicTlsManager(
     if (manager != nullptr && dynamic_tls_manager_ == manager) {
         dynamic_tls_manager_ = nullptr;
     }
+}
+
+Win32PebStatus Win32PebContext::RegisterModuleContext(
+    Win32ModuleContext* context) noexcept {
+    if (!initialized_ || memory_ == nullptr) return Win32PebStatus::NotInitialized;
+    if (context == nullptr) return Win32PebStatus::InvalidArgument;
+    if (module_context_ != nullptr && module_context_ != context) {
+        return Win32PebStatus::ModuleContextAlreadyBound;
+    }
+    module_context_ = context;
+    return Win32PebStatus::Success;
+}
+
+void Win32PebContext::UnregisterModuleContext(
+    Win32ModuleContext* context) noexcept {
+    if (context != nullptr && module_context_ == context) module_context_ = nullptr;
+}
+
+Win32PebStatus Win32PebContext::RegisterLoadSession(
+    Pe32DllLoadSession* session) noexcept {
+    if (!initialized_ || memory_ == nullptr) return Win32PebStatus::NotInitialized;
+    if (session == nullptr) return Win32PebStatus::InvalidArgument;
+    if (load_session_ != nullptr && load_session_ != session) {
+        return Win32PebStatus::LoadSessionAlreadyBound;
+    }
+    load_session_ = session;
+    return Win32PebStatus::Success;
+}
+
+void Win32PebContext::UnregisterLoadSession(
+    Pe32DllLoadSession* session) noexcept {
+    if (session != nullptr && load_session_ == session) load_session_ = nullptr;
 }
 
 Win32PebStatus Win32PebContext::RegisterTebReference(
