@@ -76,6 +76,7 @@ Win32PebContext::~Win32PebContext() {
             GuestMemoryError::None) {
         mapped_ = false;
         loader_modules_ = {};
+        teb_references_ = {};
     }
 }
 
@@ -96,6 +97,7 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
     }
     mapped_ = true;
     loader_modules_ = {};
+    teb_references_ = {};
 
     // PEB fields point to bounded RTL_BITMAP descriptors in the owned metadata page.
     constexpr std::uint32_t kBitmapDescriptorSize = 8U;
@@ -193,10 +195,13 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
 Win32PebStatus Win32PebContext::Destroy() noexcept {
     if (!mapped_ && !initialized_) return Win32PebStatus::NotInitialized;
 
-    // Keep the PEB and its loader lists alive until every registered module
-    // has completed detach and has been removed from the host-owned registry.
+    // Keep loader metadata alive until every module has been unregistered.
     for (const LoaderModuleRecord& module : loader_modules_) {
         if (module.used) return Win32PebStatus::ModulesStillRegistered;
+    }
+    // A live TEB still contains TEB.ProcessEnvironmentBlock after DLL unload.
+    for (const Win32TebContext* teb : teb_references_) {
+        if (teb != nullptr) return Win32PebStatus::TebsStillRegistered;
     }
 
     initialized_ = false;
@@ -209,6 +214,7 @@ Win32PebStatus Win32PebContext::Destroy() noexcept {
         }
         mapped_ = false;
         loader_modules_ = {};
+        teb_references_ = {};
     }
     return Win32PebStatus::Success;
 }
@@ -225,6 +231,53 @@ bool Win32PebContext::IsBackedBy(
 bool Win32PebContext::OwnsTeb(const Win32TebContext* teb) const noexcept {
     return initialized_ && teb != nullptr && teb->IsBackedBy(memory_) &&
            teb->ReferencesPeb(peb_address_);
+}
+
+Win32PebStatus Win32PebContext::RegisterTebReference(
+    const Win32TebContext* teb) noexcept {
+    if (!initialized_ || memory_ == nullptr) {
+        return Win32PebStatus::NotInitialized;
+    }
+    if (teb == nullptr || !teb->IsBackedBy(memory_) ||
+        !teb->ReferencesPeb(peb_address_)) {
+        return Win32PebStatus::InvalidArgument;
+    }
+
+    std::size_t free_slot = teb_references_.size();
+    for (std::size_t index = 0U; index < teb_references_.size(); ++index) {
+        if (teb_references_[index] == teb) return Win32PebStatus::Success;
+        if (teb_references_[index] == nullptr &&
+            free_slot == teb_references_.size()) {
+            free_slot = index;
+        }
+    }
+    if (free_slot == teb_references_.size()) {
+        return Win32PebStatus::TebCapacityExceeded;
+    }
+    teb_references_[free_slot] = teb;
+    return Win32PebStatus::Success;
+}
+
+Win32PebStatus Win32PebContext::UnregisterTebReference(
+    const Win32TebContext* teb) noexcept {
+    if (teb == nullptr) return Win32PebStatus::InvalidArgument;
+
+    // Idempotence permits cleanup after an earlier final teardown attempt.
+    for (const Win32TebContext*& registered : teb_references_) {
+        if (registered == teb) {
+            registered = nullptr;
+            return Win32PebStatus::Success;
+        }
+    }
+    return Win32PebStatus::Success;
+}
+
+std::size_t Win32PebContext::GetRegisteredTebCount() const noexcept {
+    std::size_t count = 0U;
+    for (const Win32TebContext* teb : teb_references_) {
+        if (teb != nullptr) ++count;
+    }
+    return count;
 }
 
 std::uint32_t Win32PebContext::GetPebAddress() const noexcept {
@@ -1134,7 +1187,7 @@ Win32TebContext::Win32TebContext(
 Win32TebContext::~Win32TebContext() {
     // The guest memory and thread context must outlive this owner.
     if (teb_mapped_ || tls_vector_mapped_ ||
-        tls_expansion_slots_mapped_ || initialized_) {
+        tls_expansion_slots_mapped_ || initialized_ || peb_context_ != nullptr) {
         (void)Destroy();
     }
 }
@@ -1255,7 +1308,7 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
 
 Win32TebStatus Win32TebContext::Destroy() noexcept {
     if (!initialized_ && !teb_mapped_ && !tls_vector_mapped_ &&
-        !tls_expansion_slots_mapped_) {
+        !tls_expansion_slots_mapped_ && peb_context_ == nullptr) {
         return Win32TebStatus::NotInitialized;
     }
     if (initialized_) {
@@ -1279,6 +1332,12 @@ Win32TebStatus Win32TebContext::Destroy() noexcept {
             return Win32TebStatus::CleanupFailed;
         }
         teb_mapped_ = false;
+    }
+
+    // Once the guest TEB mapping is gone, it no longer holds a live PEB pointer.
+    if (peb_context_ != nullptr) {
+        (void)peb_context_->UnregisterTebReference(this);
+        peb_context_ = nullptr;
     }
 
     if (tls_expansion_slots_mapped_) {
@@ -1310,6 +1369,21 @@ bool Win32TebContext::IsInitialized() const noexcept {
 bool Win32TebContext::IsBackedBy(
     const X86GuestMemory* memory) const noexcept {
     return initialized_ && memory != nullptr && memory_ == memory;
+}
+
+bool Win32TebContext::BindProcessPebContext(
+    Win32PebContext* peb) noexcept {
+    if (!initialized_ || peb == nullptr ||
+        peb->GetPebAddress() != peb_address_ || !peb->OwnsTeb(this)) {
+        return false;
+    }
+    if (peb_context_ != nullptr) return peb_context_ == peb;
+
+    if (peb->RegisterTebReference(this) != Win32PebStatus::Success) {
+        return false;
+    }
+    peb_context_ = peb;
+    return true;
 }
 
 std::uint32_t Win32TebContext::GetTebAddress() const noexcept {
