@@ -186,8 +186,10 @@ Win32PebStatus Win32PebContext::Destroy() noexcept {
     if (!mapped_ && !initialized_) return Win32PebStatus::NotInitialized;
     initialized_ = false;
     if (mapped_) {
+        // ProtectRange may split the owned PEB mapping into adjacent regions.
         if (memory_ == nullptr ||
-            memory_->UnmapRegion(peb_address_) != GuestMemoryError::None) {
+            memory_->UnmapRange(peb_address_, kWin32Peb32MappingSize) !=
+                GuestMemoryError::None) {
             return Win32PebStatus::UnmapFailed;
         }
         mapped_ = false;
@@ -219,6 +221,114 @@ std::uint32_t Win32PebContext::GetLoaderDataAddress() const noexcept {
 }
 
 
+Win32PebLoaderStatus Win32PebContext::ValidateLoaderLists() const noexcept {
+    if (!initialized_ || memory_ == nullptr) {
+        return Win32PebLoaderStatus::NotInitialized;
+    }
+
+    const auto read_u32 = [&](std::uint32_t address,
+                              std::uint32_t* out_value) noexcept {
+        std::uint8_t bytes[sizeof(std::uint32_t)]{};
+        if (out_value == nullptr ||
+            memory_->ReadBytes(address, bytes, sizeof(bytes)) !=
+                GuestMemoryError::None) {
+            return false;
+        }
+        *out_value = LoadU32(bytes);
+        return true;
+    };
+
+    struct LoaderListSpec {
+        std::uint32_t list_offset;
+        std::uint32_t link_offset;
+        bool include_uninitialized;
+    };
+    constexpr LoaderListSpec lists[] = {
+        {kWin32PebLdrData32InLoadOrderListOffset,
+         kWin32LdrDataTableEntry32InLoadOrderLinksOffset, true},
+        {kWin32PebLdrData32InMemoryOrderListOffset,
+         kWin32LdrDataTableEntry32InMemoryOrderLinksOffset, true},
+        {kWin32PebLdrData32InInitializationOrderListOffset,
+         kWin32LdrDataTableEntry32InInitializationOrderLinksOffset, false},
+    };
+
+    for (const LoaderListSpec& list : lists) {
+        const std::uint32_t head = GetLoaderDataAddress() + list.list_offset;
+        std::uint32_t first = 0U;
+        std::uint32_t last = 0U;
+        if (!read_u32(head, &first) ||
+            !read_u32(head + sizeof(std::uint32_t), &last)) {
+            return Win32PebLoaderStatus::AccessFailed;
+        }
+
+        const auto is_owned_link = [&](std::uint32_t address) noexcept {
+            for (const LoaderModuleRecord& record : loader_modules_) {
+                if (record.used &&
+                    record.entry_address + list.link_offset == address) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::array<bool, kWin32Peb32LoaderEntryCapacity> visited{};
+        std::uint32_t current = first;
+        std::uint32_t previous = head;
+        std::size_t visited_count = 0U;
+
+        while (current != head) {
+            if (visited_count >= loader_modules_.size()) {
+                return Win32PebLoaderStatus::AccessFailed;
+            }
+
+            std::size_t slot_index = loader_modules_.size();
+            for (std::size_t index = 0U; index < loader_modules_.size(); ++index) {
+                const LoaderModuleRecord& record = loader_modules_[index];
+                if (record.used &&
+                    record.entry_address + list.link_offset == current) {
+                    slot_index = index;
+                    break;
+                }
+            }
+            if (slot_index == loader_modules_.size() || visited[slot_index]) {
+                return Win32PebLoaderStatus::AccessFailed;
+            }
+
+            std::uint32_t forward = 0U;
+            std::uint32_t backward = 0U;
+            std::uint32_t forward_back = 0U;
+            if (!read_u32(current, &forward) ||
+                !read_u32(current + sizeof(std::uint32_t), &backward) ||
+                backward != previous ||
+                (forward != head && !is_owned_link(forward)) ||
+                !read_u32(forward + sizeof(std::uint32_t), &forward_back) ||
+                forward_back != current) {
+                return Win32PebLoaderStatus::AccessFailed;
+            }
+
+            visited[slot_index] = true;
+            ++visited_count;
+            previous = current;
+            current = forward;
+        }
+
+        if (previous != last) {
+            return Win32PebLoaderStatus::AccessFailed;
+        }
+
+        for (std::size_t index = 0U; index < loader_modules_.size(); ++index) {
+            const LoaderModuleRecord& record = loader_modules_[index];
+            const bool expected = record.used &&
+                (list.include_uninitialized || record.initialized);
+            if (visited[index] != expected) {
+                return Win32PebLoaderStatus::AccessFailed;
+            }
+        }
+    }
+
+    return Win32PebLoaderStatus::Success;
+}
+
 Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
     const char* module_name,
     std::uint32_t image_base,
@@ -229,6 +339,9 @@ Win32PebLoaderStatus Win32PebContext::RegisterLoaderModule(
         image_base == 0U || image_size == 0U) {
         return initialized_ ? Win32PebLoaderStatus::InvalidArgument
                             : Win32PebLoaderStatus::NotInitialized;
+    }
+    if (ValidateLoaderLists() != Win32PebLoaderStatus::Success) {
+        return Win32PebLoaderStatus::AccessFailed;
     }
 
     std::size_t name_length = 0U;
@@ -445,6 +558,9 @@ Win32PebLoaderStatus Win32PebContext::UnregisterLoaderModule(
         return initialized_ ? Win32PebLoaderStatus::InvalidArgument
                             : Win32PebLoaderStatus::NotInitialized;
     }
+    if (ValidateLoaderLists() != Win32PebLoaderStatus::Success) {
+        return Win32PebLoaderStatus::AccessFailed;
+    }
 
     std::size_t slot_index = loader_modules_.size();
     for (std::size_t index = 0U; index < loader_modules_.size(); ++index) {
@@ -531,6 +647,12 @@ Win32PebLoaderStatus Win32PebContext::UnregisterLoaderModule(
         return Win32PebLoaderStatus::AccessFailed;
     }
 
+    std::array<std::uint8_t, kWin32Peb32LoaderEntrySlotSize> entry_snapshot{};
+    if (memory_->ReadBytes(slot.entry_address, entry_snapshot.data(),
+                           entry_snapshot.size()) != GuestMemoryError::None) {
+        return Win32PebLoaderStatus::AccessFailed;
+    }
+
     const auto unlink = [&](const LinkState& state) noexcept {
         if (!write_u32(state.backward, state.forward)) return false;
         if (!write_u32(state.forward + sizeof(std::uint32_t),
@@ -540,34 +662,43 @@ Win32PebLoaderStatus Win32PebContext::UnregisterLoaderModule(
         }
         return true;
     };
+    const auto restore_link = [&](const LinkState& state) noexcept {
+        std::uint8_t links[2U * sizeof(std::uint32_t)]{};
+        StoreU32(state.forward, links);
+        StoreU32(state.backward, links + sizeof(std::uint32_t));
+        if (memory_->WriteBytes(state.node, links, sizeof(links)) !=
+            GuestMemoryError::None) {
+            return false;
+        }
+        if (!write_u32(state.backward, state.node)) return false;
+        return write_u32(state.forward + sizeof(std::uint32_t),
+                         state.node);
+    };
+
+    // Clear the entry first: a denied guest write must not leave list links half-mutated.
+    std::array<std::uint8_t, kWin32Peb32LoaderEntrySlotSize> empty{};
+    if (memory_->WriteBytes(slot.entry_address, empty.data(), empty.size()) !=
+        GuestMemoryError::None) {
+        return Win32PebLoaderStatus::AccessFailed;
+    }
+
     if (!unlink(load_state)) {
+        (void)memory_->WriteBytes(slot.entry_address, entry_snapshot.data(),
+                                  entry_snapshot.size());
+        (void)restore_link(load_state);
         return Win32PebLoaderStatus::AccessFailed;
     }
     if (!unlink(memory_state)) {
-        // Restore the first list position so a failed second unlink is retryable.
-        const auto restore_link = [&](const LinkState& state) noexcept {
-            std::uint8_t links[2U * sizeof(std::uint32_t)]{};
-            StoreU32(state.forward, links);
-            StoreU32(state.backward, links + sizeof(std::uint32_t));
-            if (memory_->WriteBytes(state.node, links, sizeof(links)) !=
-                GuestMemoryError::None) {
-                return false;
-            }
-            if (!write_u32(state.backward, state.node)) return false;
-            return write_u32(state.forward + sizeof(std::uint32_t),
-                             state.node);
-        };
+        // Restore metadata and both links because a failed guest write may have partially updated one.
+        (void)memory_->WriteBytes(slot.entry_address, entry_snapshot.data(),
+                                  entry_snapshot.size());
+        (void)restore_link(memory_state);
         (void)restore_link(load_state);
         return Win32PebLoaderStatus::AccessFailed;
     }
 
-    std::array<std::uint8_t, kWin32Peb32LoaderEntrySlotSize> empty{};
-    const bool cleared = memory_->WriteBytes(
-        slot.entry_address, empty.data(), empty.size()) ==
-        GuestMemoryError::None;
     loader_modules_[slot_index] = LoaderModuleRecord{};
-    return cleared ? Win32PebLoaderStatus::Success
-                   : Win32PebLoaderStatus::AccessFailed;
+    return Win32PebLoaderStatus::Success;
 }
 
 
@@ -576,6 +707,9 @@ Win32PebLoaderStatus Win32PebContext::SetLoaderModuleInitialized(
     if (!initialized_ || memory_ == nullptr || image_base == 0U) {
         return initialized_ ? Win32PebLoaderStatus::InvalidArgument
                             : Win32PebLoaderStatus::NotInitialized;
+    }
+    if (ValidateLoaderLists() != Win32PebLoaderStatus::Success) {
+        return Win32PebLoaderStatus::AccessFailed;
     }
 
     std::size_t slot_index = loader_modules_.size();

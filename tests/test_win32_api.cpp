@@ -686,6 +686,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
     constexpr std::uint32_t kProcessPebAddress = 0x50000000U;
     aml_asi::Win32PebContext process_peb(&memory, kProcessPebAddress);
     CHECK(process_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
     CHECK(module_context.BindProcessPeb(&process_peb));
 
     const auto registration = aml_asi::RegisterWin32Kernel32BaseApis(
@@ -860,6 +862,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::Win32ModuleRegistrationStatus::InvalidImage);
     CHECK(module_context.RegisterMappedModule("sample.dll", mapped_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
 
     const auto read_peb_u32 = [&](std::uint32_t address,
                                   std::uint32_t* out_value) {
@@ -993,6 +997,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::GuestMemoryError::None);
     CHECK(module_context.RegisterMappedModule("otherdll.dll", other_module, &memory) ==
           aml_asi::Win32ModuleRegistrationStatus::Success);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
     std::uint32_t second_load_link = 0U;
     std::uint32_t second_memory_link = 0U;
     CHECK(read_peb_u32(load_head + 4U, &second_load_link));
@@ -1210,13 +1216,70 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(mapped_module.guest_base) ==
           aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // A broken head backlink must block even idempotent state changes and unload.
+    std::uint8_t corrupted_tail[sizeof(std::uint32_t)]{};
+    StoreU32(0xdeadbeefU, corrupted_tail);
+    CHECK(memory.WriteBytes(load_head + sizeof(std::uint32_t),
+                            corrupted_tail, sizeof(corrupted_tail)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    CHECK(process_peb.SetLoaderModuleInitialized(
+              other_module.guest_base, false) ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    CHECK(!module_context.UnregisterMappedModule(other_module.guest_base));
+    CHECK(module_context.GetMappedModuleCount() == 1U);
+    std::uint8_t valid_tail[sizeof(std::uint32_t)]{};
+    StoreU32(second_load_link, valid_tail);
+    CHECK(memory.WriteBytes(load_head + sizeof(std::uint32_t),
+                            valid_tail, sizeof(valid_tail)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // A read-only loader-entry page must reject unload without changing list links.
+    const std::uint32_t other_entry_page =
+        other_entry & ~(aml_asi::kGuestMemoryPageSize - 1U);
+    aml_asi::GuestMemoryPermissions previous_entry_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              other_entry_page, aml_asi::kGuestMemoryPageSize,
+              aml_asi::kGuestMemoryRead, &previous_entry_permissions) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(!module_context.UnregisterMappedModule(other_module.guest_base));
+    CHECK(module_context.GetMappedModuleCount() == 1U);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    aml_asi::GuestMemoryPermissions ignored_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              other_entry_page, aml_asi::kGuestMemoryPageSize,
+              previous_entry_permissions, &ignored_permissions) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
     CHECK(module_context.UnregisterMappedModule(other_module.guest_base));
     CHECK(module_context.GetMappedModuleCount() == 0U);
     CHECK(read_peb_u32(load_head, &entry_value) && entry_value == load_head);
     CHECK(read_peb_u32(load_head + 4U, &entry_value) && entry_value == load_head);
     CHECK(read_peb_u32(memory_head, &entry_value) && entry_value == memory_head);
     CHECK(read_peb_u32(memory_head + 4U, &entry_value) && entry_value == memory_head);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
     CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    const std::uint64_t peb_mapping_end =
+        static_cast<std::uint64_t>(kProcessPebAddress) +
+        aml_asi::kWin32Peb32MappingSize;
+    for (std::size_t index = 0U; index < memory.GetRegionCount(); ++index) {
+        aml_asi::GuestMemoryRegionInfo region{};
+        CHECK(memory.GetRegionInfo(index, &region));
+        const std::uint64_t region_begin = region.base;
+        const std::uint64_t region_end = region_begin + region.size;
+        CHECK(region_end <= kProcessPebAddress ||
+              region_begin >= peb_mapping_end);
+    }
     CHECK(memory.UnmapRegion(other_module.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==

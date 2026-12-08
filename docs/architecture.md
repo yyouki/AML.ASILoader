@@ -49,6 +49,12 @@ The Win32 module context can preflight a root PE32/I386 DLL against a bounded ca
 
 Once all dependencies are mapped and registered, `BindMappedImageSetImports` accepts the root image followed by the mutable dependency image pointers. It resolves the entire set against registered PE modules and the generated kernel32 thunks, validates that each IAT slot is aligned, mapped, readable, and writable, and snapshots its prior guest bytes. No IAT is written until every import resolves and every slot passes preflight. Guest IAT writes are committed as a batch; if a write unexpectedly fails, completed writes are restored in reverse order. Host-side `PeMappedImage::bytes` buffers are updated only after all guest writes succeed. This operation does not run code; DLL entry points remain a separate stage.
 
+## PEB loader-list integrity
+
+The bounded PEB profile exposes `Win32PebContext::ValidateLoaderLists` to verify the load-order, memory-order, and initialization-order circular lists against the host-owned 256-entry module registry. Validation is bounded by that capacity, checks forward/backward reciprocity and list membership, rejects unknown or repeated nodes, and requires initialization-order membership to match each module's host-tracked initialized state. Module registration, initialization-state changes, and unregistration validate all lists before mutation.
+
+Unregistration snapshots the loader entry and clears its guest metadata before unlinking neighboring list pointers. A guest-memory write denial therefore leaves the existing list topology and host registry intact. Failed later unlink steps restore the entry snapshot and saved list positions before returning an access error. PEB destruction uses range unmapping so permission changes that split the owned mapping do not leave fragments behind.
+
 ## Compatibility roadmap
 
 | Stage | Scope | Exit condition |
