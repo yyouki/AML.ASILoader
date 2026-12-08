@@ -216,8 +216,8 @@ private:
 
     Win32PebStatus RegisterDynamicTlsManager(Win32DynamicTlsManager* manager) noexcept;
     void UnregisterDynamicTlsManager(Win32DynamicTlsManager* manager) noexcept;
-    Win32PebStatus RegisterTebReference(const Win32TebContext* teb) noexcept;
-    Win32PebStatus UnregisterTebReference(const Win32TebContext* teb) noexcept;
+    Win32PebStatus RegisterTebReference(Win32TebContext* teb) noexcept;
+    Win32PebStatus UnregisterTebReference(Win32TebContext* teb) noexcept;
 
     struct LoaderModuleRecord {
         bool used = false;
@@ -243,7 +243,7 @@ private:
     bool mapped_ = false;
     bool initialized_ = false;
     std::array<LoaderModuleRecord, kWin32Peb32LoaderEntryCapacity> loader_modules_{};
-    std::array<const Win32TebContext*, kWin32Peb32TebReferenceCapacity> teb_references_{};
+    std::array<Win32TebContext*, kWin32Peb32TebReferenceCapacity> teb_references_{};
     Win32DynamicTlsManager* dynamic_tls_manager_ = nullptr;
 };
 
@@ -369,6 +369,9 @@ public:
     bool PrepareDynamicTlsSlot(std::size_t index) noexcept;
 
 private:
+    friend class Win32PebContext;
+    void OnProcessPebDestroyed(Win32PebContext* peb) noexcept;
+
     X86GuestMemory* memory_;
     Win32ThreadContext* thread_context_;
     std::uint32_t process_id_;
@@ -378,6 +381,7 @@ private:
     std::uint32_t stack_limit_;
     std::uint32_t peb_address_;
     Win32PebContext* peb_context_ = nullptr;
+    bool peb_binding_lost_ = false;
     std::uint16_t fs_selector_;
     std::uint32_t tls_expansion_slots_address_ = 0U;
     bool teb_mapped_ = false;

@@ -219,6 +219,62 @@ bool TestPebDestroyRejectsReferencedTeb() {
     return true;
 }
 
+bool TestPebDestructorInvalidatesReferencedTeb() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4f000000U;
+    aml_asi::Win32ThreadContext thread_context(0U, 42U);
+    // Declare the TEB before the inner PEB so the PEB is destroyed first.
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 42U, 0x50000000U, 0x50001000U,
+        0x61000000U, 0x60ff0000U, kPebAddress);
+    {
+        aml_asi::Win32PebContext peb(&memory, kPebAddress);
+        CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+        CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+        CHECK(peb.OwnsTeb(&teb));
+        CHECK(teb.BindProcessPebContext(&peb));
+        CHECK(peb.GetRegisteredTebCount() == 1U);
+        CHECK(peb.Destroy() == aml_asi::Win32PebStatus::TebsStillRegistered);
+    }
+
+    // PEB destruction invalidates the cached pointer and clears the guest field.
+    CHECK(teb.IsInitialized());
+    CHECK(!teb.ReferencesPeb(kPebAddress));
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestTebDestructorDropsPebReferenceAfterCleanupFailure() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4f100000U;
+    constexpr std::uint32_t kTebAddress = 0x50002000U;
+    constexpr std::uint32_t kTlsVectorAddress = 0x50003000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    aml_asi::Win32ThreadContext thread_context(0U, 43U);
+    {
+        aml_asi::Win32TebContext teb(
+            &memory, &thread_context, 43U, kTebAddress, kTlsVectorAddress,
+            0x61000000U, 0x60ff0000U, kPebAddress);
+        CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+        CHECK(teb.BindProcessPebContext(&peb));
+        CHECK(peb.GetRegisteredTebCount() == 1U);
+
+        // Simulate a guest-memory teardown failure before the TEB owner dies.
+        CHECK(memory.UnmapRegion(kTebAddress) ==
+              aml_asi::GuestMemoryError::None);
+    }
+
+    // The failed TEB destructor must still remove its host callback reference.
+    CHECK(peb.GetRegisteredTebCount() == 0U);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.UnmapRegion(kTlsVectorAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestPebDestructorReleasesOwnedMapping() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kPebAddress = 0x4e000000U;
@@ -3219,6 +3275,8 @@ int main() {
         !TestPebDestructorInvalidatesBoundDynamicTlsManager() ||
         !TestDynamicTlsManagerUnbindRequiresEmptyResources() ||
         !TestPebDestroyRejectsReferencedTeb() ||
+        !TestPebDestructorInvalidatesReferencedTeb() ||
+        !TestTebDestructorDropsPebReferenceAfterCleanupFailure() ||
         !TestPebDestructorReleasesOwnedMapping() ||
         !TestPebDestroyRejectsRegisteredModules() ||
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
@@ -3246,6 +3304,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (29 cases).\n";
+    std::cout << "All Win32 API tests passed (31 cases).\n";
     return 0;
 }
