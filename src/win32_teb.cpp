@@ -184,6 +184,13 @@ Win32PebStatus Win32PebContext::Initialize() noexcept {
 
 Win32PebStatus Win32PebContext::Destroy() noexcept {
     if (!mapped_ && !initialized_) return Win32PebStatus::NotInitialized;
+
+    // Keep the PEB and its loader lists alive until every registered module
+    // has completed detach and has been removed from the host-owned registry.
+    for (const LoaderModuleRecord& module : loader_modules_) {
+        if (module.used) return Win32PebStatus::ModulesStillRegistered;
+    }
+
     initialized_ = false;
     if (mapped_) {
         // ProtectRange may split the owned PEB mapping into adjacent regions.
