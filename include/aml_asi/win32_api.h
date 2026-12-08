@@ -181,9 +181,7 @@ public:
     bool IsInitialized() const noexcept;
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
     bool OwnsTeb(const Win32TebContext* teb) const noexcept;
-    // Tracks initialized TEBs whose guest PEB pointer targets this context.
-    Win32PebStatus RegisterTebReference(const Win32TebContext* teb) noexcept;
-    Win32PebStatus UnregisterTebReference(const Win32TebContext* teb) noexcept;
+    // Number of live TEB contexts currently holding this PEB reference.
     std::size_t GetRegisteredTebCount() const noexcept;
     std::uint32_t GetPebAddress() const noexcept;
     std::uint32_t GetLoaderDataAddress() const noexcept;
@@ -211,6 +209,11 @@ public:
                                          bool* out_allocated) const noexcept;
 
 private:
+    friend class Win32TebContext;
+
+    Win32PebStatus RegisterTebReference(const Win32TebContext* teb) noexcept;
+    Win32PebStatus UnregisterTebReference(const Win32TebContext* teb) noexcept;
+
     struct LoaderModuleRecord {
         bool used = false;
         std::uint32_t image_base = 0U;
