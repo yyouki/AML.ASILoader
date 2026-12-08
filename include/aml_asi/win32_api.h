@@ -614,6 +614,8 @@ enum class Win32DependencyLoadStatus : std::uint8_t {
     ImageMappingFailed,
     ModuleRegistrationFailed,
     RollbackFailed,
+    // Appended to preserve existing result values.
+    ProcessPebBindingLost,
 };
 
 // Describes a dependency map/register transaction. On failure,
