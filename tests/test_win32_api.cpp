@@ -1168,6 +1168,21 @@ bool TestModuleLookupsFailAfterPebInvalidation() {
               aml_asi::Win32DependencyPlanStatus::ProcessPebBindingLost)) ==
           "process PEB binding was invalidated");
 
+    // Dependency loading preserves the planner's PEB-loss status and does not map candidates.
+    modules.SetLastError(0x23456789U);
+    const auto dependency_load = modules.MapAndRegisterDependencies(
+        image, nullptr, 0U, &memory);
+    CHECK(dependency_load.status ==
+          aml_asi::Win32DependencyLoadStatus::ProcessPebBindingLost);
+    CHECK(dependency_load.plan_status ==
+          aml_asi::Win32DependencyPlanStatus::ProcessPebBindingLost);
+    CHECK(dependency_load.loaded_module_count == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+    CHECK(std::string(aml_asi::Win32DependencyLoadStatusName(
+              aml_asi::Win32DependencyLoadStatus::ProcessPebBindingLost)) ==
+          "process PEB binding was invalidated");
+    CHECK(memory.GetRegionCount() == 1U);
+
     // Module registration reports PEB invalidation distinctly and sets last error.
     modules.SetLastError(0x12345678U);
     CHECK(modules.RegisterMappedModule("replacement.dll", image, &memory) ==
