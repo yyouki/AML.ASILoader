@@ -1060,6 +1060,43 @@ bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     return true;
 }
 
+bool TestPebTracksModuleContextLifetime() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4b000000U;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::Win32ModuleContext modules(&thunk_table, &thread_context);
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    CHECK(modules.BindProcessPeb(&peb));
+    CHECK(modules.BindProcessPeb(&peb));
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::ModuleContextStillBound);
+    CHECK(modules.UnbindProcessPeb());
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestPebDestructorInvalidatesModuleContext() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4b100000U;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::GuestApiThunkTable thunk_table;
+    aml_asi::Win32ModuleContext modules(&thunk_table, &thread_context);
+    {
+        aml_asi::Win32PebContext peb(&memory, kPebAddress);
+        CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+        CHECK(modules.BindProcessPeb(&peb));
+    }
+    aml_asi::Win32PebContext replacement(&memory, 0x4b200000U);
+    CHECK(replacement.Initialize() == aml_asi::Win32PebStatus::Success);
+    CHECK(!modules.BindProcessPeb(&replacement));
+    CHECK(!modules.UnbindProcessPeb());
+    CHECK(replacement.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestKernel32ModuleAndProcedureLookup() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::GuestApiDispatcher dispatcher;
@@ -3278,6 +3315,8 @@ int main() {
         !TestPebDestructorInvalidatesReferencedTeb() ||
         !TestTebDestructorDropsPebReferenceAfterCleanupFailure() ||
         !TestPebDestructorReleasesOwnedMapping() ||
+        !TestPebTracksModuleContextLifetime() ||
+        !TestPebDestructorInvalidatesModuleContext() ||
         !TestPebDestroyRejectsRegisteredModules() ||
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
         !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
