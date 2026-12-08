@@ -645,6 +645,8 @@ enum class Win32MappedImportBindingStatus : std::uint8_t {
     GuestMemoryWriteFailed,
     RollbackFailed,
     OutOfMemory,
+    // Appended to preserve existing result values.
+    ProcessPebBindingLost,
 };
 
 // Reports an all-images IAT transaction. On failure, no host image mirror is
