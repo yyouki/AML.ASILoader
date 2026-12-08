@@ -974,6 +974,48 @@ bool TestPebDestructorInvalidatesLoadSession() {
 }
 
 
+bool TestModuleContextPebInvalidationBlocksUnboundSessionDetach() {
+    aml_asi::X86GuestMemory memory;
+    auto peb = std::make_unique<aml_asi::Win32PebContext>(
+        &memory, 0x47400000U);
+    CHECK(peb->Initialize() == aml_asi::Win32PebStatus::Success);
+
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    CHECK(modules.BindProcessPeb(peb.get()));
+
+    // This session does not receive the PEB pointer directly; it relies on the module context.
+    aml_asi::PeMappedImage root = MakeDll(0x00400000U);
+    const auto options = MakeCallOptions();
+    ProcessTestBackend backend(
+        options.stack_base + static_cast<std::uint32_t>(options.stack_size));
+    aml_asi::Pe32DllLoadSession session(&memory, &modules, &backend);
+
+    const auto loaded = session.LoadAndAttach(
+        "root.dll", &root, nullptr, 0U, options);
+    CHECK(loaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+    CHECK(backend.events.size() == 1U);
+    CHECK(modules.GetMappedModuleCount() == 1U);
+
+    peb.reset();  // Invalidates the module context, but not a directly bound session.
+
+    CHECK(session.RegisterInitialThread(nullptr).status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::ProcessPebBindingLost);
+    CHECK(session.AttachThread(nullptr, options).status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::ProcessPebBindingLost);
+    CHECK(session.DetachThread(nullptr, options).status ==
+          aml_asi::Pe32DllThreadLifecycleStatus::ProcessPebBindingLost);
+
+    const auto unload = session.DetachAndUnload(0U, options);
+    CHECK(unload.status == aml_asi::Pe32DllLoadSessionStatus::ProcessPebBindingLost);
+    CHECK(unload.resources_retained);
+    CHECK(session.IsActive());
+    CHECK(modules.GetMappedModuleCount() == 1U);
+    CHECK(memory.IsAddressMapped(root.guest_base, root.info.headers_size));
+    CHECK(backend.events.size() == 1U);  // No DLL_PROCESS_DETACH callback ran.
+    return true;
+}
+
 bool TestPebInvalidationBlocksDllDetachCallbacks() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t peb_address = 0x47200000U;
@@ -1115,6 +1157,7 @@ int main() {
         TestPebTracksLoadSessionLifetime() &&
         TestPebDestructorInvalidatesLoadSession() &&
         TestLoadSessionPropagatesModuleContextPebLoss() &&
+        TestModuleContextPebInvalidationBlocksUnboundSessionDetach() &&
         TestPebInvalidationBlocksDllDetachCallbacks() &&
         TestLoadSessionBindsProcessPebForDynamicTls() &&
         TestLoadSessionRequiresInitialThreadForDynamicTls() &&
@@ -1122,6 +1165,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 DLL load-session tests passed (17 cases).\n";
+    std::cout << "All PE32 DLL load-session tests passed (18 cases).\n";
     return 0;
 }

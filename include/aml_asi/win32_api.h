@@ -759,6 +759,8 @@ public:
                            const X86GuestMemory* guest_memory) noexcept;
 
     void SetLastError(std::uint32_t error) noexcept;
+    // Remains true after the bound process PEB has been destroyed.
+    bool IsProcessPebBindingLost() const noexcept;
 
 private:
     friend class Win32PebContext;

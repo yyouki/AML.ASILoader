@@ -2338,6 +2338,10 @@ void Win32ModuleContext::SetLastError(std::uint32_t error) noexcept {
     }
 }
 
+bool Win32ModuleContext::IsProcessPebBindingLost() const noexcept {
+    return process_peb_binding_lost_;
+}
+
 const char* Win32ModuleRegistrationStatusName(
     Win32ModuleRegistrationStatus status) noexcept {
     switch (status) {
