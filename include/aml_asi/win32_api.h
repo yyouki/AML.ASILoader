@@ -210,8 +210,10 @@ public:
     // Repeated requests for the current state are idempotent.
     Win32PebLoaderStatus SetLoaderModuleInitialized(
         std::uint32_t image_base, bool initialized) noexcept;
+    // On failure, out_index is reset to TLS_OUT_OF_INDEXES (0xffffffff).
     Win32PebTlsStatus AllocateTlsIndex(std::uint32_t* out_index) noexcept;
     Win32PebTlsStatus FreeTlsIndex(std::uint32_t index) noexcept;
+    // On failure, out_allocated is reset to false.
     Win32PebTlsStatus IsTlsIndexAllocated(std::uint32_t index,
                                          bool* out_allocated) const noexcept;
 
