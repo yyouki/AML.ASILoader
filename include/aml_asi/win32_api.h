@@ -178,7 +178,7 @@ public:
     Win32PebContext& operator=(const Win32PebContext&) = delete;
 
     Win32PebStatus Initialize() noexcept;
-    // Refuses teardown while any loader module remains registered.
+    // Refuses teardown while loader modules, TEBs, or the dynamic TLS manager remain bound.
     Win32PebStatus Destroy() noexcept;
     bool IsInitialized() const noexcept;
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
