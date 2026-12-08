@@ -146,6 +146,7 @@ private:
 
 // Each emulated guest thread owns its own Win32 last-error value and thread ID.
 class Win32TebContext;
+class Win32DynamicTlsManager;
 
 // Owns a bounded PE32 PEB mapping, RTL_BITMAP descriptors, and fixed loader
 // entry slots. Bitmap backing words live in the PEB; descriptors and loader
@@ -154,6 +155,7 @@ enum class Win32PebStatus : std::uint8_t {
     Success = 0, InvalidArgument, AlreadyInitialized, NotInitialized,
     MappingFailed, InitializationWriteFailed, UnmapFailed,
     ModulesStillRegistered, TebsStillRegistered, TebCapacityExceeded,
+    TlsManagerStillBound, DynamicTlsManagerAlreadyBound,
 };
 
 enum class Win32PebTlsStatus : std::uint8_t {
@@ -176,7 +178,7 @@ public:
     Win32PebContext& operator=(const Win32PebContext&) = delete;
 
     Win32PebStatus Initialize() noexcept;
-    // Refuses teardown while any loader module remains registered.
+    // Refuses teardown while loader modules, TEBs, or the dynamic TLS manager remain bound.
     Win32PebStatus Destroy() noexcept;
     bool IsInitialized() const noexcept;
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
@@ -210,7 +212,10 @@ public:
 
 private:
     friend class Win32TebContext;
+    friend class Win32DynamicTlsManager;
 
+    Win32PebStatus RegisterDynamicTlsManager(Win32DynamicTlsManager* manager) noexcept;
+    void UnregisterDynamicTlsManager(Win32DynamicTlsManager* manager) noexcept;
     Win32PebStatus RegisterTebReference(const Win32TebContext* teb) noexcept;
     Win32PebStatus UnregisterTebReference(const Win32TebContext* teb) noexcept;
 
@@ -239,6 +244,7 @@ private:
     bool initialized_ = false;
     std::array<LoaderModuleRecord, kWin32Peb32LoaderEntryCapacity> loader_modules_{};
     std::array<const Win32TebContext*, kWin32Peb32TebReferenceCapacity> teb_references_{};
+    Win32DynamicTlsManager* dynamic_tls_manager_ = nullptr;
 };
 
 class Win32ThreadContext final {
@@ -477,11 +483,14 @@ private:
 constexpr std::size_t kWin32DynamicTlsSlotCount =
     kWin32Teb32DynamicTlsCapacity;
 constexpr std::size_t kWin32MaximumDynamicTlsThreads = 64U;
+static_assert(kWin32Peb32TebReferenceCapacity == kWin32MaximumDynamicTlsThreads,
+              "PEB TEB-reference capacity must cover every dynamic TLS thread");
 
 enum class Win32DynamicTlsStatus : std::uint8_t {
     Success = 0, InvalidArgument, DuplicateThread, ThreadNotFound,
     CapacityExceeded, NoAvailableIndices, IndexNotAllocated, OutOfMemory,
     LastErrorUpdateFailed, TebAccessFailed, RollbackFailed, PebAccessFailed,
+    ThreadsStillRegistered, IndicesStillAllocated,
 };
 
 constexpr std::size_t kWin32DynamicTlsAvailableSlotCount =
@@ -490,8 +499,16 @@ constexpr std::size_t kWin32DynamicTlsAvailableSlotCount =
 class Win32DynamicTlsManager final {
 public:
     Win32DynamicTlsManager() noexcept;
+    ~Win32DynamicTlsManager() noexcept;
+    Win32DynamicTlsManager(const Win32DynamicTlsManager&) = delete;
+    Win32DynamicTlsManager& operator=(const Win32DynamicTlsManager&) = delete;
+    Win32DynamicTlsManager(Win32DynamicTlsManager&&) = delete;
+    Win32DynamicTlsManager& operator=(Win32DynamicTlsManager&&) = delete;
+
     // Bind before registering threads or allocating slots. Calls remain host-serialized.
     Win32DynamicTlsStatus BindProcessPeb(Win32PebContext* peb) noexcept;
+    // Unbind only after all registered threads and allocated indices are released.
+    Win32DynamicTlsStatus UnbindProcessPeb() noexcept;
     Win32DynamicTlsStatus RegisterThread(
         Win32ThreadContext* thread,
         Win32TebContext* teb = nullptr) noexcept;
@@ -510,6 +527,9 @@ public:
     std::size_t GetThreadCount() const noexcept;
     bool IsThreadRegistered(const Win32ThreadContext* thread) const noexcept;
 private:
+    friend class Win32PebContext;
+    void OnProcessPebDestroyed(Win32PebContext* peb) noexcept;
+
     struct ThreadRecord {
         Win32ThreadContext* context = nullptr;
         Win32TebContext* teb = nullptr;
@@ -524,6 +544,7 @@ private:
         Win32ThreadContext* thread, std::uint32_t error) noexcept;
     std::array<bool, kWin32DynamicTlsSlotCount> allocated_{};
     Win32PebContext* peb_ = nullptr;
+    bool peb_binding_lost_ = false;
     std::vector<ThreadRecord> threads_;
 };
 

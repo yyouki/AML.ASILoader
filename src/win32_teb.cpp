@@ -67,6 +67,14 @@ Win32PebContext::Win32PebContext(
       debugger_present_(debugger_present) {}
 
 Win32PebContext::~Win32PebContext() {
+    // A manager may outlive the PEB object; invalidate its binding before the
+    // final mapping cleanup so later calls fail closed instead of using a stale pointer.
+    if (dynamic_tls_manager_ != nullptr) {
+        Win32DynamicTlsManager* manager = dynamic_tls_manager_;
+        dynamic_tls_manager_ = nullptr;
+        manager->OnProcessPebDestroyed(this);
+    }
+
     // Callers must keep the PEB alive until registered modules are unloaded.
     // Destruction is the final ownership boundary, so release the mapping even
     // when explicit Destroy() would reject the still-populated module registry.
@@ -203,6 +211,9 @@ Win32PebStatus Win32PebContext::Destroy() noexcept {
     for (const Win32TebContext* teb : teb_references_) {
         if (teb != nullptr) return Win32PebStatus::TebsStillRegistered;
     }
+    if (dynamic_tls_manager_ != nullptr) {
+        return Win32PebStatus::TlsManagerStillBound;
+    }
 
     initialized_ = false;
     if (mapped_) {
@@ -231,6 +242,27 @@ bool Win32PebContext::IsBackedBy(
 bool Win32PebContext::OwnsTeb(const Win32TebContext* teb) const noexcept {
     return initialized_ && teb != nullptr && teb->IsBackedBy(memory_) &&
            teb->ReferencesPeb(peb_address_);
+}
+
+Win32PebStatus Win32PebContext::RegisterDynamicTlsManager(
+    Win32DynamicTlsManager* manager) noexcept {
+    if (!initialized_ || memory_ == nullptr) {
+        return Win32PebStatus::NotInitialized;
+    }
+    if (manager == nullptr) return Win32PebStatus::InvalidArgument;
+    if (dynamic_tls_manager_ != nullptr &&
+        dynamic_tls_manager_ != manager) {
+        return Win32PebStatus::DynamicTlsManagerAlreadyBound;
+    }
+    dynamic_tls_manager_ = manager;
+    return Win32PebStatus::Success;
+}
+
+void Win32PebContext::UnregisterDynamicTlsManager(
+    Win32DynamicTlsManager* manager) noexcept {
+    if (manager != nullptr && dynamic_tls_manager_ == manager) {
+        dynamic_tls_manager_ = nullptr;
+    }
 }
 
 Win32PebStatus Win32PebContext::RegisterTebReference(

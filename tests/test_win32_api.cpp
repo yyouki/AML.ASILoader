@@ -86,6 +86,111 @@ bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
            aml_asi::GuestMemoryError::None;
 }
 
+bool TestDynamicTlsManagerKeepsPebAlive() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4c000000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+
+    {
+        aml_asi::Win32DynamicTlsManager manager;
+        CHECK(manager.BindProcessPeb(&peb) ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+        CHECK(manager.BindProcessPeb(&peb) ==
+              aml_asi::Win32DynamicTlsStatus::Success);  // Idempotent.
+        aml_asi::Win32DynamicTlsManager competing_manager;
+        CHECK(competing_manager.BindProcessPeb(&peb) ==
+              aml_asi::Win32DynamicTlsStatus::InvalidArgument);
+        CHECK(peb.Destroy() ==
+              aml_asi::Win32PebStatus::TlsManagerStillBound);
+        CHECK(peb.IsInitialized());
+        CHECK(manager.UnbindProcessPeb() ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+        CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    }
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestDynamicTlsManagerDestructorReleasesPebLease() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4b000000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    {
+        aml_asi::Win32DynamicTlsManager manager;
+        CHECK(manager.BindProcessPeb(&peb) ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+        CHECK(peb.Destroy() ==
+              aml_asi::Win32PebStatus::TlsManagerStillBound);
+    }
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestPebDestructorInvalidatesBoundDynamicTlsManager() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4a000000U;
+    aml_asi::Win32DynamicTlsManager manager;
+    {
+        aml_asi::Win32PebContext peb(&memory, kPebAddress);
+        CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+        CHECK(manager.BindProcessPeb(&peb) ==
+              aml_asi::Win32DynamicTlsStatus::Success);
+        // Final destruction notifies the manager and invalidates its old binding.
+    }
+    aml_asi::Win32ThreadContext thread_context(0U, 42U);
+    CHECK(manager.RegisterThread(&thread_context) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(manager.BindProcessPeb(nullptr) ==
+          aml_asi::Win32DynamicTlsStatus::InvalidArgument);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
+bool TestDynamicTlsManagerUnbindRequiresEmptyResources() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x49000000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    aml_asi::Win32ThreadContext thread_context(0U, 43U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 43U, 0x50000000U, 0x50001000U,
+        0x61000000U, 0x60ff0000U, kPebAddress);
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    aml_asi::Win32DynamicTlsManager manager;
+    CHECK(manager.BindProcessPeb(&peb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.RegisterThread(&thread_context, &teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnbindProcessPeb() ==
+          aml_asi::Win32DynamicTlsStatus::ThreadsStillRegistered);
+    std::uint32_t index = 0xffffffffU;
+    CHECK(manager.Allocate(&thread_context, &index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&thread_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnbindProcessPeb() ==
+          aml_asi::Win32DynamicTlsStatus::IndicesStillAllocated);
+
+    // The TEB remains caller-owned, so the same thread can be registered again
+    // to free the index before the manager releases its process-Peb lease.
+    CHECK(manager.RegisterThread(&thread_context, &teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.Free(&thread_context, index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&thread_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(manager.UnbindProcessPeb() ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestPebDestroyRejectsReferencedTeb() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kPebAddress = 0x4d000000U;
@@ -2971,6 +3076,8 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
     CHECK(peb.GetRegisteredTebCount() == 1U);
     CHECK(second_teb.Destroy() == aml_asi::Win32TebStatus::Success);
     CHECK(peb.GetRegisteredTebCount() == 0U);
+    CHECK(manager.UnbindProcessPeb() ==
+          aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     return true;
@@ -3107,7 +3214,11 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 }  // namespace
 
 int main() {
-    if (!TestPebDestroyRejectsReferencedTeb() ||
+    if (!TestDynamicTlsManagerKeepsPebAlive() ||
+        !TestDynamicTlsManagerDestructorReleasesPebLease() ||
+        !TestPebDestructorInvalidatesBoundDynamicTlsManager() ||
+        !TestDynamicTlsManagerUnbindRequiresEmptyResources() ||
+        !TestPebDestroyRejectsReferencedTeb() ||
         !TestPebDestructorReleasesOwnedMapping() ||
         !TestPebDestroyRejectsRegisteredModules() ||
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
@@ -3135,6 +3246,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (25 cases).\n";
+    std::cout << "All Win32 API tests passed (29 cases).\n";
     return 0;
 }
