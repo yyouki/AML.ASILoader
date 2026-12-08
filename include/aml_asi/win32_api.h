@@ -486,7 +486,7 @@ private:
                          std::uint32_t* out_address) const noexcept;
     Win32StaticTlsStatus AllocateBlock(const ModuleRecord& module,
                                        std::uint32_t* out_address) noexcept;
-    bool IsExactOwnedRegion(std::uint32_t address,
+    bool IsFullyMappedOwnedRange(std::uint32_t address,
                             std::uint32_t size) const noexcept;
 
     X86GuestMemory* memory_;
