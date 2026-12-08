@@ -2826,6 +2826,62 @@ bool PrepareTlsTestImage(aml_asi::X86GuestMemory* memory,
                aml_asi::GuestMemoryError::None;
 }
 
+bool TestWin32StaticTlsManagerResetsIndexOutputsOnFailure() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32StaticTlsManager manager(
+        &memory, 0x68000000U, 0x68100000U);
+    aml_asi::Win32StaticTlsManager unavailable_manager(nullptr);
+
+    // Failed lookups always replace the caller's previous index.
+    std::uint32_t index = 17U;
+    CHECK(!manager.GetModuleIndex(0U, &index));
+    CHECK(index == 0xffffffffU);
+    index = 18U;
+    CHECK(!manager.GetModuleIndex(0x44000000U, &index));
+    CHECK(index == 0xffffffffU);
+
+    // Registration failures use the same TLS_OUT_OF_INDEXES sentinel.
+    const aml_asi::PeMappedImage invalid_image{};
+    index = 19U;
+    CHECK(manager.RegisterModule(invalid_image, &index) ==
+          aml_asi::Win32StaticTlsStatus::InvalidImage);
+    CHECK(index == 0xffffffffU);
+    index = 20U;
+    CHECK(unavailable_manager.RegisterModule(invalid_image, &index) ==
+          aml_asi::Win32StaticTlsStatus::InvalidArgument);
+    CHECK(index == 0xffffffffU);
+
+    const aml_asi::PeMappedImage image = MakeTlsTestDll(0x44000000U);
+    CHECK(PrepareTlsTestImage(&memory, image, 0xdecafbadU));
+    index = 21U;
+    CHECK(manager.RegisterModule(image, &index) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    CHECK(index == 0U);
+
+    // Duplicate registration fails without leaking the successful index.
+    index = 22U;
+    CHECK(manager.RegisterModule(image, &index) ==
+          aml_asi::Win32StaticTlsStatus::DuplicateModule);
+    CHECK(index == 0xffffffffU);
+
+    index = 23U;
+    CHECK(!manager.GetModuleIndex(image.guest_base + 0x1000U, &index));
+    CHECK(index == 0xffffffffU);
+    CHECK(manager.GetModuleIndex(image.guest_base, &index));
+    CHECK(index == 0U);
+
+    CHECK(manager.UnregisterModule(image.guest_base) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    index = 24U;
+    CHECK(!manager.GetModuleIndex(image.guest_base, &index));
+    CHECK(index == 0xffffffffU);
+
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32StaticTlsManagerAllocatesModulesForEveryThread() {
     aml_asi::X86GuestMemory memory;
     const auto rw = aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite;
@@ -3810,6 +3866,7 @@ int main() {
         !TestWin32TebInitializesGuestLayoutTlsAndFsState() ||
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
         !TestWin32TebDestroyUnmapsProtectedMappingFragments() ||
+        !TestWin32StaticTlsManagerResetsIndexOutputsOnFailure() ||
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
         !TestWin32StaticTlsManagerUnmapsProtectedTlsBlocks() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
@@ -3824,6 +3881,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (38 cases).\n";
+    std::cout << "All Win32 API tests passed (39 cases).\n";
     return 0;
 }
