@@ -19,6 +19,7 @@ struct Pe32DllDependencyCandidate {
 enum class Pe32DllLoadSessionStatus : std::uint8_t {
     Success = 0,
     InvalidArgument,
+    ProcessPebBindingLost,
     AlreadyActive,
     RootMappingFailed,
     RootRegistrationFailed,
@@ -68,9 +69,11 @@ struct Pe32DllLoadSessionResult {
 // registered thread. DetachAndUnload refuses to unload while workers remain
 // attached and releases TLS before unmapping its owning image.
 // Call DetachAndUnload explicitly; this class does not run guest code from its
-// destructor. The caller must keep supplied images, TEBs, contexts, and the
-// optional static-TLS manager alive for the session and must not independently
-// unmap/unregister resources while the session owns them.
+// destructor. If its PEB is destroyed first, callback-bearing detach operations
+// fail closed with ProcessPebBindingLost and retain the owned resources. The
+// caller must keep supplied images, TEBs, contexts, and the optional static-TLS
+// manager alive for the session and must not independently unmap/unregister
+// resources while the session owns them.
 //
 // This coordinator uses X86ExecutionBackend through the existing backend
 // contract. It does not provide an emulator or GTA SA PC API compatibility.
