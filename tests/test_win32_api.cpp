@@ -1269,6 +1269,17 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(process_peb.ValidateLoaderLists() ==
           aml_asi::Win32PebLoaderStatus::Success);
     CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    const std::uint64_t peb_mapping_end =
+        static_cast<std::uint64_t>(kProcessPebAddress) +
+        aml_asi::kWin32Peb32MappingSize;
+    for (std::size_t index = 0U; index < memory.GetRegionCount(); ++index) {
+        aml_asi::GuestMemoryRegionInfo region{};
+        CHECK(memory.GetRegionInfo(index, &region));
+        const std::uint64_t region_begin = region.base;
+        const std::uint64_t region_end = region_begin + region.size;
+        CHECK(region_end <= kProcessPebAddress ||
+              region_begin >= peb_mapping_end);
+    }
     CHECK(memory.UnmapRegion(other_module.guest_base) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kUnknownModuleNameAddress) ==
