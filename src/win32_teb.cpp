@@ -1230,6 +1230,15 @@ Win32TebContext::~Win32TebContext() {
         tls_expansion_slots_mapped_ || initialized_ || peb_context_ != nullptr) {
         (void)Destroy();
     }
+
+    // A failed best-effort Destroy() must not leave this dead object in the
+    // PEB's callback table. Explicit callers can still retry Destroy() before
+    // object lifetime ends when they need guaranteed guest-memory cleanup.
+    if (peb_context_ != nullptr) {
+        Win32PebContext* peb = peb_context_;
+        peb_context_ = nullptr;
+        (void)peb->UnregisterTebReference(this);
+    }
 }
 
 Win32TebStatus Win32TebContext::Initialize() noexcept {
