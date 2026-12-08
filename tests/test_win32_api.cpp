@@ -86,6 +86,34 @@ bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
            aml_asi::GuestMemoryError::None;
 }
 
+bool TestPebDestroyRejectsReferencedTeb() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4d000000U;
+    aml_asi::Win32PebContext peb(&memory, kPebAddress);
+    CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+
+    aml_asi::Win32ThreadContext thread_context(0U, 41U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 41U, 0x50000000U, 0x50001000U,
+        0x61000000U, 0x60ff0000U, kPebAddress);
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.OwnsTeb(&teb));
+    CHECK(teb.BindProcessPebContext(&peb));
+    CHECK(teb.BindProcessPebContext(&peb));  // Binding is idempotent.
+    CHECK(peb.GetRegisteredTebCount() == 1U);
+
+    // The PEB must remain mapped while the initialized TEB points to it.
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::TebsStillRegistered);
+    CHECK(peb.IsInitialized());
+    CHECK(peb.OwnsTeb(&teb));
+
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.GetRegisteredTebCount() == 0U);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestPebDestructorReleasesOwnedMapping() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kPebAddress = 0x4e000000U;
@@ -3073,7 +3101,8 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 }  // namespace
 
 int main() {
-    if (!TestPebDestructorReleasesOwnedMapping() ||
+    if (!TestPebDestroyRejectsReferencedTeb() ||
+        !TestPebDestructorReleasesOwnedMapping() ||
         !TestPebDestroyRejectsRegisteredModules() ||
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
         !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
@@ -3100,6 +3129,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (24 cases).\n";
+    std::cout << "All Win32 API tests passed (25 cases).\n";
     return 0;
 }
