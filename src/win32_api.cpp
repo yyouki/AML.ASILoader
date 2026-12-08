@@ -1399,7 +1399,10 @@ Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
         return Win32ModuleRegistrationStatus::InvalidArgument;
     }
     if (process_peb_binding_lost_) {
-        return Win32ModuleRegistrationStatus::LoaderRegistryFailed;
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return Win32ModuleRegistrationStatus::ProcessPebBindingLost;
     }
     if (process_peb_ != nullptr &&
         (!process_peb_->IsInitialized() ||
@@ -2341,6 +2344,7 @@ const char* Win32ModuleRegistrationStatusName(
         case Win32ModuleRegistrationStatus::CapacityExceeded: return "mapped module registry capacity exceeded";
         case Win32ModuleRegistrationStatus::OutOfMemory: return "unable to allocate module registry metadata";
         case Win32ModuleRegistrationStatus::LoaderRegistryFailed: return "unable to update the process PEB loader registry";
+        case Win32ModuleRegistrationStatus::ProcessPebBindingLost: return "process PEB binding was invalidated";
     }
     return "unknown module registration status";
 }
