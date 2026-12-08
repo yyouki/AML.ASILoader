@@ -379,6 +379,7 @@ public:
                             std::uint32_t* out_value) const noexcept;
     bool SetDynamicTlsValue(std::size_t index,
                             std::uint32_t value) noexcept;
+    // Prevalidates the inline and expansion ranges before clearing either array.
     bool ClearDynamicTlsValues() noexcept;
     // Ensures the slot is addressable and zero before TlsAlloc succeeds.
     bool PrepareDynamicTlsSlot(std::size_t index) noexcept;
