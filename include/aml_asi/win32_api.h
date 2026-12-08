@@ -152,6 +152,7 @@ class Win32TebContext;
 enum class Win32PebStatus : std::uint8_t {
     Success = 0, InvalidArgument, AlreadyInitialized, NotInitialized,
     MappingFailed, InitializationWriteFailed, UnmapFailed,
+    ModulesStillRegistered,
 };
 
 enum class Win32PebTlsStatus : std::uint8_t {
@@ -174,6 +175,7 @@ public:
     Win32PebContext& operator=(const Win32PebContext&) = delete;
 
     Win32PebStatus Initialize() noexcept;
+    // Refuses teardown while any loader module remains registered.
     Win32PebStatus Destroy() noexcept;
     bool IsInitialized() const noexcept;
     bool IsBackedBy(const X86GuestMemory* memory) const noexcept;
