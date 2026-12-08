@@ -2953,6 +2953,88 @@ bool TestWin32StaticTlsManagerAllocatesModulesForEveryThread() {
     return true;
 }
 
+bool TestWin32StaticTlsManagerUnmapsProtectedTlsBlocks() {
+    aml_asi::X86GuestMemory memory;
+    const auto rw = aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite;
+    CHECK(memory.MapZeroed(0x74000000U, 0x10000U, rw) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapZeroed(0x75000000U, 0x10000U, rw) ==
+          aml_asi::GuestMemoryError::None);
+
+    aml_asi::Win32ThreadContext first_context(0U, 31U);
+    aml_asi::Win32ThreadContext second_context(0U, 32U);
+    aml_asi::Win32TebContext first_teb(
+        &memory, &first_context, 3U, 0x7ffde000U, 0x7ffdd000U,
+        0x74010000U, 0x74000000U);
+    aml_asi::Win32TebContext second_teb(
+        &memory, &second_context, 3U, 0x7ffdc000U, 0x7ffdb000U,
+        0x75010000U, 0x75000000U);
+    CHECK(first_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(second_teb.Initialize() == aml_asi::Win32TebStatus::Success);
+
+    const std::uint32_t original_index = 0x13572468U;
+    const aml_asi::PeMappedImage image = MakeTlsTestDll(0x42000000U);
+    CHECK(PrepareTlsTestImage(&memory, image, original_index));
+
+    aml_asi::Win32StaticTlsManager manager(
+        &memory, 0x68000000U, 0x68100000U);
+    CHECK(manager.RegisterThread(&first_teb) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    CHECK(manager.RegisterThread(&second_teb) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+
+    std::uint32_t tls_index = 0xffffffffU;
+    CHECK(manager.RegisterModule(image, &tls_index) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    std::uint32_t first_block = 0U;
+    std::uint32_t second_block = 0U;
+    CHECK(first_teb.GetStaticTlsBlock(tls_index, &first_block));
+    CHECK(second_teb.GetStaticTlsBlock(tls_index, &second_block));
+    CHECK(first_block != 0U && second_block != 0U);
+
+    // ProtectRange splits each owned TLS block without removing its bytes.
+    aml_asi::GuestMemoryPermissions previous_first = 0U;
+    CHECK(memory.ProtectRange(
+              first_block + 4U, 4U, aml_asi::kGuestMemoryRead,
+              &previous_first) == aml_asi::GuestMemoryError::None);
+    CHECK(manager.UnregisterThread(&first_teb) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    CHECK(!memory.IsAddressMapped(first_block, 8U));
+    std::uint32_t vector_block = 0xffffffffU;
+    CHECK(first_teb.GetStaticTlsBlock(tls_index, &vector_block));
+    CHECK(vector_block == 0U);
+
+    aml_asi::GuestMemoryPermissions previous_second = 0U;
+    CHECK(memory.ProtectRange(
+              second_block + 4U, 4U, aml_asi::kGuestMemoryRead,
+              &previous_second) == aml_asi::GuestMemoryError::None);
+    CHECK(manager.UnregisterModule(image.guest_base) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    CHECK(!memory.IsAddressMapped(second_block, 8U));
+    CHECK(manager.GetModuleCount() == 0U);
+    CHECK(second_teb.GetStaticTlsBlock(tls_index, &vector_block));
+    CHECK(vector_block == 0U);
+
+    std::uint8_t index_bytes[sizeof(std::uint32_t)]{};
+    CHECK(memory.ReadBytes(image.guest_base + 0x2300U,
+                           index_bytes, sizeof(index_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(LoadU32(index_bytes) == original_index);
+
+    CHECK(manager.UnregisterThread(&second_teb) ==
+          aml_asi::Win32StaticTlsStatus::Success);
+    CHECK(first_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(second_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(0x74000000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(0x75000000U) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() {
     aml_asi::X86GuestMemory memory;
     const auto rw = aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite;
@@ -3642,6 +3724,7 @@ int main() {
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
         !TestWin32TebDestroyUnmapsProtectedMappingFragments() ||
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
+        !TestWin32StaticTlsManagerUnmapsProtectedTlsBlocks() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
         !TestWin32TebMirrorsInlineAndExpansionTlsSlots() ||
         !TestWin32TebClearTlsValuesValidatesExpansionBeforeMutation() ||
@@ -3653,6 +3736,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (36 cases).\n";
+    std::cout << "All Win32 API tests passed (37 cases).\n";
     return 0;
 }
