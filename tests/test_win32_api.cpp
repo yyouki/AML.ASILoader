@@ -2881,6 +2881,8 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(manager.RegisterThread(&second_context, &second_teb) ==
           aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(peb.GetRegisteredTebCount() == 2U);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::TebsStillRegistered);
 
     std::uint32_t first_index = 0xffffffffU;
     CHECK(manager.Allocate(&first_context, &first_index) ==
@@ -2962,9 +2964,13 @@ bool TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() {
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(manager.UnregisterThread(&second_context) ==
           aml_asi::Win32DynamicTlsStatus::Success);
+    // Unregistering a TLS thread does not destroy its caller-owned TEB.
+    CHECK(peb.GetRegisteredTebCount() == 2U);
 
     CHECK(first_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.GetRegisteredTebCount() == 1U);
     CHECK(second_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.GetRegisteredTebCount() == 0U);
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     return true;
