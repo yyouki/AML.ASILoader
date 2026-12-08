@@ -767,6 +767,97 @@ bool TestRegistrationRejectsInvalidOrNonEmptyInputs() {
 }
 
 
+bool TestWin32VirtualMemoryOutputsResetOnFailure() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32VirtualMemoryContext virtual_memory(
+        &memory, &thread_context, 0x50000000U, 0x50020000U);
+    aml_asi::Win32VirtualMemoryContext unavailable_memory(
+        nullptr, &thread_context);
+
+    // A query without a managed allocation clears every output field.
+    aml_asi::Win32MemoryBasicInformation information{
+        1U, 2U, 3U, 4U, 5U, 6U, 7U};
+    CHECK(!virtual_memory.Query(0x50000000U, &information));
+    CHECK(information.base_address == 0U);
+    CHECK(information.allocation_base == 0U);
+    CHECK(information.allocation_protect == 0U);
+    CHECK(information.region_size == 0U);
+    CHECK(information.state == 0U);
+    CHECK(information.protect == 0U);
+    CHECK(information.type == 0U);
+
+    // An unavailable backing memory object also clears valid output pointers.
+    information = aml_asi::Win32MemoryBasicInformation{
+        11U, 12U, 13U, 14U, 15U, 16U, 17U};
+    CHECK(!unavailable_memory.Query(0x50000000U, &information));
+    CHECK(information.base_address == 0U);
+    CHECK(information.allocation_base == 0U);
+    CHECK(information.allocation_protect == 0U);
+    CHECK(information.region_size == 0U);
+    CHECK(information.state == 0U);
+    CHECK(information.protect == 0U);
+    CHECK(information.type == 0U);
+
+    std::uint32_t old_protection = 0xaaaaaaaaU;
+    CHECK(!unavailable_memory.Protect(
+        0x50000000U, 0x1000U, aml_asi::kWin32PageReadWrite,
+        &old_protection));
+    CHECK(old_protection == 0U);
+
+    const std::uint32_t allocation = virtual_memory.Allocate(
+        0U, 0x1000U,
+        aml_asi::kWin32MemReserve | aml_asi::kWin32MemCommit,
+        aml_asi::kWin32PageReadWrite);
+    CHECK(allocation == 0x50000000U);
+
+    information = aml_asi::Win32MemoryBasicInformation{
+        21U, 22U, 23U, 24U, 25U, 26U, 27U};
+    CHECK(virtual_memory.Query(allocation, &information));
+    CHECK(information.base_address == allocation);
+    CHECK(information.allocation_base == allocation);
+    CHECK(information.allocation_protect == aml_asi::kWin32PageReadWrite);
+    CHECK(information.region_size == 0x1000U);
+    CHECK(information.state == aml_asi::kWin32MemCommit);
+    CHECK(information.protect == aml_asi::kWin32PageReadWrite);
+    CHECK(information.type == aml_asi::kWin32MemPrivate);
+
+    // Invalid protection and out-of-allocation ranges leave no stale result.
+    old_protection = 0xbbbbbbbbU;
+    CHECK(!virtual_memory.Protect(
+        allocation, 0x1000U, 0xffffffffU, &old_protection));
+    CHECK(old_protection == 0U);
+
+    old_protection = 0xccccccccU;
+    CHECK(virtual_memory.Protect(
+        allocation, 0x1000U, aml_asi::kWin32PageReadOnly,
+        &old_protection));
+    CHECK(old_protection == aml_asi::kWin32PageReadWrite);
+
+    old_protection = 0xddddddddU;
+    CHECK(!virtual_memory.Protect(
+        allocation + 0x10000U, 0x1000U,
+        aml_asi::kWin32PageReadWrite, &old_protection));
+    CHECK(old_protection == 0U);
+
+    CHECK(virtual_memory.Release(
+        allocation, 0U, aml_asi::kWin32MemRelease));
+    information = aml_asi::Win32MemoryBasicInformation{
+        31U, 32U, 33U, 34U, 35U, 36U, 37U};
+    CHECK(!virtual_memory.Query(allocation, &information));
+    CHECK(information.base_address == 0U);
+    CHECK(information.allocation_base == 0U);
+    CHECK(information.allocation_protect == 0U);
+    CHECK(information.region_size == 0U);
+    CHECK(information.state == 0U);
+    CHECK(information.protect == 0U);
+    CHECK(information.type == 0U);
+
+    CHECK(virtual_memory.GetAllocationCount() == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::GuestApiDispatcher dispatcher;
@@ -3888,6 +3979,7 @@ int main() {
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
         !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
+        !TestWin32VirtualMemoryOutputsResetOnFailure() ||
         !TestVirtualAllocAndVirtualFreeUseOnlyBoundedGuestMemory() ||
         !TestKernel32ModuleAndProcedureLookup() ||
         !TestModuleRegistryBindsImportsAtomically() ||
@@ -3917,6 +4009,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (40 cases).\n";
+    std::cout << "All Win32 API tests passed (41 cases).\n";
     return 0;
 }
