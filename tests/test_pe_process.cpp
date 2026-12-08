@@ -261,6 +261,8 @@ bool TestLoadSessionMapsBindsAttachesAndRetriesDetach() {
     CHECK(modules.GetMappedModuleCount() == 0U);
     CHECK(ReadGuestU32(memory, initialization_head) == initialization_head);
     CHECK(ReadGuestU32(memory, initialization_head + 4U) == initialization_head);
+    CHECK(modules.UnbindProcessPeb());
+    CHECK(session.UnbindProcessPeb());
     CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     CHECK(backend.events.size() == 5U);
@@ -907,6 +909,16 @@ bool TestPebTracksLoadSessionLifetime() {
         CHECK(session.UnbindProcessPeb());
         CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
     }
+
+    // The session destructor releases the PEB lease when explicit unbind is not used.
+    aml_asi::Win32PebContext second_peb(&memory, 0x47010000U);
+    CHECK(second_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    {
+        aml_asi::Pe32DllLoadSession scoped_session(
+            &memory, &modules, &backend, nullptr, nullptr, &second_peb);
+        CHECK(second_peb.Destroy() == aml_asi::Win32PebStatus::LoadSessionStillBound);
+    }
+    CHECK(second_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     return true;
 }
