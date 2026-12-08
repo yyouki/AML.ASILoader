@@ -1073,6 +1073,16 @@ bool TestPebTracksModuleContextLifetime() {
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::ModuleContextStillBound);
     CHECK(modules.UnbindProcessPeb());
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+
+    // Destroying the registry first must also release its PEB lease.
+    aml_asi::Win32PebContext second_peb(&memory, 0x4b010000U);
+    CHECK(second_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    {
+        aml_asi::Win32ModuleContext scoped_modules(&thunk_table, &thread_context);
+        CHECK(scoped_modules.BindProcessPeb(&second_peb));
+        CHECK(second_peb.Destroy() == aml_asi::Win32PebStatus::ModuleContextStillBound);
+    }
+    CHECK(second_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
     return true;
 }
@@ -1754,6 +1764,7 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(read_peb_u32(memory_head + 4U, &entry_value) && entry_value == memory_head);
     CHECK(process_peb.ValidateLoaderLists() ==
           aml_asi::Win32PebLoaderStatus::Success);
+    CHECK(module_context.UnbindProcessPeb());
     CHECK(process_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     const std::uint64_t peb_mapping_end =
         static_cast<std::uint64_t>(kProcessPebAddress) +
@@ -3343,6 +3354,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (31 cases).\n";
+    std::cout << "All Win32 API tests passed (33 cases).\n";
     return 0;
 }
