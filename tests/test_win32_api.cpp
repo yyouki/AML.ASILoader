@@ -1107,6 +1107,60 @@ bool TestPebDestructorInvalidatesModuleContext() {
     return true;
 }
 
+bool TestModuleLookupsFailAfterPebInvalidation() {
+    aml_asi::X86GuestMemory memory;
+    auto peb = std::make_unique<aml_asi::Win32PebContext>(
+        &memory, 0x4b300000U);
+    CHECK(peb->Initialize() == aml_asi::Win32PebStatus::Success);
+
+    aml_asi::Win32ThreadContext thread_context;
+    aml_asi::Win32ModuleContext modules(nullptr, &thread_context);
+    CHECK(modules.BindProcessPeb(peb.get()));
+
+    aml_asi::PeMappedImage image = MakeMappableDependencyDll(0x12000000U);
+    image.info.export_directory = {0x2000U, 0x100U};
+    aml_asi::PeExportSymbol paint{};
+    paint.names.push_back("Paint");
+    paint.ordinal = 1U;
+    paint.function_rva = 0x1100U;
+    image.exports.push_back(paint);
+
+    CHECK(memory.MapRegion(
+              image.guest_base, image.bytes.data(), image.bytes.size(),
+              aml_asi::kGuestMemoryRead | aml_asi::kGuestMemoryWrite |
+                  aml_asi::kGuestMemoryExecute) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(modules.RegisterMappedModule("sample.dll", image, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::Success);
+    CHECK(modules.GetModuleHandleA("SAMPLE.DLL") == image.guest_base);
+
+    std::uint32_t export_address = 0U;
+    CHECK(modules.ResolveProcedureAddress(
+              image.guest_base, false, 0U, "Paint", &export_address));
+    CHECK(export_address == image.guest_base + paint.function_rva);
+
+    peb.reset();  // Invalidate the registry before attempting stale lookups.
+
+    CHECK(modules.GetModuleHandleA("sample.dll") == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+    CHECK(modules.GetModuleHandleA("kernel32.dll") == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+
+    export_address = 0xffffffffU;
+    CHECK(!modules.ResolveProcedureAddress(
+        image.guest_base, false, 0U, "Paint", &export_address));
+    CHECK(export_address == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+
+    // Host metadata can still be removed so the mapped image can be released.
+    CHECK(modules.GetMappedModuleCount() == 1U);
+    CHECK(modules.UnregisterMappedModule(image.guest_base));
+    CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(memory.UnmapRegion(image.guest_base) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestKernel32ModuleAndProcedureLookup() {
     aml_asi::GuestApiThunkTable thunk_table;
     aml_asi::GuestApiDispatcher dispatcher;
@@ -3328,6 +3382,7 @@ int main() {
         !TestPebDestructorReleasesOwnedMapping() ||
         !TestPebTracksModuleContextLifetime() ||
         !TestPebDestructorInvalidatesModuleContext() ||
+        !TestModuleLookupsFailAfterPebInvalidation() ||
         !TestPebDestroyRejectsRegisteredModules() ||
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
         !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||

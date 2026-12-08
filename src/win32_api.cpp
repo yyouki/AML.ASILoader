@@ -1601,7 +1601,7 @@ Win32DependencyPlanStatus Win32ModuleContext::BuildDependencyLoadOrder(
     std::vector<std::size_t>* out_load_order) const noexcept {
     constexpr std::size_t kMaximumImportsPerImage = 8192U;
     constexpr std::size_t kMaximumDependencyEdges = 65536U;
-    if (out_load_order == nullptr ||
+    if (process_peb_binding_lost_ || out_load_order == nullptr ||
         (candidate_count != 0U && candidates == nullptr)) {
         return Win32DependencyPlanStatus::InvalidArgument;
     }
@@ -1850,6 +1850,12 @@ Win32DependencyLoadResult Win32ModuleContext::MapAndRegisterDependencies(
 
 std::uint32_t Win32ModuleContext::GetModuleHandleA(
     const char* module_name) noexcept {
+    if (process_peb_binding_lost_) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return 0U;
+    }
     if (module_name == nullptr || module_name[0] == '\0') {
         if (thread_context_ != nullptr) {
             thread_context_->SetLastError(kWin32ErrorModuleNotFound);
@@ -1888,6 +1894,12 @@ bool Win32ModuleContext::ResolveProcedureAddress(
         return false;
     }
     *out_guest_address = 0U;
+    if (process_peb_binding_lost_) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
 
     constexpr std::size_t kMaximumForwarderDepth = 16U;
     struct ForwarderVisit {
@@ -2054,6 +2066,13 @@ Win32MappedImportBindingResult Win32ModuleContext::BindMappedImageSetImports(
         images == nullptr || image_count == 0U ||
         image_count > kWin32MaximumMappedImportImages) {
         result.status = Win32MappedImportBindingStatus::InvalidArgument;
+        return result;
+    }
+    if (process_peb_binding_lost_) {
+        result.status = Win32MappedImportBindingStatus::ImportResolutionFailed;
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
         return result;
     }
 
@@ -2280,6 +2299,12 @@ PeMapError Win32ModuleContext::BindImports(
     const X86GuestMemory* guest_memory) noexcept {
     if (image == nullptr || guest_memory == nullptr) {
         return PeMapError::InvalidArgument;
+    }
+    if (process_peb_binding_lost_) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return PeMapError::ImportResolutionFailed;
     }
 
     RegisteredModuleImportContext context{this, guest_memory};

@@ -733,6 +733,7 @@ public:
 
     // Resolves kernel32.dll to its thunk table, or a registered PE DLL to its
     // guest image base. A null name (main executable lookup) is unsupported.
+    // Both lookup APIs fail closed after a bound PEB has been invalidated.
     std::uint32_t GetModuleHandleA(const char* module_name) noexcept;
 
     // Returns guest thunk addresses for kernel32, or base+RVA for registered
