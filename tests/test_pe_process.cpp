@@ -794,6 +794,9 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
           aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(dynamic_tls_manager.GetThreadCount() == 1U);
     CHECK(dynamic_tls_manager.IsThreadRegistered(&primary_context));
+    CHECK(peb.GetRegisteredTebCount() == 1U);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::TebsStillRegistered);
+    CHECK(peb.IsInitialized());
 
     aml_asi::Win32DynamicTlsApiContext primary_api{};
     CHECK(session.CreateDynamicTlsApiContext(&primary_teb, &primary_api));
@@ -812,6 +815,8 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     const auto loaded =
         session.LoadAndAttach("root.dll", &root, nullptr, 0U, options);
     CHECK(loaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::ModulesStillRegistered);
+    CHECK(peb.GetRegisteredTebCount() == 1U);
 
     // A TEB attached to another PEB must not enter this process session.
     constexpr std::uint32_t other_peb_address = 0x49000000U;
@@ -838,6 +843,7 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     CHECK(worker_attach.status ==
           aml_asi::Pe32DllThreadLifecycleStatus::Success);
     CHECK(dynamic_tls_manager.GetThreadCount() == 2U);
+    CHECK(peb.GetRegisteredTebCount() == 2U);
 
     std::uint32_t tls_value = 0U;
     CHECK(dynamic_tls_manager.GetValue(
@@ -853,6 +859,8 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     CHECK(worker_detach.status ==
           aml_asi::Pe32DllThreadLifecycleStatus::Success);
     CHECK(dynamic_tls_manager.GetThreadCount() == 1U);
+    // Detaching a worker does not destroy its caller-owned TEB or release its PEB reference.
+    CHECK(peb.GetRegisteredTebCount() == 2U);
 
     CHECK(dynamic_tls_manager.Free(&primary_context, tls_index) ==
           aml_asi::Win32DynamicTlsStatus::Success);
@@ -862,10 +870,17 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     CHECK(unloaded.status == aml_asi::Pe32DllLoadSessionStatus::Success);
     CHECK(dynamic_tls_manager.GetThreadCount() == 0U);
     CHECK(modules.GetMappedModuleCount() == 0U);
+    CHECK(peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+    // The modules are gone, but both caller-owned TEBs still reference the PEB.
+    CHECK(peb.GetRegisteredTebCount() == 2U);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::TebsStillRegistered);
 
     CHECK(worker_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.GetRegisteredTebCount() == 1U);
     CHECK(wrong_teb.Destroy() == aml_asi::Win32TebStatus::Success);
     CHECK(primary_teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(peb.GetRegisteredTebCount() == 0U);
     CHECK(other_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
