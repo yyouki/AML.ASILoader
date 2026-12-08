@@ -579,6 +579,8 @@ enum class Win32ModuleRegistrationStatus : std::uint8_t {
     CapacityExceeded,
     OutOfMemory,
     LoaderRegistryFailed,
+    // Appended to preserve existing result values.
+    ProcessPebBindingLost,
 };
 
 constexpr std::size_t kWin32MaximumMappedModules = 256U;

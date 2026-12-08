@@ -1168,6 +1168,14 @@ bool TestModuleLookupsFailAfterPebInvalidation() {
               aml_asi::Win32DependencyPlanStatus::ProcessPebBindingLost)) ==
           "process PEB binding was invalidated");
 
+    // Module registration reports PEB invalidation distinctly and sets last error.
+    modules.SetLastError(0x12345678U);
+    CHECK(modules.RegisterMappedModule("replacement.dll", image, &memory) ==
+          aml_asi::Win32ModuleRegistrationStatus::ProcessPebBindingLost);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+    CHECK(std::string(aml_asi::Win32ModuleRegistrationStatusName(
+              aml_asi::Win32ModuleRegistrationStatus::ProcessPebBindingLost)) ==
+          "process PEB binding was invalidated");
     // Host metadata can still be removed so the mapped image can be released.
     CHECK(modules.GetMappedModuleCount() == 1U);
     CHECK(modules.UnregisterMappedModule(image.guest_base));
