@@ -49,7 +49,7 @@ bool Pe32DllLoadSession::UnbindProcessPeb() noexcept {
 Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
     Win32TebContext* teb) noexcept {
     Pe32DllThreadLifecycleResult result{};
-    if (process_peb_binding_lost_) {
+    if (IsProcessPebBindingLost()) {
         result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
         return result;
     }
@@ -123,7 +123,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::AttachThread(
     Win32TebContext* teb,
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
-    if (process_peb_binding_lost_) {
+    if (IsProcessPebBindingLost()) {
         result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
         return result;
     }
@@ -177,7 +177,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::DetachThread(
     Win32TebContext* teb,
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
-    if (process_peb_binding_lost_) {
+    if (IsProcessPebBindingLost()) {
         result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
         return result;
     }
@@ -215,7 +215,7 @@ bool Pe32DllLoadSession::CreateDynamicTlsApiContext(
         return false;
     }
     *out_context = {};
-    if (process_peb_binding_lost_ || dynamic_tls_manager_ == nullptr ||
+    if (IsProcessPebBindingLost() || dynamic_tls_manager_ == nullptr ||
         teb == nullptr || !teb->IsBackedBy(memory_)) {
         return false;
     }
@@ -236,7 +236,7 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
     std::size_t candidate_count,
     const DllMainCallOptions& options) noexcept {
     Pe32DllLoadSessionResult result{};
-    if (process_peb_binding_lost_) {
+    if (IsProcessPebBindingLost()) {
         result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
         return result;
     }
@@ -490,7 +490,7 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::DetachAndUnload(
 
     // Never execute DLL detach callbacks after the PEB they may depend on
     // has been invalidated. Keep the ownership journal intact for diagnosis.
-    if (process_peb_binding_lost_) {
+    if (IsProcessPebBindingLost()) {
         result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
         result.resources_retained = HasResources();
         result.loaded_dependency_count = GetLoadedDependencyCount();
@@ -533,6 +533,12 @@ std::size_t Pe32DllLoadSession::GetLoadedDependencyCount() const noexcept {
         }
     }
     return count;
+}
+
+bool Pe32DllLoadSession::IsProcessPebBindingLost() const noexcept {
+    return process_peb_binding_lost_ ||
+           (module_context_ != nullptr &&
+            module_context_->IsProcessPebBindingLost());
 }
 
 bool Pe32DllLoadSession::HasImageResources() const noexcept {
