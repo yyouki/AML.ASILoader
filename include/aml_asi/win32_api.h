@@ -367,6 +367,7 @@ public:
     // Returns the host-owned context bound to this initialized guest thread.
     Win32ThreadContext* GetThreadContext() const noexcept;
     std::uint32_t GetStaticTlsVectorAddress() const noexcept;
+    // On failure with a non-null output, resets out_state to a zeroed segment.
     bool GetFsSegmentState(X86SegmentRegisterState* out_state) const noexcept;
     bool ApplyToDllMainOptions(DllMainCallOptions* options) const noexcept;
 
