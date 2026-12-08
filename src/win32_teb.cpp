@@ -2188,7 +2188,12 @@ Win32StaticTlsStatus Win32StaticTlsManager::UnregisterThread(
 Win32StaticTlsStatus Win32StaticTlsManager::RegisterModule(
     const PeMappedImage& image,
     std::uint32_t* out_tls_index) noexcept {
-    if (memory_ == nullptr || out_tls_index == nullptr) {
+    if (out_tls_index == nullptr) {
+        return Win32StaticTlsStatus::InvalidArgument;
+    }
+    // Do not expose a stale TLS index when registration fails.
+    *out_tls_index = 0xffffffffU;
+    if (memory_ == nullptr) {
         return Win32StaticTlsStatus::InvalidArgument;
     }
     if (image.guest_base == 0U || image.info.machine != 0x014cU ||
@@ -2436,7 +2441,12 @@ Win32StaticTlsStatus Win32StaticTlsManager::UnregisterModule(
 bool Win32StaticTlsManager::GetModuleIndex(
     std::uint32_t guest_image_base,
     std::uint32_t* out_tls_index) const noexcept {
-    if (guest_image_base == 0U || out_tls_index == nullptr) {
+    if (out_tls_index == nullptr) {
+        return false;
+    }
+    // A failed lookup must not leave a caller's previous module index intact.
+    *out_tls_index = 0xffffffffU;
+    if (guest_image_base == 0U) {
         return false;
     }
     for (std::size_t index = 0U; index < modules_.size(); ++index) {
