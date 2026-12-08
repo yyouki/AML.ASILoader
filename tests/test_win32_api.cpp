@@ -172,10 +172,19 @@ bool TestDynamicTlsManagerUnbindRequiresEmptyResources() {
     CHECK(manager.UnbindProcessPeb() ==
           aml_asi::Win32DynamicTlsStatus::IndicesStillAllocated);
 
+    // The TEB remains caller-owned, so the same thread can be registered again
+    // to free the index before the manager releases its process-Peb lease.
+    CHECK(manager.RegisterThread(&thread_context, &teb) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.Free(&thread_context, index) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(manager.UnregisterThread(&thread_context) ==
+          aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
-    // A thread must be registered to free an index; re-register an independent
-    // host-backed thread is not allowed on a PEB-bound manager, so keep the
-    // original TEB alive until the index has been released.
+    CHECK(manager.UnbindProcessPeb() ==
+          aml_asi::Win32DynamicTlsStatus::Success);
+    CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
     return true;
 }
 
@@ -3234,6 +3243,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (25 cases).\n";
+    std::cout << "All Win32 API tests passed (29 cases).\n";
     return 0;
 }
