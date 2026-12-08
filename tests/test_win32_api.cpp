@@ -86,6 +86,31 @@ bool MapReturnAddress(aml_asi::X86GuestMemory* memory,
            aml_asi::GuestMemoryError::None;
 }
 
+bool TestPebDestructorReleasesOwnedMapping() {
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kPebAddress = 0x4e000000U;
+    constexpr std::uint32_t kImageBase = 0x15000000U;
+    {
+        aml_asi::Win32PebContext peb(&memory, kPebAddress);
+        CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+        CHECK(peb.RegisterLoaderModule("still-registered.dll", kImageBase,
+                                       0x4000U, kImageBase + 0x1000U,
+                                       0x87654321U) ==
+              aml_asi::Win32PebLoaderStatus::Success);
+        // The context destructor is final cleanup; callers must not destroy it
+        // while a live session still references the PEB.
+    }
+
+    // Re-mapping the same address proves the destructor released the PEB range.
+    CHECK(memory.MapZeroed(kPebAddress, aml_asi::kWin32Peb32MappingSize,
+                           aml_asi::kGuestMemoryRead |
+                               aml_asi::kGuestMemoryWrite) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRange(kPebAddress, aml_asi::kWin32Peb32MappingSize) ==
+          aml_asi::GuestMemoryError::None);
+    return true;
+}
+
 bool TestPebDestroyRejectsRegisteredModules() {
     aml_asi::X86GuestMemory memory;
     constexpr std::uint32_t kPebAddress = 0x4f000000U;
@@ -3048,7 +3073,8 @@ bool TestKernel32DynamicTlsApisDispatchThroughThunks() {
 }  // namespace
 
 int main() {
-    if (!TestPebDestroyRejectsRegisteredModules() ||
+    if (!TestPebDestructorReleasesOwnedMapping() ||
+        !TestPebDestroyRejectsRegisteredModules() ||
         !TestPebLoaderListsPreserveMultiModuleOrder() ||
         !TestKernel32BaseApisDispatchAndRespectGuestMemory() ||
         !TestRegistrationRejectsInvalidOrNonEmptyInputs() ||
@@ -3074,6 +3100,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (23 cases).\n";
+    std::cout << "All Win32 API tests passed (24 cases).\n";
     return 0;
 }
