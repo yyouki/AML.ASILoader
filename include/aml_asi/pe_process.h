@@ -145,6 +145,7 @@ private:
         std::size_t source_candidate_index = static_cast<std::size_t>(-1);
     };
 
+    bool IsProcessPebBindingLost() const noexcept;
     bool HasImageResources() const noexcept;
     bool HasResources() const noexcept;
     bool CleanupModule(ModuleRecord* module,
