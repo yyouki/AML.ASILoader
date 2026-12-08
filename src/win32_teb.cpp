@@ -1892,21 +1892,32 @@ std::uint64_t AlignUp(std::uint64_t value,
     return (value + mask) & ~mask;
 }
 
-bool IsExactGuestRegion(const X86GuestMemory* memory,
-                        std::uint32_t address,
-                        std::uint32_t size) noexcept {
-    if (memory == nullptr || address == 0U || size == 0U) {
+bool IsFullyMappedOwnedRangeInGuestMemory(const X86GuestMemory* memory,
+                            std::uint32_t address,
+                            std::uint32_t size) noexcept {
+    if (memory == nullptr || address == 0U || size == 0U ||
+        !memory->IsAddressMapped(address, size)) {
         return false;
     }
+
+    // ProtectRange may split an owned allocation into adjacent regions. Accept
+    // those fragments, but reject regions that extend beyond the original range
+    // because UnmapRange must not remove bytes outside this allocation.
+    const std::uint64_t range_begin = address;
+    const std::uint64_t range_end = range_begin + size;
     for (std::size_t index = 0U; index < memory->GetRegionCount(); ++index) {
         GuestMemoryRegionInfo info{};
-        if (memory->GetRegionInfo(index, &info) && info.base == address) {
-            return info.size == size &&
-                   info.permissions ==
-                       (kGuestMemoryRead | kGuestMemoryWrite);
+        if (!memory->GetRegionInfo(index, &info)) {
+            return false;
+        }
+        const std::uint64_t region_begin = info.base;
+        const std::uint64_t region_end = region_begin + info.size;
+        if (region_begin < range_end && range_begin < region_end &&
+            (region_begin < range_begin || region_end > range_end)) {
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
 }  // namespace
@@ -2012,10 +2023,10 @@ Win32StaticTlsStatus Win32StaticTlsManager::AllocateBlock(
     return Win32StaticTlsStatus::Success;
 }
 
-bool Win32StaticTlsManager::IsExactOwnedRegion(
+bool Win32StaticTlsManager::IsFullyMappedOwnedRange(
     std::uint32_t address,
     std::uint32_t size) const noexcept {
-    return IsExactGuestRegion(memory_, address, size);
+    return IsFullyMappedOwnedRangeInGuestMemory(memory_, address, size);
 }
 
 Win32StaticTlsStatus Win32StaticTlsManager::RegisterThread(
@@ -2135,7 +2146,7 @@ Win32StaticTlsStatus Win32StaticTlsManager::UnregisterThread(
                 teb->GetStaticTlsVectorAddress() +
                     static_cast<std::uint32_t>(index * sizeof(std::uint32_t)),
                 sizeof(std::uint32_t), kGuestMemoryRead | kGuestMemoryWrite) ||
-            !IsExactOwnedRegion(block, modules_[index].block_size)) {
+            !IsFullyMappedOwnedRange(block, modules_[index].block_size)) {
             return Win32StaticTlsStatus::GuestMemoryAccessFailed;
         }
     }
@@ -2156,7 +2167,8 @@ Win32StaticTlsStatus Win32StaticTlsManager::UnregisterThread(
     for (std::size_t index = 0U; index < modules_.size(); ++index) {
         const std::uint32_t block = thread_it->blocks[index];
         if (block != 0U &&
-            memory_->UnmapRegion(block) != GuestMemoryError::None) {
+            memory_->UnmapRange(block, modules_[index].block_size) !=
+                GuestMemoryError::None) {
             return Win32StaticTlsStatus::RollbackFailed;
         }
     }
@@ -2369,7 +2381,7 @@ Win32StaticTlsStatus Win32StaticTlsManager::UnregisterModule(
                 thread.teb->GetStaticTlsVectorAddress() +
                     static_cast<std::uint32_t>(module_index * sizeof(std::uint32_t)),
                 sizeof(std::uint32_t), kGuestMemoryRead | kGuestMemoryWrite) ||
-            !IsExactOwnedRegion(block, module.block_size)) {
+            !IsFullyMappedOwnedRange(block, module.block_size)) {
             return Win32StaticTlsStatus::GuestMemoryAccessFailed;
         }
     }
@@ -2401,7 +2413,8 @@ Win32StaticTlsStatus Win32StaticTlsManager::UnregisterModule(
 
     for (const ThreadRecord& thread : threads_) {
         const std::uint32_t block = thread.blocks[module_index];
-        if (memory_->UnmapRegion(block) != GuestMemoryError::None) {
+        if (memory_->UnmapRange(block, module.block_size) !=
+                GuestMemoryError::None) {
             return Win32StaticTlsStatus::RollbackFailed;
         }
     }
