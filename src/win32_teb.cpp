@@ -67,6 +67,14 @@ Win32PebContext::Win32PebContext(
       debugger_present_(debugger_present) {}
 
 Win32PebContext::~Win32PebContext() {
+    // A tracked TEB may outlive the PEB object. Invalidate its host binding
+    // before the final mapping cleanup so later TEB teardown cannot dereference
+    // a stale PEB pointer.
+    for (Win32TebContext* teb : teb_references_) {
+        if (teb != nullptr) teb->OnProcessPebDestroyed(this);
+    }
+    teb_references_ = {};
+
     // A manager may outlive the PEB object; invalidate its binding before the
     // final mapping cleanup so later calls fail closed instead of using a stale pointer.
     if (dynamic_tls_manager_ != nullptr) {
@@ -266,7 +274,7 @@ void Win32PebContext::UnregisterDynamicTlsManager(
 }
 
 Win32PebStatus Win32PebContext::RegisterTebReference(
-    const Win32TebContext* teb) noexcept {
+    Win32TebContext* teb) noexcept {
     if (!initialized_ || memory_ == nullptr) {
         return Win32PebStatus::NotInitialized;
     }
@@ -291,11 +299,11 @@ Win32PebStatus Win32PebContext::RegisterTebReference(
 }
 
 Win32PebStatus Win32PebContext::UnregisterTebReference(
-    const Win32TebContext* teb) noexcept {
+    Win32TebContext* teb) noexcept {
     if (teb == nullptr) return Win32PebStatus::InvalidArgument;
 
     // Idempotence permits cleanup after an earlier final teardown attempt.
-    for (const Win32TebContext*& registered : teb_references_) {
+    for (Win32TebContext*& registered : teb_references_) {
         if (registered == teb) {
             registered = nullptr;
             return Win32PebStatus::Success;
@@ -1335,7 +1343,25 @@ Win32TebStatus Win32TebContext::Initialize() noexcept {
     }
 
     initialized_ = true;
+    peb_binding_lost_ = false;
     return Win32TebStatus::Success;
+}
+
+void Win32TebContext::OnProcessPebDestroyed(
+    Win32PebContext* peb) noexcept {
+    if (peb == nullptr || peb_context_ != peb) return;
+
+    peb_context_ = nullptr;
+    peb_binding_lost_ = true;
+
+    // Clear the guest-visible reference when permissions allow it. The host
+    // binding is invalidated regardless of whether this best-effort write works.
+    if (initialized_ && memory_ != nullptr) {
+        const std::uint8_t null_peb[sizeof(std::uint32_t)]{};
+        (void)memory_->WriteBytes(
+            teb_address_ + kWin32Teb32PebOffset,
+            null_peb, sizeof(null_peb));
+    }
 }
 
 Win32TebStatus Win32TebContext::Destroy() noexcept {
@@ -1405,7 +1431,7 @@ bool Win32TebContext::IsBackedBy(
 
 bool Win32TebContext::BindProcessPebContext(
     Win32PebContext* peb) noexcept {
-    if (!initialized_ || peb == nullptr ||
+    if (!initialized_ || peb_binding_lost_ || peb == nullptr ||
         peb->GetPebAddress() != peb_address_ || !peb->OwnsTeb(this)) {
         return false;
     }
@@ -1428,7 +1454,7 @@ std::uint32_t Win32TebContext::GetPebAddress() const noexcept {
 
 bool Win32TebContext::ReferencesPeb(
     std::uint32_t peb_address) const noexcept {
-    if (!initialized_ || memory_ == nullptr || peb_address == 0U ||
+    if (!initialized_ || peb_binding_lost_ || memory_ == nullptr || peb_address == 0U ||
         peb_address_ != peb_address) {
         return false;
     }
