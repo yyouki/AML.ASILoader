@@ -190,6 +190,8 @@ public:
         std::uint32_t time_date_stamp) noexcept;
     Win32PebLoaderStatus UnregisterLoaderModule(
         std::uint32_t image_base) noexcept;
+    // Verifies all three circular loader lists against the host-owned module table.
+    Win32PebLoaderStatus ValidateLoaderLists() const noexcept;
     // Adds/removes the module's initialization-order link after process notifications.
     // Repeated requests for the current state are idempotent.
     Win32PebLoaderStatus SetLoaderModuleInitialized(
