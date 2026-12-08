@@ -1153,6 +1153,11 @@ bool TestModuleLookupsFailAfterPebInvalidation() {
     CHECK(export_address == 0U);
     CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
 
+    // State changes must report the same invalid-address error after PEB loss.
+    modules.SetLastError(0x12345678U);
+    CHECK(!modules.SetMappedModuleInitialized(image.guest_base, true));
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
+
     // Host metadata can still be removed so the mapped image can be released.
     CHECK(modules.GetMappedModuleCount() == 1U);
     CHECK(modules.UnregisterMappedModule(image.guest_base));

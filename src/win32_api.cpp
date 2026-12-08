@@ -1365,7 +1365,12 @@ bool Win32ModuleContext::SetMappedModuleInitialized(
         return false;
     }
 
-    if (process_peb_binding_lost_) return false;
+    if (process_peb_binding_lost_) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
     // Without a process PEB, retain the host-only compatibility behavior.
     if (process_peb_ == nullptr) return true;
     if (!process_peb_->IsInitialized()) {
