@@ -2025,6 +2025,7 @@ const char* Pe32DllThreadLifecycleStatusName(
     switch (status) {
         case Pe32DllThreadLifecycleStatus::Success: return "success";
         case Pe32DllThreadLifecycleStatus::InvalidArgument: return "invalid thread lifecycle argument";
+        case Pe32DllThreadLifecycleStatus::ProcessPebBindingLost: return "process PEB binding was invalidated";
         case Pe32DllThreadLifecycleStatus::ProcessNotAttached: return "process DLL lifecycle is not attached";
         case Pe32DllThreadLifecycleStatus::ProcessAlreadyAttached: return "initial thread must be registered before process attach";
         case Pe32DllThreadLifecycleStatus::ProcessStillAttached: return "process must detach before unregistering its initial thread";

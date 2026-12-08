@@ -369,6 +369,7 @@ struct Pe32DllLifecycleResult {
 enum class Pe32DllThreadLifecycleStatus : std::uint8_t {
     Success = 0,
     InvalidArgument,
+    ProcessPebBindingLost,
     ProcessNotAttached,
     ProcessAlreadyAttached,
     ProcessStillAttached,

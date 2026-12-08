@@ -50,7 +50,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
     Win32TebContext* teb) noexcept {
     Pe32DllThreadLifecycleResult result{};
     if (process_peb_binding_lost_) {
-        result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
         return result;
     }
     if ((static_tls_manager_ == nullptr && dynamic_tls_manager_ == nullptr) ||
@@ -124,7 +124,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::AttachThread(
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
     if (process_peb_binding_lost_) {
-        result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
         return result;
     }
     if (!initial_thread_registered_ ||
@@ -177,6 +177,10 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::DetachThread(
     Win32TebContext* teb,
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
+    if (process_peb_binding_lost_) {
+        result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
+        return result;
+    }
     if (teb == nullptr || teb == initial_teb_) {
         result.status = Pe32DllThreadLifecycleStatus::ProcessStillAttached;
         return result;
@@ -211,8 +215,8 @@ bool Pe32DllLoadSession::CreateDynamicTlsApiContext(
         return false;
     }
     *out_context = {};
-    if (dynamic_tls_manager_ == nullptr || teb == nullptr ||
-        !teb->IsBackedBy(memory_)) {
+    if (process_peb_binding_lost_ || dynamic_tls_manager_ == nullptr ||
+        teb == nullptr || !teb->IsBackedBy(memory_)) {
         return false;
     }
     Win32ThreadContext* thread_context = teb->GetThreadContext();
@@ -233,7 +237,7 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
     const DllMainCallOptions& options) noexcept {
     Pe32DllLoadSessionResult result{};
     if (process_peb_binding_lost_) {
-        result.status = Pe32DllLoadSessionStatus::InvalidArgument;
+        result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
         return result;
     }
     if (memory_ == nullptr || module_context_ == nullptr ||
@@ -467,6 +471,15 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::DetachAndUnload(
         return result;
     }
 
+    // Never execute DLL detach callbacks after the PEB they may depend on
+    // has been invalidated. Keep the ownership journal intact for diagnosis.
+    if (process_peb_binding_lost_) {
+        result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
+        result.resources_retained = HasResources();
+        result.loaded_dependency_count = GetLoadedDependencyCount();
+        return result;
+    }
+
     if (lifecycle_.GetAttachedModuleCount() != 0U) {
         result.lifecycle_result = lifecycle_.Detach(reserved, options);
         if (result.lifecycle_result.status != Pe32DllLifecycleStatus::Success) {
@@ -657,6 +670,7 @@ const char* Pe32DllLoadSessionStatusName(
     switch (status) {
         case Pe32DllLoadSessionStatus::Success: return "success";
         case Pe32DllLoadSessionStatus::InvalidArgument: return "invalid DLL load-session argument";
+        case Pe32DllLoadSessionStatus::ProcessPebBindingLost: return "process PEB binding was invalidated; DLL callbacks are blocked";
         case Pe32DllLoadSessionStatus::AlreadyActive: return "DLL load session already owns guest images";
         case Pe32DllLoadSessionStatus::RootMappingFailed: return "root DLL guest mapping failed";
         case Pe32DllLoadSessionStatus::RootRegistrationFailed: return "root DLL module registration failed";
