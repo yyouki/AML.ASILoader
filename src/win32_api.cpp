@@ -1324,7 +1324,9 @@ bool Win32ModuleContext::BindProcessPeb(
     Win32PebContext* process_peb) noexcept {
     if (process_peb_binding_lost_ || process_peb == nullptr ||
         !process_peb->IsInitialized()) {
-        if (thread_context_ != nullptr) thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidParameter);
+        }
         return false;
     }
     if (process_peb_ == process_peb) return true;
