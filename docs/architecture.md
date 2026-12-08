@@ -57,6 +57,8 @@ Unregistration snapshots the loader entry and clears its guest metadata before u
 
 ## PEB loader-entry metadata integrity
 
+PEB teardown is rejected with `Win32PebStatus::ModulesStillRegistered` while any host-owned loader record remains, including modules that have not completed process attach. Callers must complete detach, remove every module from the loader registry, and only then destroy the PEB. A rejected destroy leaves the initialized mapping and loader lists intact so cleanup can continue safely.
+
 Each host-owned loader registry record retains the expected image base, entry point, image size, timestamp, basename length, and ASCII basename. `ValidateLoaderEntries` compares these values with the guest-visible `LDR_DATA_TABLE_ENTRY32`, including the DLL flag, both `UNICODE_STRING` descriptors, their expected in-slot buffer pointers, and the UTF-16LE basename plus terminator. `ValidateLoaderLists` performs this metadata validation before checking the three list topologies, so loader mutations fail closed if either the guest metadata or list links have drifted from the host registry. A nonzero entry-point VA must fall inside the registered image range.
 
 The metadata check intentionally validates only fields owned by this compatibility profile. It does not claim that version-sensitive Windows loader fields such as load counts, hash links, or undocumented flag bits are fully modeled.
