@@ -186,8 +186,10 @@ Win32PebStatus Win32PebContext::Destroy() noexcept {
     if (!mapped_ && !initialized_) return Win32PebStatus::NotInitialized;
     initialized_ = false;
     if (mapped_) {
+        // ProtectRange may split the owned PEB mapping into adjacent regions.
         if (memory_ == nullptr ||
-            memory_->UnmapRegion(peb_address_) != GuestMemoryError::None) {
+            memory_->UnmapRange(peb_address_, kWin32Peb32MappingSize) !=
+                GuestMemoryError::None) {
             return Win32PebStatus::UnmapFailed;
         }
         mapped_ = false;
