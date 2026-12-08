@@ -227,10 +227,10 @@ bool TestPebDestructorInvalidatesReferencedTeb() {
     aml_asi::Win32TebContext teb(
         &memory, &thread_context, 42U, 0x50000000U, 0x50001000U,
         0x61000000U, 0x60ff0000U, kPebAddress);
-    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
     {
         aml_asi::Win32PebContext peb(&memory, kPebAddress);
         CHECK(peb.Initialize() == aml_asi::Win32PebStatus::Success);
+        CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
         CHECK(peb.OwnsTeb(&teb));
         CHECK(teb.BindProcessPebContext(&peb));
         CHECK(peb.GetRegisteredTebCount() == 1U);
