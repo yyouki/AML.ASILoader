@@ -238,6 +238,12 @@ Pe32DllLoadSessionResult Pe32DllLoadSession::LoadAndAttach(
     Pe32DllLoadSessionResult result{};
     if (IsProcessPebBindingLost()) {
         result.status = Pe32DllLoadSessionStatus::ProcessPebBindingLost;
+        // Preserve the detailed cause when the module registry's PEB lease was lost.
+        if (module_context_ != nullptr &&
+            module_context_->IsProcessPebBindingLost()) {
+            result.registration_status =
+                Win32ModuleRegistrationStatus::ProcessPebBindingLost;
+        }
         return result;
     }
     if (memory_ == nullptr || module_context_ == nullptr ||
