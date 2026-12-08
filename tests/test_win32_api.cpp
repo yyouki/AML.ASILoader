@@ -98,6 +98,9 @@ bool TestDynamicTlsManagerKeepsPebAlive() {
               aml_asi::Win32DynamicTlsStatus::Success);
         CHECK(manager.BindProcessPeb(&peb) ==
               aml_asi::Win32DynamicTlsStatus::Success);  // Idempotent.
+        aml_asi::Win32DynamicTlsManager competing_manager;
+        CHECK(competing_manager.BindProcessPeb(&peb) ==
+              aml_asi::Win32DynamicTlsStatus::InvalidArgument);
         CHECK(peb.Destroy() ==
               aml_asi::Win32PebStatus::TlsManagerStillBound);
         CHECK(peb.IsInitialized());
