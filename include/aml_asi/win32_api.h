@@ -681,7 +681,8 @@ public:
     bool IsBoundTo(const GuestApiThunkTable* thunk_table,
                    const Win32ThreadContext* thread_context) const noexcept;
     // Binds the module registry to the process-owned PEB loader lists.
-    // The PEB must remain alive until every registered module is unregistered.
+    // Explicit PEB teardown remains blocked until modules are unregistered
+    // and this context releases its lease with UnbindProcessPeb().
     bool BindProcessPeb(Win32PebContext* process_peb) noexcept;
     // Releases the PEB lease only after all mapped modules are unregistered.
     bool UnbindProcessPeb() noexcept;
