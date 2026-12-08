@@ -1158,6 +1158,16 @@ bool TestModuleLookupsFailAfterPebInvalidation() {
     CHECK(!modules.SetMappedModuleInitialized(image.guest_base, true));
     CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorInvalidAddress);
 
+    // Dependency preflight reports PEB invalidation distinctly from bad arguments.
+    std::vector<std::size_t> dependency_order{77U};
+    CHECK(modules.BuildDependencyLoadOrder(image, nullptr, 0U,
+                                            &dependency_order) ==
+          aml_asi::Win32DependencyPlanStatus::ProcessPebBindingLost);
+    CHECK(dependency_order.size() == 1U && dependency_order[0] == 77U);
+    CHECK(std::string(aml_asi::Win32DependencyPlanStatusName(
+              aml_asi::Win32DependencyPlanStatus::ProcessPebBindingLost)) ==
+          "process PEB binding was invalidated");
+
     // Host metadata can still be removed so the mapped image can be released.
     CHECK(modules.GetMappedModuleCount() == 1U);
     CHECK(modules.UnregisterMappedModule(image.guest_base));
