@@ -881,6 +881,8 @@ bool TestLoadSessionBindsProcessPebForDynamicTls() {
     CHECK(wrong_teb.Destroy() == aml_asi::Win32TebStatus::Success);
     CHECK(primary_teb.Destroy() == aml_asi::Win32TebStatus::Success);
     CHECK(peb.GetRegisteredTebCount() == 0U);
+    CHECK(dynamic_tls_manager.UnbindProcessPeb() ==
+          aml_asi::Win32DynamicTlsStatus::Success);
     CHECK(other_peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(peb.Destroy() == aml_asi::Win32PebStatus::Success);
     CHECK(memory.GetRegionCount() == 0U);
