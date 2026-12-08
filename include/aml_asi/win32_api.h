@@ -452,6 +452,7 @@ public:
 
     // Assigns a free TLS index, writes AddressOfIndex, and creates one private
     // initialized block for every registered thread. The image must be mapped.
+    // On failure, out_tls_index is reset to TLS_OUT_OF_INDEXES (0xffffffff).
     Win32StaticTlsStatus RegisterModule(
         const PeMappedImage& image,
         std::uint32_t* out_tls_index) noexcept;
@@ -461,6 +462,7 @@ public:
     Win32StaticTlsStatus UnregisterModule(
         std::uint32_t guest_image_base) noexcept;
 
+    // On failure, out_tls_index is reset to TLS_OUT_OF_INDEXES (0xffffffff).
     bool GetModuleIndex(std::uint32_t guest_image_base,
                         std::uint32_t* out_tls_index) const noexcept;
     std::size_t GetModuleCount() const noexcept;
