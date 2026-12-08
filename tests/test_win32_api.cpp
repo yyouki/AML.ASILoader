@@ -931,6 +931,53 @@ bool TestKernel32ModuleAndProcedureLookup() {
               static_cast<std::uint8_t>(expected_sample_name[index]));
         CHECK(sample_name_utf16[index * 2U + 1U] == 0U);
     }
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    // Guest-visible LDR metadata must stay synchronized with the host registry.
+    const std::uint32_t sample_timestamp_address =
+        sample_entry + aml_asi::kWin32LdrDataTableEntry32TimeDateStampOffset;
+    std::uint8_t corrupted_timestamp[sizeof(std::uint32_t)]{};
+    StoreU32(mapped_module.info.timestamp ^ 0x1U, corrupted_timestamp);
+    CHECK(memory.WriteBytes(sample_timestamp_address, corrupted_timestamp,
+                            sizeof(corrupted_timestamp)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    CHECK(process_peb.SetLoaderModuleInitialized(
+              mapped_module.guest_base, true) ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    std::uint8_t restored_timestamp[sizeof(std::uint32_t)]{};
+    StoreU32(mapped_module.info.timestamp, restored_timestamp);
+    CHECK(memory.WriteBytes(sample_timestamp_address, restored_timestamp,
+                            sizeof(restored_timestamp)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
+    const std::uint32_t sample_name_pointer_address =
+        sample_entry + aml_asi::kWin32LdrDataTableEntry32BaseDllNameOffset + 4U;
+    std::uint8_t corrupted_name_pointer[sizeof(std::uint32_t)]{};
+    StoreU32(sample_entry + 0x100U, corrupted_name_pointer);
+    CHECK(memory.WriteBytes(sample_name_pointer_address,
+                            corrupted_name_pointer,
+                            sizeof(corrupted_name_pointer)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderEntries() ==
+          aml_asi::Win32PebLoaderStatus::AccessFailed);
+    std::uint8_t restored_name_pointer[sizeof(std::uint32_t)]{};
+    StoreU32(sample_entry +
+                 aml_asi::kWin32LdrDataTableEntry32NameBufferOffset,
+             restored_name_pointer);
+    CHECK(memory.WriteBytes(sample_name_pointer_address,
+                            restored_name_pointer,
+                            sizeof(restored_name_pointer)) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(process_peb.ValidateLoaderLists() ==
+          aml_asi::Win32PebLoaderStatus::Success);
+
     CHECK(read_peb_u32(initialization_head, &entry_value) &&
           entry_value == initialization_head);
     CHECK(read_peb_u32(initialization_head + 4U, &entry_value) &&
