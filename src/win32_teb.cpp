@@ -1806,18 +1806,13 @@ bool Win32TebContext::PrepareDynamicTlsSlot(std::size_t index) noexcept {
 }
 
 bool Win32TebContext::ClearDynamicTlsValues() noexcept {
-    if (!initialized_) {
+    if (!initialized_ || memory_ == nullptr) {
         return false;
     }
 
-    std::array<std::uint8_t,
-               kWin32Teb32TlsSlotsCount * sizeof(std::uint32_t)> inline_slots{};
-    if (memory_->WriteBytes(teb_address_ + kWin32Teb32TlsSlotsOffset,
-                            inline_slots.data(), inline_slots.size()) !=
-        GuestMemoryError::None) {
-        return false;
-    }
-
+    // Validate the expansion pointer and both backing ranges before clearing
+    // either array. A corrupt or read-only expansion array must not erase the
+    // inline TLS values first.
     std::uint8_t pointer_bytes[sizeof(std::uint32_t)]{};
     if (memory_->ReadBytes(
             teb_address_ + kWin32Teb32TlsExpansionSlotsOffset,
@@ -1825,23 +1820,64 @@ bool Win32TebContext::ClearDynamicTlsValues() noexcept {
         return false;
     }
     const std::uint32_t expansion = LoadU32(pointer_bytes);
-    if (expansion == 0U) {
-        return true;
-    }
-    if ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
-        (tls_expansion_slots_mapped_ &&
-         expansion != tls_expansion_slots_address_)) {
-        return false;
-    }
-    if (!memory_->IsMapped(expansion, kWin32Teb32TlsExpansionSlotsSize,
-                           kGuestMemoryWrite)) {
+    if (expansion != 0U &&
+        ((expansion & (kGuestMemoryPageSize - 1U)) != 0U ||
+         (tls_expansion_slots_mapped_ &&
+          expansion != tls_expansion_slots_address_) ||
+         !memory_->IsMapped(expansion, kWin32Teb32TlsExpansionSlotsSize,
+                            kGuestMemoryRead | kGuestMemoryWrite))) {
         return false;
     }
 
-    std::array<std::uint8_t, kWin32Teb32TlsExpansionSlotsSize> expansion_slots{};
-    return memory_->WriteBytes(expansion, expansion_slots.data(),
-                               expansion_slots.size()) ==
-           GuestMemoryError::None;
+    constexpr std::size_t kInlineSlotsSize =
+        kWin32Teb32TlsSlotsCount * sizeof(std::uint32_t);
+    const std::uint32_t inline_slots_address =
+        teb_address_ + kWin32Teb32TlsSlotsOffset;
+    if (!memory_->IsMapped(inline_slots_address,
+                           static_cast<std::uint32_t>(kInlineSlotsSize),
+                           kGuestMemoryRead | kGuestMemoryWrite)) {
+        return false;
+    }
+
+    // Keep snapshots so an unexpected write failure can restore an earlier
+    // range instead of leaving the two guest-visible arrays out of sync.
+    std::array<std::uint8_t, kInlineSlotsSize> previous_inline{};
+    if (memory_->ReadBytes(inline_slots_address, previous_inline.data(),
+                           previous_inline.size()) != GuestMemoryError::None) {
+        return false;
+    }
+
+    std::array<std::uint8_t, kWin32Teb32TlsExpansionSlotsSize>
+        previous_expansion{};
+    if (expansion != 0U &&
+        memory_->ReadBytes(expansion, previous_expansion.data(),
+                           previous_expansion.size()) != GuestMemoryError::None) {
+        return false;
+    }
+
+    std::array<std::uint8_t, kInlineSlotsSize> cleared_inline{};
+    if (memory_->WriteBytes(inline_slots_address, cleared_inline.data(),
+                            cleared_inline.size()) != GuestMemoryError::None) {
+        (void)memory_->WriteBytes(inline_slots_address, previous_inline.data(),
+                                  previous_inline.size());
+        return false;
+    }
+
+    if (expansion != 0U) {
+        std::array<std::uint8_t, kWin32Teb32TlsExpansionSlotsSize>
+            cleared_expansion{};
+        if (memory_->WriteBytes(expansion, cleared_expansion.data(),
+                                cleared_expansion.size()) !=
+            GuestMemoryError::None) {
+            (void)memory_->WriteBytes(expansion, previous_expansion.data(),
+                                      previous_expansion.size());
+            (void)memory_->WriteBytes(inline_slots_address,
+                                      previous_inline.data(),
+                                      previous_inline.size());
+            return false;
+        }
+    }
+    return true;
 }
 
 
