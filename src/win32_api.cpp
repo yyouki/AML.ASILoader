@@ -1606,7 +1606,10 @@ Win32DependencyPlanStatus Win32ModuleContext::BuildDependencyLoadOrder(
     std::vector<std::size_t>* out_load_order) const noexcept {
     constexpr std::size_t kMaximumImportsPerImage = 8192U;
     constexpr std::size_t kMaximumDependencyEdges = 65536U;
-    if (process_peb_binding_lost_ || out_load_order == nullptr ||
+    if (process_peb_binding_lost_) {
+        return Win32DependencyPlanStatus::ProcessPebBindingLost;
+    }
+    if (out_load_order == nullptr ||
         (candidate_count != 0U && candidates == nullptr)) {
         return Win32DependencyPlanStatus::InvalidArgument;
     }
@@ -2353,6 +2356,7 @@ const char* Win32DependencyPlanStatusName(
         case Win32DependencyPlanStatus::CyclicDependency: return "cyclic DLL dependency is unsupported";
         case Win32DependencyPlanStatus::CapacityExceeded: return "dependency plan capacity exceeded";
         case Win32DependencyPlanStatus::OutOfMemory: return "unable to allocate dependency plan";
+        case Win32DependencyPlanStatus::ProcessPebBindingLost: return "process PEB binding was invalidated";
     }
     return "unknown dependency plan status";
 }

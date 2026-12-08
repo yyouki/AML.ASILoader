@@ -601,6 +601,8 @@ enum class Win32DependencyPlanStatus : std::uint8_t {
     CyclicDependency,
     CapacityExceeded,
     OutOfMemory,
+    // Appended to preserve the numeric values of existing statuses.
+    ProcessPebBindingLost,
 };
 
 enum class Win32DependencyLoadStatus : std::uint8_t {
