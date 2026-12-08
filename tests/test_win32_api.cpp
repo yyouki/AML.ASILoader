@@ -4,6 +4,7 @@
 #include <iostream>
 #include <array>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
