@@ -144,6 +144,14 @@ bool TestPebDestructorInvalidatesBoundDynamicTlsManager() {
     aml_asi::Win32ThreadContext thread_context(0U, 42U);
     CHECK(manager.RegisterThread(&thread_context) ==
           aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+
+    // A valid replacement PEB must not revive a manager whose original lease was lost.
+    aml_asi::Win32PebContext replacement_peb(&memory, 0x4a100000U);
+    CHECK(replacement_peb.Initialize() == aml_asi::Win32PebStatus::Success);
+    CHECK(manager.BindProcessPeb(&replacement_peb) ==
+          aml_asi::Win32DynamicTlsStatus::PebAccessFailed);
+    CHECK(replacement_peb.Destroy() == aml_asi::Win32PebStatus::Success);
+
     CHECK(manager.BindProcessPeb(nullptr) ==
           aml_asi::Win32DynamicTlsStatus::InvalidArgument);
     CHECK(memory.GetRegionCount() == 0U);
