@@ -530,10 +530,12 @@ public:
         Win32ThreadContext* thread,
         Win32TebContext* teb = nullptr) noexcept;
     Win32DynamicTlsStatus UnregisterThread(Win32ThreadContext* thread) noexcept;
+    // On failure, out_index is reset to TLS_OUT_OF_INDEXES (0xffffffff).
     Win32DynamicTlsStatus Allocate(Win32ThreadContext* thread,
                                    std::uint32_t* out_index) noexcept;
     Win32DynamicTlsStatus Free(Win32ThreadContext* thread,
                                std::uint32_t index) noexcept;
+    // On failure, out_value is reset to zero.
     Win32DynamicTlsStatus GetValue(Win32ThreadContext* thread,
                                    std::uint32_t index,
                                    std::uint32_t* out_value) noexcept;
