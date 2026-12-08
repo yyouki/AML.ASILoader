@@ -943,6 +943,8 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::BindProcessPeb(
     if (peb == nullptr || !peb->IsInitialized()) {
         return Win32DynamicTlsStatus::InvalidArgument;
     }
+    // A destroyed process PEB permanently invalidates this manager binding.
+    if (peb_binding_lost_) return Win32DynamicTlsStatus::PebAccessFailed;
     if (peb_ != nullptr) {
         return peb_ == peb ? Win32DynamicTlsStatus::Success
                            : Win32DynamicTlsStatus::InvalidArgument;
@@ -972,7 +974,6 @@ Win32DynamicTlsStatus Win32DynamicTlsManager::BindProcessPeb(
             : Win32DynamicTlsStatus::PebAccessFailed;
     }
     peb_ = peb;
-    peb_binding_lost_ = false;
     return Win32DynamicTlsStatus::Success;
 }
 
