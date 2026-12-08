@@ -1276,6 +1276,40 @@ bool Win32ModuleContext::BindProcessPeb(
     return true;
 }
 
+
+bool Win32ModuleContext::SetMappedModuleInitialized(
+    std::uint32_t module_handle, bool initialized) noexcept {
+    const auto module = std::find_if(
+        modules_.begin(), modules_.end(),
+        [module_handle](const RegisteredModule& item) {
+            return item.guest_base == module_handle;
+        });
+    if (module == modules_.end()) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
+
+    // Without a process PEB, retain the host-only compatibility behavior.
+    if (process_peb_ == nullptr) return true;
+    if (!process_peb_->IsInitialized()) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
+
+    if (process_peb_->SetLoaderModuleInitialized(
+            module_handle, initialized) != Win32PebLoaderStatus::Success) {
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorInvalidAddress);
+        }
+        return false;
+    }
+    return true;
+}
+
 Win32ModuleRegistrationStatus Win32ModuleContext::RegisterMappedModule(
     const char* module_name,
     const PeMappedImage& image,

@@ -16,7 +16,7 @@ Pe32DllLoadSession::Pe32DllLoadSession(
       static_tls_manager_(static_tls_manager),
       dynamic_tls_manager_(dynamic_tls_manager),
       process_peb_(process_peb),
-      lifecycle_(memory, backend) {}
+      lifecycle_(memory, backend, module_context) {}
 
 Pe32DllThreadLifecycleResult Pe32DllLoadSession::RegisterInitialThread(
     Win32TebContext* teb) noexcept {

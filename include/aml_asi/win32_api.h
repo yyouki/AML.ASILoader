@@ -190,6 +190,10 @@ public:
         std::uint32_t time_date_stamp) noexcept;
     Win32PebLoaderStatus UnregisterLoaderModule(
         std::uint32_t image_base) noexcept;
+    // Adds/removes the module's initialization-order link after process notifications.
+    // Repeated requests for the current state are idempotent.
+    Win32PebLoaderStatus SetLoaderModuleInitialized(
+        std::uint32_t image_base, bool initialized) noexcept;
     Win32PebTlsStatus AllocateTlsIndex(std::uint32_t* out_index) noexcept;
     Win32PebTlsStatus FreeTlsIndex(std::uint32_t index) noexcept;
     Win32PebTlsStatus IsTlsIndexAllocated(std::uint32_t index,
@@ -201,6 +205,7 @@ private:
         std::uint32_t image_base = 0U;
         std::uint32_t image_size = 0U;
         std::uint32_t entry_address = 0U;
+        bool initialized = false;
     };
 
     bool ReadTlsBit(std::uint32_t index, bool* out_allocated) const noexcept;
@@ -611,6 +616,9 @@ public:
     // Binds the module registry to the process-owned PEB loader lists.
     // The PEB must remain alive until every registered module is unregistered.
     bool BindProcessPeb(Win32PebContext* process_peb) noexcept;
+    // Mirrors successful DLL_PROCESS_ATTACH/DETACH transitions into the PEB.
+    bool SetMappedModuleInitialized(
+        std::uint32_t module_handle, bool initialized) noexcept;
 
     // Registers a PE image that the host has already mapped into guest memory.
     // Header bytes and every export RVA are checked against this guest memory.
