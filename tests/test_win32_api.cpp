@@ -3050,6 +3050,50 @@ bool TestWin32TebMirrorsInlineAndExpansionTlsSlots() {
     return true;
 }
 
+bool TestWin32TebClearTlsValuesValidatesExpansionBeforeMutation() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context(0U, 303U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 31U, 0x51100000U, 0x51101000U,
+        0x62100000U, 0x620f0000U);
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(teb.SetDynamicTlsValue(1U, 0x11223344U));
+    CHECK(teb.SetDynamicTlsValue(64U, 0xaabbccddU));
+
+    std::uint8_t expansion_bytes[sizeof(std::uint32_t)]{};
+    CHECK(memory.ReadBytes(
+              teb.GetTebAddress() + aml_asi::kWin32Teb32TlsExpansionSlotsOffset,
+              expansion_bytes, sizeof(expansion_bytes)) ==
+          aml_asi::GuestMemoryError::None);
+    const std::uint32_t expansion_address = LoadU32(expansion_bytes);
+    CHECK(expansion_address != 0U);
+
+    // A read-only expansion array must be rejected before inline values change.
+    aml_asi::GuestMemoryPermissions previous_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              expansion_address, aml_asi::kGuestMemoryPageSize,
+              aml_asi::kGuestMemoryRead, &previous_permissions) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(!teb.ClearDynamicTlsValues());
+
+    std::uint32_t value = 0U;
+    CHECK(teb.GetDynamicTlsValue(1U, &value) && value == 0x11223344U);
+    CHECK(teb.GetDynamicTlsValue(64U, &value) && value == 0xaabbccddU);
+
+    aml_asi::GuestMemoryPermissions ignored_permissions = 0U;
+    CHECK(memory.ProtectRange(
+              expansion_address, aml_asi::kGuestMemoryPageSize,
+              previous_permissions, &ignored_permissions) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(teb.ClearDynamicTlsValues());
+    CHECK(teb.GetDynamicTlsValue(1U, &value) && value == 0U);
+    CHECK(teb.GetDynamicTlsValue(64U, &value) && value == 0U);
+
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext first_context(0U, 401U);
@@ -3564,6 +3608,7 @@ int main() {
         !TestWin32StaticTlsManagerAllocatesModulesForEveryThread() ||
         !TestWin32StaticTlsManagerRollsBackPartialModuleAllocation() ||
         !TestWin32TebMirrorsInlineAndExpansionTlsSlots() ||
+        !TestWin32TebClearTlsValuesValidatesExpansionBeforeMutation() ||
         !TestWin32DynamicTlsManagerMirrorsValuesAcrossRegisteredTebs() ||
         !TestWin32PebTlsBitmapsDriveDynamicTlsAllocation() ||
         !TestWin32DynamicTlsManagerIsProcessScopedAndThreadIsolated() ||
@@ -3572,6 +3617,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (34 cases).\n";
+    std::cout << "All Win32 API tests passed (35 cases).\n";
     return 0;
 }
