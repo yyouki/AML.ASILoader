@@ -2715,6 +2715,41 @@ bool TestWin32TebInitializesGuestLayoutTlsAndFsState() {
     return true;
 }
 
+bool TestWin32TebFsGetterResetsOutputOnFailure() {
+    aml_asi::X86GuestMemory memory;
+    aml_asi::Win32ThreadContext thread_context(0U, 306U);
+    aml_asi::Win32TebContext teb(
+        &memory, &thread_context, 33U, 0x51100000U, 0x51101000U,
+        0x62100000U, 0x620f0000U);
+
+    // A TEB that has not been initialized must not preserve stale FS state.
+    aml_asi::X86SegmentRegisterState fs{0x1111U, 0x2222U, 0x33334444U,
+                                         0x55556666U};
+    CHECK(!teb.GetFsSegmentState(&fs));
+    CHECK(fs.selector == 0U);
+    CHECK(fs.attributes == 0U);
+    CHECK(fs.base == 0U);
+    CHECK(fs.limit == 0U);
+
+    CHECK(teb.Initialize() == aml_asi::Win32TebStatus::Success);
+    CHECK(teb.GetFsSegmentState(&fs));
+    CHECK(fs.selector == aml_asi::kWin32Teb32DefaultFsSelector);
+    CHECK(fs.base == teb.GetTebAddress());
+
+    CHECK(teb.Destroy() == aml_asi::Win32TebStatus::Success);
+
+    // The same zero-on-failure contract applies after teardown.
+    fs = aml_asi::X86SegmentRegisterState{
+        0xaaaaU, 0xbbbbU, 0xccccccccU, 0xddddddddU};
+    CHECK(!teb.GetFsSegmentState(&fs));
+    CHECK(fs.selector == 0U);
+    CHECK(fs.attributes == 0U);
+    CHECK(fs.base == 0U);
+    CHECK(fs.limit == 0U);
+    CHECK(memory.GetRegionCount() == 0U);
+    return true;
+}
+
 bool TestWin32TebDestroyUnmapsProtectedMappingFragments() {
     aml_asi::X86GuestMemory memory;
     aml_asi::Win32ThreadContext thread_context(0U, 305U);
@@ -3864,6 +3899,7 @@ int main() {
         !TestDependencyLoaderRollsBackAfterRegistrationFailure() ||
         !TestDependencyPlannerRejectsMissingCyclesAndAmbiguousCatalogs() ||
         !TestWin32TebInitializesGuestLayoutTlsAndFsState() ||
+        !TestWin32TebFsGetterResetsOutputOnFailure() ||
         !TestWin32TebRejectsInvalidRangesAndDuplicateThreadBinding() ||
         !TestWin32TebDestroyUnmapsProtectedMappingFragments() ||
         !TestWin32StaticTlsManagerResetsIndexOutputsOnFailure() ||
@@ -3881,6 +3917,6 @@ int main() {
         return 1;
     }
 
-    std::cout << "All Win32 API tests passed (39 cases).\n";
+    std::cout << "All Win32 API tests passed (40 cases).\n";
     return 0;
 }

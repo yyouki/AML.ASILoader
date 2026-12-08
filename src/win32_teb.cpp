@@ -1542,7 +1542,12 @@ std::uint32_t Win32TebContext::GetStaticTlsVectorAddress() const noexcept {
 
 bool Win32TebContext::GetFsSegmentState(
     X86SegmentRegisterState* out_state) const noexcept {
-    if (!initialized_ || out_state == nullptr) {
+    if (out_state == nullptr) {
+        return false;
+    }
+    // A failed query must not preserve stale guest FS segment state.
+    *out_state = X86SegmentRegisterState{};
+    if (!initialized_) {
         return false;
     }
     X86SegmentRegisterState state{};
