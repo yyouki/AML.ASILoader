@@ -124,7 +124,7 @@ Pe32DllThreadLifecycleResult Pe32DllLoadSession::AttachThread(
     const DllMainCallOptions& options) noexcept {
     Pe32DllThreadLifecycleResult result{};
     if (process_peb_binding_lost_) {
-        result.status = Pe32DllThreadLifecycleStatus::InvalidArgument;
+        result.status = Pe32DllThreadLifecycleStatus::ProcessPebBindingLost;
         return result;
     }
     if (!initial_thread_registered_ ||
