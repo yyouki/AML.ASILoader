@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace aml_asi {
@@ -196,6 +197,8 @@ GuestMemoryError X86GuestMemory::MapRegion(std::uint32_t base,
         regions_.push_back(std::move(region));
     } catch (const std::bad_alloc&) {
         return GuestMemoryError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestMemoryError::OutOfMemory;
     }
     return GuestMemoryError::None;
 }
@@ -229,6 +232,8 @@ GuestMemoryError X86GuestMemory::MapZeroed(std::uint32_t base,
         region.bytes.assign(size, 0);
         regions_.push_back(std::move(region));
     } catch (const std::bad_alloc&) {
+        return GuestMemoryError::OutOfMemory;
+    } catch (const std::length_error&) {
         return GuestMemoryError::OutOfMemory;
     }
     return GuestMemoryError::None;
@@ -482,12 +487,14 @@ GuestMemoryError X86GuestMemory::BuildPageMapPlan(
             plan.push_back(entry);
         }
 
-
+        // Publish only a complete plan; the caller's previous output survives allocation failure.
+        out_pages->swap(plan);
     } catch (const std::bad_alloc&) {
+        return GuestMemoryError::OutOfMemory;
+    } catch (const std::length_error&) {
         return GuestMemoryError::OutOfMemory;
     }
 
-    out_pages->swap(plan);
     return GuestMemoryError::None;
 }
 
