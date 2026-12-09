@@ -385,6 +385,9 @@ bool TestDispatcherRegistrationReportsAllocationFailures() {
     SetAllocationFailureCountdown(-1);
     CHECK(ordinal_result == aml_asi::GuestApiDispatcherError::OutOfMemory);
     CHECK(by_ordinal.GetHandlerCount() == 0U);
+    CHECK(std::string(aml_asi::GuestApiDispatcherErrorName(
+        aml_asi::GuestApiDispatcherError::OutOfMemory)) ==
+        "out of memory while registering guest API handler");
     return true;
 }
 
@@ -469,6 +472,9 @@ bool TestGuestStringReadersReportAllocationFailures() {
     CHECK(result.status == aml_asi::GuestApiDispatchStatus::Dispatched);
     CHECK(state.error == aml_asi::GuestApiStringReadError::OutOfMemory);
     CHECK(state.utf16.empty());
+    CHECK(std::string(aml_asi::GuestApiStringReadErrorName(
+        aml_asi::GuestApiStringReadError::OutOfMemory)) ==
+        "out of memory while reading guest string");
 
     CHECK(memory.UnmapRegion(kUtf16Base) == aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kStringBase) == aml_asi::GuestMemoryError::None);
