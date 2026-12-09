@@ -221,10 +221,15 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
 
     out_string->clear();
     return GuestApiStringReadError::Unterminated;
-}
     } catch (const std::bad_alloc&) {
+        if (out_string != nullptr) {
+            out_string->clear();
+        }
         return GuestApiStringReadError::OutOfMemory;
     } catch (const std::length_error&) {
+        if (out_string != nullptr) {
+            out_string->clear();
+        }
         return GuestApiStringReadError::OutOfMemory;
     }
 }
@@ -271,10 +276,15 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
 
     out_string->clear();
     return GuestApiStringReadError::Unterminated;
-}
     } catch (const std::bad_alloc&) {
+        if (out_string != nullptr) {
+            out_string->clear();
+        }
         return GuestApiStringReadError::OutOfMemory;
     } catch (const std::length_error&) {
+        if (out_string != nullptr) {
+            out_string->clear();
+        }
         return GuestApiStringReadError::OutOfMemory;
     }
 }
@@ -329,7 +339,6 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
     entry.user_data = user_data;
     entries_.push_back(std::move(entry));
     return GuestApiDispatcherError::None;
-}
     } catch (const std::bad_alloc&) {
         return GuestApiDispatcherError::OutOfMemory;
     } catch (const std::length_error&) {
@@ -385,7 +394,6 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByOrdinal(
     entry.by_ordinal = true;
     entries_.push_back(std::move(entry));
     return GuestApiDispatcherError::None;
-}
     } catch (const std::bad_alloc&) {
         return GuestApiDispatcherError::OutOfMemory;
     } catch (const std::length_error&) {
