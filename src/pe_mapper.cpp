@@ -697,6 +697,7 @@ const char* PeMapErrorName(PeMapError error) noexcept {
         case PeMapError::MalformedTlsDirectory: return "malformed PE32 TLS directory";
         case PeMapError::InvalidTlsAddress: return "TLS address is outside the mapped image or required section permissions";
         case PeMapError::TooManyTlsCallbacks: return "TLS callback array exceeds the safety limit or is unterminated";
+        case PeMapError::OutOfMemory: return "out of memory while mapping or binding PE image";
     }
     return "unknown PE mapper error";
 }
