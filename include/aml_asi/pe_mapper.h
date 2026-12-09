@@ -76,7 +76,7 @@ struct PeMappedImage {
 
 // Maps headers and sections, applies PE32 HIGHLOW relocations, and records
 // imported symbols. No guest or host code is executed by this function.
-// Returns OutOfMemory if internal storage allocation fails and clears out_image.
+// A non-null out_image is cleared on invalid arguments and OutOfMemory.
 PeMapError MapPe32Image(const std::uint8_t* file_data,
                         std::size_t file_size,
                         std::uint32_t guest_base,
