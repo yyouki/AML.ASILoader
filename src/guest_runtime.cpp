@@ -277,6 +277,9 @@ GuestMemoryError X86GuestMemory::ProtectRange(
     std::size_t size,
     GuestMemoryPermissions permissions,
     GuestMemoryPermissions* out_previous_permissions) {
+    if (out_previous_permissions != nullptr) {
+        *out_previous_permissions = 0U;
+    }
     if (base == 0U || size == 0U || out_previous_permissions == nullptr ||
         (permissions & static_cast<GuestMemoryPermissions>(~kKnownPermissions)) != 0U) {
         return GuestMemoryError::InvalidArgument;
@@ -372,7 +375,11 @@ std::size_t X86GuestMemory::GetRegionCount() const noexcept {
 bool X86GuestMemory::GetRegionInfo(
     std::size_t index,
     GuestMemoryRegionInfo* out_info) const noexcept {
-    if (out_info == nullptr || index >= regions_.size()) {
+    if (out_info == nullptr) {
+        return false;
+    }
+    *out_info = GuestMemoryRegionInfo{};
+    if (index >= regions_.size()) {
         return false;
     }
 
