@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace aml_asi {
@@ -187,11 +188,15 @@ GuestMemoryError X86GuestMemory::MapRegion(std::uint32_t base,
         }
     }
 
-    Region region{};
-    region.base = base;
-    region.permissions = permissions;
-    region.bytes.assign(data, data + size);
-    regions_.push_back(std::move(region));
+    try {
+        Region region{};
+        region.base = base;
+        region.permissions = permissions;
+        region.bytes.assign(data, data + size);
+        regions_.push_back(std::move(region));
+    } catch (const std::bad_alloc&) {
+        return GuestMemoryError::OutOfMemory;
+    }
     return GuestMemoryError::None;
 }
 
@@ -217,11 +222,15 @@ GuestMemoryError X86GuestMemory::MapZeroed(std::uint32_t base,
         }
     }
 
-    Region region{};
-    region.base = base;
-    region.permissions = permissions;
-    region.bytes.assign(size, 0);
-    regions_.push_back(std::move(region));
+    try {
+        Region region{};
+        region.base = base;
+        region.permissions = permissions;
+        region.bytes.assign(size, 0);
+        regions_.push_back(std::move(region));
+    } catch (const std::bad_alloc&) {
+        return GuestMemoryError::OutOfMemory;
+    }
     return GuestMemoryError::None;
 }
 
@@ -396,80 +405,86 @@ GuestMemoryError X86GuestMemory::BuildPageMapPlan(
         return GuestMemoryError::InvalidArgument;
     }
 
-    // Work on a temporary list so callers never receive a partial plan.
-    std::vector<std::uint32_t> page_bases;
-    for (const Region& region : regions_) {
-        const std::uint64_t region_begin = region.base;
-        const std::uint64_t region_end = region_begin + region.bytes.size();
-        const std::uint64_t page_mask =
-            ~(static_cast<std::uint64_t>(kGuestMemoryPageSize) - 1U);
-        const std::uint64_t first_page = region_begin & page_mask;
-        const std::uint64_t last_page = (region_end - 1U) & page_mask;
-
-        for (std::uint64_t page = first_page; page <= last_page;
-             page += kGuestMemoryPageSize) {
-            page_bases.push_back(static_cast<std::uint32_t>(page));
-        }
-    }
-
-    std::sort(page_bases.begin(), page_bases.end());
-    page_bases.erase(std::unique(page_bases.begin(), page_bases.end()),
-                     page_bases.end());
-
-    std::vector<GuestMemoryPagePlanEntry> plan;
-    plan.reserve(page_bases.size());
-
-    for (const std::uint32_t page_base : page_bases) {
-        const std::uint64_t page_begin = page_base;
-        const std::uint64_t page_end = page_begin + kGuestMemoryPageSize;
-
-        std::vector<const Region*> intersecting_regions;
+    try {
+        // Work on a temporary list so callers never receive a partial plan.
+        std::vector<std::uint32_t> page_bases;
         for (const Region& region : regions_) {
             const std::uint64_t region_begin = region.base;
             const std::uint64_t region_end = region_begin + region.bytes.size();
-            if (region_begin < page_end && page_begin < region_end) {
-                intersecting_regions.push_back(&region);
+            const std::uint64_t page_mask =
+                ~(static_cast<std::uint64_t>(kGuestMemoryPageSize) - 1U);
+            const std::uint64_t first_page = region_begin & page_mask;
+            const std::uint64_t last_page = (region_end - 1U) & page_mask;
+
+            for (std::uint64_t page = first_page; page <= last_page;
+                 page += kGuestMemoryPageSize) {
+                page_bases.push_back(static_cast<std::uint32_t>(page));
             }
         }
-        std::sort(intersecting_regions.begin(), intersecting_regions.end(),
-                  [](const Region* left, const Region* right) {
-                      return left->base < right->base;
-                  });
 
-        GuestMemoryPagePlanEntry entry{};
-        entry.base = page_base;
-        std::uint64_t covered_until = page_begin;
-        bool first_permissions_seen = false;
-        GuestMemoryPermissions first_permissions = 0;
+        std::sort(page_bases.begin(), page_bases.end());
+        page_bases.erase(std::unique(page_bases.begin(), page_bases.end()),
+                         page_bases.end());
 
-        for (const Region* region : intersecting_regions) {
-            const std::uint64_t region_begin = region->base;
-            const std::uint64_t region_end = region_begin + region->bytes.size();
-            const std::uint64_t covered_begin = std::max(page_begin, region_begin);
-            const std::uint64_t covered_end = std::min(page_end, region_end);
+        std::vector<GuestMemoryPagePlanEntry> plan;
+        plan.reserve(page_bases.size());
 
-            if (covered_begin != covered_until) {
-                // A gap or unexpected overlap means page permissions alone
-                // cannot model the exact byte-level guest address space.
+        for (const std::uint32_t page_base : page_bases) {
+            const std::uint64_t page_begin = page_base;
+            const std::uint64_t page_end = page_begin + kGuestMemoryPageSize;
+
+            std::vector<const Region*> intersecting_regions;
+            for (const Region& region : regions_) {
+                const std::uint64_t region_begin = region.base;
+                const std::uint64_t region_end = region_begin + region.bytes.size();
+                if (region_begin < page_end && page_begin < region_end) {
+                    intersecting_regions.push_back(&region);
+                }
+            }
+            std::sort(intersecting_regions.begin(), intersecting_regions.end(),
+                      [](const Region* left, const Region* right) {
+                          return left->base < right->base;
+                      });
+
+            GuestMemoryPagePlanEntry entry{};
+            entry.base = page_base;
+            std::uint64_t covered_until = page_begin;
+            bool first_permissions_seen = false;
+            GuestMemoryPermissions first_permissions = 0;
+
+            for (const Region* region : intersecting_regions) {
+                const std::uint64_t region_begin = region->base;
+                const std::uint64_t region_end = region_begin + region->bytes.size();
+                const std::uint64_t covered_begin = std::max(page_begin, region_begin);
+                const std::uint64_t covered_end = std::min(page_end, region_end);
+
+                if (covered_begin != covered_until) {
+                    // A gap or unexpected overlap means page permissions alone
+                    // cannot model the exact byte-level guest address space.
+                    entry.requires_access_validation = true;
+                }
+
+                if (!first_permissions_seen) {
+                    first_permissions = region->permissions;
+                    first_permissions_seen = true;
+                } else if (region->permissions != first_permissions) {
+                    entry.requires_access_validation = true;
+                }
+
+                entry.permissions = static_cast<GuestMemoryPermissions>(
+                    entry.permissions | region->permissions);
+                covered_until = covered_end;
+            }
+
+            if (!first_permissions_seen || covered_until != page_end) {
                 entry.requires_access_validation = true;
             }
-
-            if (!first_permissions_seen) {
-                first_permissions = region->permissions;
-                first_permissions_seen = true;
-            } else if (region->permissions != first_permissions) {
-                entry.requires_access_validation = true;
-            }
-
-            entry.permissions = static_cast<GuestMemoryPermissions>(
-                entry.permissions | region->permissions);
-            covered_until = covered_end;
+            plan.push_back(entry);
         }
 
-        if (!first_permissions_seen || covered_until != page_end) {
-            entry.requires_access_validation = true;
-        }
-        plan.push_back(entry);
+
+    } catch (const std::bad_alloc&) {
+        return GuestMemoryError::OutOfMemory;
     }
 
     out_pages->swap(plan);
