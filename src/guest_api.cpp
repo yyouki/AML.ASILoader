@@ -3,6 +3,8 @@
 #include "aml_asi/guest_runtime.h"
 
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace aml_asi {
@@ -97,27 +99,33 @@ GuestApiRegistryError GuestApiRegistry::RegisterByName(
         return GuestApiRegistryError::InvalidGuestAddress;
     }
 
-    const std::string normalized_library_name = NormalizeLibraryName(library_name);
-    for (const Entry& entry : entries_) {
-        if (!entry.by_ordinal &&
-            entry.normalized_library_name == normalized_library_name &&
-            entry.function_name == function_name) {
-            return entry.guest_address == guest_address
-                       ? GuestApiRegistryError::None
-                       : GuestApiRegistryError::DuplicateSymbol;
+    try {
+        const std::string normalized_library_name = NormalizeLibraryName(library_name);
+        for (const Entry& entry : entries_) {
+            if (!entry.by_ordinal &&
+                entry.normalized_library_name == normalized_library_name &&
+                entry.function_name == function_name) {
+                return entry.guest_address == guest_address
+                           ? GuestApiRegistryError::None
+                           : GuestApiRegistryError::DuplicateSymbol;
+            }
         }
-    }
 
-    if (entries_.size() >= kMaximumGuestApiEntries) {
-        return GuestApiRegistryError::CapacityExceeded;
-    }
+        if (entries_.size() >= kMaximumGuestApiEntries) {
+            return GuestApiRegistryError::CapacityExceeded;
+        }
 
-    Entry entry{};
-    entry.normalized_library_name = normalized_library_name;
-    entry.function_name = function_name;
-    entry.guest_address = guest_address;
-    entries_.push_back(std::move(entry));
-    return GuestApiRegistryError::None;
+        Entry entry{};
+        entry.normalized_library_name = normalized_library_name;
+        entry.function_name = function_name;
+        entry.guest_address = guest_address;
+        entries_.push_back(std::move(entry));
+        return GuestApiRegistryError::None;
+    } catch (const std::bad_alloc&) {
+        return GuestApiRegistryError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiRegistryError::OutOfMemory;
+    }
 }
 
 GuestApiRegistryError GuestApiRegistry::RegisterByOrdinal(
@@ -131,28 +139,34 @@ GuestApiRegistryError GuestApiRegistry::RegisterByOrdinal(
         return GuestApiRegistryError::InvalidGuestAddress;
     }
 
-    const std::string normalized_library_name = NormalizeLibraryName(library_name);
-    for (const Entry& entry : entries_) {
-        if (entry.by_ordinal &&
-            entry.normalized_library_name == normalized_library_name &&
-            entry.ordinal == ordinal) {
-            return entry.guest_address == guest_address
-                       ? GuestApiRegistryError::None
-                       : GuestApiRegistryError::DuplicateSymbol;
+    try {
+        const std::string normalized_library_name = NormalizeLibraryName(library_name);
+        for (const Entry& entry : entries_) {
+            if (entry.by_ordinal &&
+                entry.normalized_library_name == normalized_library_name &&
+                entry.ordinal == ordinal) {
+                return entry.guest_address == guest_address
+                           ? GuestApiRegistryError::None
+                           : GuestApiRegistryError::DuplicateSymbol;
+            }
         }
-    }
 
-    if (entries_.size() >= kMaximumGuestApiEntries) {
-        return GuestApiRegistryError::CapacityExceeded;
-    }
+        if (entries_.size() >= kMaximumGuestApiEntries) {
+            return GuestApiRegistryError::CapacityExceeded;
+        }
 
-    Entry entry{};
-    entry.normalized_library_name = normalized_library_name;
-    entry.ordinal = ordinal;
-    entry.guest_address = guest_address;
-    entry.by_ordinal = true;
-    entries_.push_back(std::move(entry));
-    return GuestApiRegistryError::None;
+        Entry entry{};
+        entry.normalized_library_name = normalized_library_name;
+        entry.ordinal = ordinal;
+        entry.guest_address = guest_address;
+        entry.by_ordinal = true;
+        entries_.push_back(std::move(entry));
+        return GuestApiRegistryError::None;
+    } catch (const std::bad_alloc&) {
+        return GuestApiRegistryError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiRegistryError::OutOfMemory;
+    }
 }
 
 bool GuestApiRegistry::Resolve(const char* library_name,
@@ -234,30 +248,36 @@ GuestApiThunkError GuestApiThunkTable::AddByName(
         return argument_error;
     }
 
-    const std::string normalized_library_name = NormalizeLibraryName(library_name);
-    for (const Entry& entry : entries_) {
-        if (!entry.by_ordinal &&
-            entry.normalized_library_name == normalized_library_name &&
-            entry.function_name == function_name) {
-            return entry.calling_convention == calling_convention &&
-                           entry.argument_bytes == argument_bytes
-                       ? GuestApiThunkError::None
-                       : GuestApiThunkError::DuplicateSymbol;
+    try {
+        const std::string normalized_library_name = NormalizeLibraryName(library_name);
+        for (const Entry& entry : entries_) {
+            if (!entry.by_ordinal &&
+                entry.normalized_library_name == normalized_library_name &&
+                entry.function_name == function_name) {
+                return entry.calling_convention == calling_convention &&
+                               entry.argument_bytes == argument_bytes
+                           ? GuestApiThunkError::None
+                           : GuestApiThunkError::DuplicateSymbol;
+            }
         }
-    }
 
-    if (entries_.size() >= kMaximumGuestApiEntries) {
-        return GuestApiThunkError::CapacityExceeded;
-    }
+        if (entries_.size() >= kMaximumGuestApiEntries) {
+            return GuestApiThunkError::CapacityExceeded;
+        }
 
-    Entry entry{};
-    entry.library_name = library_name;
-    entry.normalized_library_name = normalized_library_name;
-    entry.function_name = function_name;
-    entry.argument_bytes = argument_bytes;
-    entry.calling_convention = calling_convention;
-    entries_.push_back(std::move(entry));
-    return GuestApiThunkError::None;
+        Entry entry{};
+        entry.library_name = library_name;
+        entry.normalized_library_name = normalized_library_name;
+        entry.function_name = function_name;
+        entry.argument_bytes = argument_bytes;
+        entry.calling_convention = calling_convention;
+        entries_.push_back(std::move(entry));
+        return GuestApiThunkError::None;
+    } catch (const std::bad_alloc&) {
+        return GuestApiThunkError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiThunkError::OutOfMemory;
+    }
 }
 
 GuestApiThunkError GuestApiThunkTable::AddByOrdinal(
@@ -278,31 +298,37 @@ GuestApiThunkError GuestApiThunkTable::AddByOrdinal(
         return argument_error;
     }
 
-    const std::string normalized_library_name = NormalizeLibraryName(library_name);
-    for (const Entry& entry : entries_) {
-        if (entry.by_ordinal &&
-            entry.normalized_library_name == normalized_library_name &&
-            entry.ordinal == ordinal) {
-            return entry.calling_convention == calling_convention &&
-                           entry.argument_bytes == argument_bytes
-                       ? GuestApiThunkError::None
-                       : GuestApiThunkError::DuplicateSymbol;
+    try {
+        const std::string normalized_library_name = NormalizeLibraryName(library_name);
+        for (const Entry& entry : entries_) {
+            if (entry.by_ordinal &&
+                entry.normalized_library_name == normalized_library_name &&
+                entry.ordinal == ordinal) {
+                return entry.calling_convention == calling_convention &&
+                               entry.argument_bytes == argument_bytes
+                           ? GuestApiThunkError::None
+                           : GuestApiThunkError::DuplicateSymbol;
+            }
         }
-    }
 
-    if (entries_.size() >= kMaximumGuestApiEntries) {
-        return GuestApiThunkError::CapacityExceeded;
-    }
+        if (entries_.size() >= kMaximumGuestApiEntries) {
+            return GuestApiThunkError::CapacityExceeded;
+        }
 
-    Entry entry{};
-    entry.library_name = library_name;
-    entry.normalized_library_name = normalized_library_name;
-    entry.ordinal = ordinal;
-    entry.argument_bytes = argument_bytes;
-    entry.calling_convention = calling_convention;
-    entry.by_ordinal = true;
-    entries_.push_back(std::move(entry));
-    return GuestApiThunkError::None;
+        Entry entry{};
+        entry.library_name = library_name;
+        entry.normalized_library_name = normalized_library_name;
+        entry.ordinal = ordinal;
+        entry.argument_bytes = argument_bytes;
+        entry.calling_convention = calling_convention;
+        entry.by_ordinal = true;
+        entries_.push_back(std::move(entry));
+        return GuestApiThunkError::None;
+    } catch (const std::bad_alloc&) {
+        return GuestApiThunkError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiThunkError::OutOfMemory;
+    }
 }
 
 GuestApiThunkError GuestApiThunkTable::Build(X86GuestMemory* memory,
@@ -332,64 +358,75 @@ GuestApiThunkError GuestApiThunkTable::Build(X86GuestMemory* memory,
         return GuestApiThunkError::AddressOverflow;
     }
 
-    // INT3 is the default guard byte; each stub receives an aligned UD2
-    // immediately after RET so accidental fall-through faults deterministically.
-    std::vector<std::uint8_t> code(mapped_size, 0xccU);
-    GuestApiRegistry candidate_registry;
-    for (std::size_t index = 0; index < entries_.size(); ++index) {
-        const Entry& entry = entries_[index];
-        const std::size_t offset = index * kGuestApiThunkSize;
-        code[offset] = 0xcdU;  // INT imm8: backend-specific guest API trap.
-        code[offset + 1U] = kGuestApiTrapVector;
+    try {
+        // INT3 is the default guard byte; each stub receives an aligned UD2
+        // immediately after RET so accidental fall-through faults deterministically.
+        std::vector<std::uint8_t> code(mapped_size, 0xccU);
+        GuestApiRegistry candidate_registry;
+        for (std::size_t index = 0; index < entries_.size(); ++index) {
+            const Entry& entry = entries_[index];
+            const std::size_t offset = index * kGuestApiThunkSize;
+            code[offset] = 0xcdU;  // INT imm8: backend-specific guest API trap.
+            code[offset + 1U] = kGuestApiTrapVector;
 
-        if (entry.calling_convention == GuestApiCallingConvention::Stdcall) {
-            code[offset + 2U] = 0xc2U;  // RET imm16 performs stdcall cleanup.
-            code[offset + 3U] = static_cast<std::uint8_t>(entry.argument_bytes & 0xffU);
-            code[offset + 4U] = static_cast<std::uint8_t>(
-                (entry.argument_bytes >> 8U) & 0xffU);
-            code[offset + 5U] = 0x0fU;  // UD2 guard after stdcall RET imm16.
-            code[offset + 6U] = 0x0bU;
-        } else {
-            code[offset + 2U] = 0xc3U;  // RET leaves cdecl cleanup to the caller.
-            code[offset + 3U] = 0x0fU;  // UD2 guard after cdecl RET.
-            code[offset + 4U] = 0x0bU;
+            if (entry.calling_convention == GuestApiCallingConvention::Stdcall) {
+                code[offset + 2U] = 0xc2U;  // RET imm16 performs stdcall cleanup.
+                code[offset + 3U] = static_cast<std::uint8_t>(entry.argument_bytes & 0xffU);
+                code[offset + 4U] = static_cast<std::uint8_t>(
+                    (entry.argument_bytes >> 8U) & 0xffU);
+                code[offset + 5U] = 0x0fU;  // UD2 guard after stdcall RET imm16.
+                code[offset + 6U] = 0x0bU;
+            } else {
+                code[offset + 2U] = 0xc3U;  // RET leaves cdecl cleanup to the caller.
+                code[offset + 3U] = 0x0fU;  // UD2 guard after cdecl RET.
+                code[offset + 4U] = 0x0bU;
+            }
+
+            const std::uint64_t address =
+                static_cast<std::uint64_t>(guest_base) + offset;
+            if (address > std::numeric_limits<std::uint32_t>::max()) {
+                return GuestApiThunkError::AddressOverflow;
+            }
+
+            const GuestApiRegistryError registry_error = entry.by_ordinal
+                ? candidate_registry.RegisterByOrdinal(
+                      entry.library_name.c_str(), entry.ordinal,
+                      static_cast<std::uint32_t>(address))
+                : candidate_registry.RegisterByName(
+                      entry.library_name.c_str(), entry.function_name.c_str(),
+                      static_cast<std::uint32_t>(address));
+            if (registry_error == GuestApiRegistryError::OutOfMemory) {
+                return GuestApiThunkError::OutOfMemory;
+            }
+            if (registry_error != GuestApiRegistryError::None) {
+                return registry_error == GuestApiRegistryError::CapacityExceeded
+                           ? GuestApiThunkError::CapacityExceeded
+                           : GuestApiThunkError::InvalidArgument;
+            }
         }
 
-        const std::uint64_t address =
-            static_cast<std::uint64_t>(guest_base) + offset;
-        if (address > std::numeric_limits<std::uint32_t>::max()) {
-            return GuestApiThunkError::AddressOverflow;
+        const GuestMemoryError map_error =
+            memory->MapRegion(guest_base, code.data(), code.size(),
+                              kGuestMemoryRead | kGuestMemoryExecute);
+        if (map_error != GuestMemoryError::None) {
+            if (out_memory_error != nullptr) {
+                *out_memory_error = map_error;
+            }
+            return map_error == GuestMemoryError::OutOfMemory
+                       ? GuestApiThunkError::OutOfMemory
+                       : GuestApiThunkError::MemoryMappingFailed;
         }
 
-        const GuestApiRegistryError registry_error = entry.by_ordinal
-            ? candidate_registry.RegisterByOrdinal(
-                  entry.library_name.c_str(), entry.ordinal,
-                  static_cast<std::uint32_t>(address))
-            : candidate_registry.RegisterByName(
-                  entry.library_name.c_str(), entry.function_name.c_str(),
-                  static_cast<std::uint32_t>(address));
-        if (registry_error != GuestApiRegistryError::None) {
-            return registry_error == GuestApiRegistryError::CapacityExceeded
-                       ? GuestApiThunkError::CapacityExceeded
-                       : GuestApiThunkError::InvalidArgument;
-        }
+        registry_ = std::move(candidate_registry);
+        guest_base_ = guest_base;
+        mapped_size_ = mapped_size;
+        built_ = true;
+        return GuestApiThunkError::None;
+    } catch (const std::bad_alloc&) {
+        return GuestApiThunkError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiThunkError::OutOfMemory;
     }
-
-    const GuestMemoryError map_error =
-        memory->MapRegion(guest_base, code.data(), code.size(),
-                          kGuestMemoryRead | kGuestMemoryExecute);
-    if (map_error != GuestMemoryError::None) {
-        if (out_memory_error != nullptr) {
-            *out_memory_error = map_error;
-        }
-        return GuestApiThunkError::MemoryMappingFailed;
-    }
-
-    registry_ = std::move(candidate_registry);
-    guest_base_ = guest_base;
-    mapped_size_ = mapped_size;
-    built_ = true;
-    return GuestApiThunkError::None;
 }
 
 GuestApiThunkError GuestApiThunkTable::Unmap(
@@ -531,6 +568,7 @@ const char* GuestApiRegistryErrorName(GuestApiRegistryError error) noexcept {
         case GuestApiRegistryError::InvalidGuestAddress: return "guest API address must be nonzero";
         case GuestApiRegistryError::DuplicateSymbol: return "import symbol already has a different guest address";
         case GuestApiRegistryError::CapacityExceeded: return "guest API registry capacity exceeded";
+        case GuestApiRegistryError::OutOfMemory: return "out of memory while updating guest API registry";
     }
     return "unknown guest API registry error";
 }
@@ -551,6 +589,7 @@ const char* GuestApiThunkErrorName(GuestApiThunkError error) noexcept {
         case GuestApiThunkError::NotBuilt: return "API thunk table has not been built";
         case GuestApiThunkError::MemoryMappingFailed: return "unable to map API thunk code into guest memory";
         case GuestApiThunkError::MemoryUnmappingFailed: return "unable to unmap API thunk code from guest memory";
+        case GuestApiThunkError::OutOfMemory: return "out of memory while preparing guest API thunks";
     }
     return "unknown API thunk error";
 }

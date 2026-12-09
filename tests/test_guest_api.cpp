@@ -1,10 +1,52 @@
 #include "aml_asi/guest_api.h"
 #include "aml_asi/guest_runtime.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <new>
 #include <string>
 #include <vector>
+
+namespace {
+std::ptrdiff_t g_allocation_failure_countdown = -1;
+}
+
+// Deterministic allocation fault injection for the guest API exception tests.
+void* operator new(std::size_t size) {
+    if (g_allocation_failure_countdown == 0) {
+        g_allocation_failure_countdown = -1;
+        throw std::bad_alloc();
+    }
+    if (g_allocation_failure_countdown > 0) {
+        --g_allocation_failure_countdown;
+    }
+    if (void* memory = std::malloc(size == 0U ? 1U : size)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -15,6 +57,10 @@ namespace {
         return false; \
     } \
 } while (false)
+
+void SetAllocationFailureCountdown(std::ptrdiff_t successful_allocations) {
+    g_allocation_failure_countdown = successful_allocations;
+}
 
 std::uint32_t ReadU32(const std::vector<std::uint8_t>& bytes,
                       std::size_t offset) {
@@ -88,6 +134,95 @@ bool TestRegistrationValidationAndDuplicateProtection() {
     CHECK(registry.RegisterByName("kernel32.dll", "api", 0x70000004U) ==
           aml_asi::GuestApiRegistryError::None);
     CHECK(registry.GetEntryCount() == 2U);
+    return true;
+}
+
+
+bool TestRegistryReportsAllocationFailures() {
+    constexpr char kLongLibraryName[] =
+        "very_long_guest_api_library_name_for_allocation_testing.dll";
+
+    aml_asi::GuestApiRegistry by_name;
+    SetAllocationFailureCountdown(0);
+    const auto name_result =
+        by_name.RegisterByName(kLongLibraryName, "GetTickCount", 0x70001000U);
+    SetAllocationFailureCountdown(-1);
+    CHECK(name_result == aml_asi::GuestApiRegistryError::OutOfMemory);
+    CHECK(by_name.GetEntryCount() == 0U);
+
+    aml_asi::GuestApiRegistry by_ordinal;
+    SetAllocationFailureCountdown(0);
+    const auto ordinal_result =
+        by_ordinal.RegisterByOrdinal(kLongLibraryName, 17U, 0x70002000U);
+    SetAllocationFailureCountdown(-1);
+    CHECK(ordinal_result == aml_asi::GuestApiRegistryError::OutOfMemory);
+    CHECK(by_ordinal.GetEntryCount() == 0U);
+    return true;
+}
+
+bool TestThunkRegistrationReportsAllocationFailures() {
+    constexpr char kLongLibraryName[] =
+        "very_long_guest_api_library_name_for_allocation_testing.dll";
+
+    aml_asi::GuestApiThunkTable by_name;
+    SetAllocationFailureCountdown(0);
+    const auto name_result = by_name.AddByName(
+        kLongLibraryName, "GetTickCount",
+        aml_asi::GuestApiCallingConvention::Stdcall);
+    SetAllocationFailureCountdown(-1);
+    CHECK(name_result == aml_asi::GuestApiThunkError::OutOfMemory);
+    CHECK(by_name.GetThunkCount() == 0U);
+
+    aml_asi::GuestApiThunkTable by_ordinal;
+    SetAllocationFailureCountdown(0);
+    const auto ordinal_result = by_ordinal.AddByOrdinal(
+        kLongLibraryName, 17U,
+        aml_asi::GuestApiCallingConvention::Stdcall);
+    SetAllocationFailureCountdown(-1);
+    CHECK(ordinal_result == aml_asi::GuestApiThunkError::OutOfMemory);
+    CHECK(by_ordinal.GetThunkCount() == 0U);
+    return true;
+}
+
+bool TestThunkBuildReportsAllocationFailuresAtomically() {
+    constexpr char kLongLibraryName[] =
+        "very_long_guest_api_library_name_for_allocation_testing.dll";
+
+    aml_asi::GuestApiThunkTable table;
+    CHECK(table.AddByName(
+              kLongLibraryName, "GetTickCount",
+              aml_asi::GuestApiCallingConvention::Stdcall) ==
+          aml_asi::GuestApiThunkError::None);
+
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kThunkBase = 0x73500000U;
+    aml_asi::GuestMemoryError memory_error = aml_asi::GuestMemoryError::Overlap;
+
+    // The code buffer allocation fails before any guest mapping is attempted.
+    SetAllocationFailureCountdown(0);
+    const auto code_result = table.Build(&memory, kThunkBase, &memory_error);
+    SetAllocationFailureCountdown(-1);
+    CHECK(code_result == aml_asi::GuestApiThunkError::OutOfMemory);
+    CHECK(memory_error == aml_asi::GuestMemoryError::None);
+    CHECK(!table.IsBuilt());
+    CHECK(memory.GetRegionCount() == 0U);
+
+    // The code buffer succeeds, then candidate registry normalization fails.
+    SetAllocationFailureCountdown(1);
+    const auto registry_result = table.Build(&memory, kThunkBase, &memory_error);
+    SetAllocationFailureCountdown(-1);
+    CHECK(registry_result == aml_asi::GuestApiThunkError::OutOfMemory);
+    CHECK(memory_error == aml_asi::GuestMemoryError::None);
+    CHECK(!table.IsBuilt());
+    CHECK(memory.GetRegionCount() == 0U);
+
+    // A later retry succeeds and produces the same single executable mapping.
+    CHECK(table.Build(&memory, kThunkBase, &memory_error) ==
+          aml_asi::GuestApiThunkError::None);
+    CHECK(table.IsBuilt());
+    CHECK(memory_error == aml_asi::GuestMemoryError::None);
+    CHECK(memory.GetRegionCount() == 1U);
+    CHECK(table.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
     return true;
 }
 
@@ -412,6 +547,9 @@ int main() {
         TestNameResolutionUsesWindowsModuleCaseRules() &&
         TestOrdinalResolutionAndAliases() &&
         TestRegistrationValidationAndDuplicateProtection() &&
+        TestRegistryReportsAllocationFailures() &&
+        TestThunkRegistrationReportsAllocationFailures() &&
+        TestThunkBuildReportsAllocationFailuresAtomically() &&
         TestImportBindingUsesGuestOnlyAddresses() &&
         TestThunkTableBuildsCdeclAndStdcallStubs() &&
         TestThunkInfoOutputsResetOnFailure() &&
@@ -426,6 +564,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All guest API registry/thunk tests passed (13 cases).\n";
+    std::cout << "All guest API registry/thunk tests passed (16 cases).\n";
     return 0;
 }
