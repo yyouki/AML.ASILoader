@@ -459,6 +459,8 @@ bool TestMapperInvalidArgumentsClearOutput() {
         image.tls.template_end_rva = 0x2004U;
         image.tls.index_rva = 0x2010U;
         image.tls.callbacks_array_rva = 0x2020U;
+        image.tls.size_of_zero_fill = 8U;
+        image.tls.characteristics = 0x00500000U;
         image.tls.callback_rvas.push_back(0x1000U);
         image.info.machine = 0x014cU;
         image.info.section_count = 3U;
@@ -466,8 +468,11 @@ bool TestMapperInvalidArgumentsClearOutput() {
         image.info.timestamp = 0x12345678U;
         image.info.entry_point_rva = 0x1000U;
         image.info.image_base = 0x00400000U;
+        image.info.section_alignment = 0x1000U;
+        image.info.file_alignment = 0x200U;
         image.info.image_size = 0x4000U;
         image.info.headers_size = 0x200U;
+        image.info.section_table_offset = 0x178U;
         image.info.export_directory = {0x2100U, 0x100U};
         image.info.import_directory = {0x2200U, 0x100U};
         image.info.relocation_directory = {0x3000U, 0x100U};
