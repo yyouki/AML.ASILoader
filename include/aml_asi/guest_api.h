@@ -139,6 +139,7 @@ public:
 
     // eip_after_trap must be the x86 EIP immediately following INT F1.
     // Returned string pointers remain valid while this table is not modified.
+    // On failure with a non-null output, resets out_info to a zeroed structure.
     bool ResolveTrap(std::uint32_t eip_after_trap,
                      GuestApiThunkInfo* out_info) const noexcept;
 
@@ -151,6 +152,7 @@ public:
                           std::uint16_t ordinal,
                           std::uint32_t* out_guest_address) const noexcept;
 
+    // On failure with a non-null output, resets out_info to a zeroed structure.
     bool GetThunkInfo(std::size_t index,
                       GuestApiThunkInfo* out_info) const noexcept;
 

@@ -430,7 +430,12 @@ PeMapError GuestApiThunkTable::BindImports(PeMappedImage* image) {
 
 bool GuestApiThunkTable::GetThunkInfo(std::size_t index,
                                       GuestApiThunkInfo* out_info) const noexcept {
-    if (!built_ || out_info == nullptr || index >= entries_.size()) {
+    if (out_info == nullptr) {
+        return false;
+    }
+    // Failed metadata lookups must not retain a previous thunk record.
+    *out_info = GuestApiThunkInfo{};
+    if (!built_ || index >= entries_.size()) {
         return false;
     }
 
@@ -453,7 +458,12 @@ bool GuestApiThunkTable::GetThunkInfo(std::size_t index,
 
 bool GuestApiThunkTable::ResolveTrap(std::uint32_t eip_after_trap,
                                      GuestApiThunkInfo* out_info) const noexcept {
-    if (!built_ || out_info == nullptr || eip_after_trap < 2U) {
+    if (out_info == nullptr) {
+        return false;
+    }
+    // Invalid trap addresses must not leave an earlier thunk record in output.
+    *out_info = GuestApiThunkInfo{};
+    if (!built_ || eip_after_trap < 2U) {
         return false;
     }
 
