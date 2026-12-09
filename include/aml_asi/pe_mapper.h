@@ -84,8 +84,7 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
                         PeParseError* out_parse_error = nullptr);
 
 // The resolver must return a 32-bit guest address (for example, an emulator
-// thunk address), never a native ARM function pointer. On OutOfMemory, the
-// guest image bytes remain unchanged.
+// thunk address), never a native ARM function pointer.
 using PeImportResolver = bool (*)(const char* library_name,
                                   bool by_ordinal,
                                   std::uint16_t ordinal,
@@ -93,6 +92,8 @@ using PeImportResolver = bool (*)(const char* library_name,
                                   std::uint32_t* out_guest_address,
                                   void* user_data);
 
+// Resolves all imports before updating the image. On OutOfMemory, the guest
+// image bytes remain unchanged.
 PeMapError BindPe32Imports(PeMappedImage* image,
                            PeImportResolver resolver,
                            void* user_data);
