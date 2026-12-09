@@ -402,6 +402,97 @@ bool TestNullInputIsRejected() {
     return true;
 }
 
+bool IsPeMappedImageCleared(const aml_asi::PeMappedImage& image) {
+    const aml_asi::PeImageInfo empty_info{};
+    return image.bytes.empty() &&
+           image.imports.empty() &&
+           image.exports.empty() &&
+           image.tls.template_start_rva == 0U &&
+           image.tls.template_end_rva == 0U &&
+           image.tls.index_rva == 0U &&
+           image.tls.callbacks_array_rva == 0U &&
+           image.tls.size_of_zero_fill == 0U &&
+           image.tls.characteristics == 0U &&
+           image.tls.callback_rvas.empty() &&
+           image.info.machine == empty_info.machine &&
+           image.info.section_count == empty_info.section_count &&
+           image.info.characteristics == empty_info.characteristics &&
+           image.info.timestamp == empty_info.timestamp &&
+           image.info.entry_point_rva == empty_info.entry_point_rva &&
+           image.info.image_base == empty_info.image_base &&
+           image.info.section_alignment == empty_info.section_alignment &&
+           image.info.file_alignment == empty_info.file_alignment &&
+           image.info.image_size == empty_info.image_size &&
+           image.info.headers_size == empty_info.headers_size &&
+           image.info.section_table_offset == empty_info.section_table_offset &&
+           image.info.export_directory.rva == 0U &&
+           image.info.export_directory.size == 0U &&
+           image.info.import_directory.rva == 0U &&
+           image.info.import_directory.size == 0U &&
+           image.info.relocation_directory.rva == 0U &&
+           image.info.relocation_directory.size == 0U &&
+           image.info.tls_directory.rva == 0U &&
+           image.info.tls_directory.size == 0U &&
+           image.guest_base == 0U &&
+           image.entry_point == 0U;
+}
+
+bool TestMapperInvalidArgumentsClearOutput() {
+    const auto file = MakeValidPe32();
+    aml_asi::PeMappedImage image{};
+
+    const auto seed_output = [&image]() {
+        image.bytes.assign(8U, 0xaaU);
+        aml_asi::PeImportSymbol import{};
+        import.library_name = "KERNEL32.dll";
+        import.function_name = "GetTickCount";
+        image.imports.push_back(std::move(import));
+
+        aml_asi::PeExportSymbol exported{};
+        exported.names.push_back("ExampleExport");
+        exported.ordinal = 7U;
+        exported.function_rva = 0x1000U;
+        image.exports.push_back(std::move(exported));
+
+        image.tls.template_start_rva = 0x2000U;
+        image.tls.template_end_rva = 0x2004U;
+        image.tls.index_rva = 0x2010U;
+        image.tls.callbacks_array_rva = 0x2020U;
+        image.tls.callback_rvas.push_back(0x1000U);
+        image.info.machine = 0x014cU;
+        image.info.section_count = 3U;
+        image.info.characteristics = 0x2000U;
+        image.info.timestamp = 0x12345678U;
+        image.info.entry_point_rva = 0x1000U;
+        image.info.image_base = 0x00400000U;
+        image.info.image_size = 0x4000U;
+        image.info.headers_size = 0x200U;
+        image.info.export_directory = {0x2100U, 0x100U};
+        image.info.import_directory = {0x2200U, 0x100U};
+        image.info.relocation_directory = {0x3000U, 0x100U};
+        image.info.tls_directory = {0x2300U, 24U};
+        image.guest_base = 0x00400000U;
+        image.entry_point = 0x00401000U;
+    };
+
+    aml_asi::PeParseError parse_error = aml_asi::PeParseError::InvalidDataDirectory;
+    seed_output();
+    CHECK(aml_asi::MapPe32Image(
+              nullptr, 0U, 0x00400000U, &image, &parse_error) ==
+          aml_asi::PeMapError::InvalidArgument);
+    CHECK(parse_error == aml_asi::PeParseError::None);
+    CHECK(IsPeMappedImageCleared(image));
+
+    parse_error = aml_asi::PeParseError::InvalidDataDirectory;
+    seed_output();
+    CHECK(aml_asi::MapPe32Image(
+              file.data(), file.size(), 0U, &image, &parse_error) ==
+          aml_asi::PeMapError::InvalidArgument);
+    CHECK(parse_error == aml_asi::PeParseError::None);
+    CHECK(IsPeMappedImageCleared(image));
+    return true;
+}
+
 bool TestTruncatedDataDirectoryIsRejected() {
     auto image = MakeValidPe32();
     WriteU32(&image, kOptionalHeader + 92, 17);
@@ -791,6 +882,7 @@ int main() {
         TestPe32PlusOptionalHeaderIsRejected() &&
         TestExecutableImageIsRejected() &&
         TestNullInputIsRejected() &&
+        TestMapperInvalidArgumentsClearOutput() &&
         TestTruncatedDataDirectoryIsRejected() &&
         TestTlsDirectoryMetadataIsParsed() &&
         TestUndersizedTlsDirectoryIsRejected() &&
@@ -823,6 +915,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 parser/mapper tests passed (37 cases).\n";
+    std::cout << "All PE32 parser/mapper tests passed (38 cases).\n";
     return 0;
 }
