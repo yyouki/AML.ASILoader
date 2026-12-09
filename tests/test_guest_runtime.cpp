@@ -1019,6 +1019,67 @@ bool TestBackendFailureDoesNotReportDllSuccess() {
 }
 
 
+bool TestPeImageMappingRollbackHandlesMaximumSectionCount() {
+    constexpr std::uint16_t kSectionCount = 96U;
+    constexpr std::uint32_t kImageSize = 0x62000U;
+    constexpr std::uint32_t kHeadersSize = 0x2000U;
+    constexpr std::uint32_t kFirstSectionRva = kHeadersSize;
+    constexpr std::uint32_t kSectionStride = 0x1000U;
+    constexpr std::uint32_t kSectionSize = 0x100U;
+    constexpr std::uint32_t kGuestBase = 0x10000000U;
+
+    aml_asi::PeMappedImage image{};
+    image.bytes.assign(kImageSize, 0U);
+    image.guest_base = kGuestBase;
+    image.info.machine = 0x014cU;
+    image.info.characteristics = 0x2000U;
+    image.info.image_size = kImageSize;
+    image.info.headers_size = kHeadersSize;
+    image.info.section_table_offset = 0x200U;
+    image.info.section_count = kSectionCount;
+
+    for (std::uint16_t index = 0U; index < kSectionCount; ++index) {
+        const std::size_t section_header =
+            static_cast<std::size_t>(image.info.section_table_offset) +
+            static_cast<std::size_t>(index) * 40U;
+        const std::uint32_t section_rva =
+            kFirstSectionRva + static_cast<std::uint32_t>(index) * kSectionStride;
+        WriteU32(&image.bytes, section_header + 8U, kSectionSize);
+        WriteU32(&image.bytes, section_header + 12U, section_rva);
+        WriteU32(&image.bytes, section_header + 16U, kSectionSize);
+        WriteU32(&image.bytes, section_header + 36U, 0x40000040U);
+    }
+
+    // The fixed rollback buffer must cover the headers and all 96 sections.
+    aml_asi::X86GuestMemory mapped_memory;
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &mapped_memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(mapped_memory.GetRegionCount() ==
+          static_cast<std::size_t>(kSectionCount) + 1U);
+    CHECK(aml_asi::UnmapPe32ImageFromGuestMemory(image, &mapped_memory) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(mapped_memory.GetRegionCount() == 0U);
+
+    // A collision at the final section must roll back every earlier mapping.
+    const std::uint32_t last_section_rva =
+        kFirstSectionRva +
+        static_cast<std::uint32_t>(kSectionCount - 1U) * kSectionStride;
+    const std::uint32_t collision_address = kGuestBase + last_section_rva;
+    const std::uint8_t collision_byte = 0xaaU;
+    aml_asi::X86GuestMemory collision_memory;
+    CHECK(collision_memory.MapRegion(
+              collision_address, &collision_byte, 1U, aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(aml_asi::MapPe32ImageIntoGuestMemory(image, &collision_memory) ==
+          aml_asi::GuestMemoryError::Overlap);
+    CHECK(collision_memory.GetRegionCount() == 1U);
+    CHECK(collision_memory.IsAddressMapped(collision_address, 1U));
+    CHECK(!collision_memory.IsAddressMapped(kGuestBase, kHeadersSize));
+    CHECK(!collision_memory.IsAddressMapped(
+        kGuestBase + kFirstSectionRva, kSectionSize));
+    return true;
+}
+
 bool TestPeImageUnmappingRemovesOnlyItsExactRegions() {
     aml_asi::X86GuestMemory memory;
     const aml_asi::PeMappedImage image = MakeMappablePeImage(0x10000000U);
@@ -1700,6 +1761,7 @@ bool TestDllLifecycleThreadNotificationsUseStaticTlsAndRetryDetach() {
 
 int main() {
     const bool passed =
+        TestPeImageMappingRollbackHandlesMaximumSectionCount() &&
         TestPeImageUnmappingRemovesOnlyItsExactRegions() &&
         TestPeImageUnmappingPreflightsAllRegionsBeforeChangingMemory() &&
         TestGuestMemoryBoundariesAndPermissions() &&
@@ -1732,6 +1794,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (28 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (29 cases).\n";
     return 0;
 }
