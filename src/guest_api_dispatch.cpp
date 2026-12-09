@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace aml_asi {
@@ -185,6 +187,7 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
     std::uint32_t address,
     std::string* out_string,
     std::size_t maximum_code_units) const {
+    try {
     if (out_string == nullptr) {
         return GuestApiStringReadError::InvalidArgument;
     }
@@ -219,11 +222,18 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
     out_string->clear();
     return GuestApiStringReadError::Unterminated;
 }
+    } catch (const std::bad_alloc&) {
+        return GuestApiStringReadError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiStringReadError::OutOfMemory;
+    }
+}
 
 GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
     std::uint32_t address,
     std::u16string* out_string,
     std::size_t maximum_code_units) const {
+    try {
     if (out_string == nullptr) {
         return GuestApiStringReadError::InvalidArgument;
     }
@@ -262,6 +272,12 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
     out_string->clear();
     return GuestApiStringReadError::Unterminated;
 }
+    } catch (const std::bad_alloc&) {
+        return GuestApiStringReadError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiStringReadError::OutOfMemory;
+    }
+}
 
 GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
     const char* library_name,
@@ -270,6 +286,7 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
     std::uint16_t argument_bytes,
     GuestApiHandler handler,
     void* user_data) {
+    try {
     if (!IsValidLibraryName(library_name)) {
         return GuestApiDispatcherError::InvalidLibraryName;
     }
@@ -313,6 +330,12 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
     entries_.push_back(std::move(entry));
     return GuestApiDispatcherError::None;
 }
+    } catch (const std::bad_alloc&) {
+        return GuestApiDispatcherError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiDispatcherError::OutOfMemory;
+    }
+}
 
 GuestApiDispatcherError GuestApiDispatcher::AddHandlerByOrdinal(
     const char* library_name,
@@ -321,6 +344,7 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByOrdinal(
     std::uint16_t argument_bytes,
     GuestApiHandler handler,
     void* user_data) {
+    try {
     if (!IsValidLibraryName(library_name)) {
         return GuestApiDispatcherError::InvalidLibraryName;
     }
@@ -361,6 +385,12 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByOrdinal(
     entry.by_ordinal = true;
     entries_.push_back(std::move(entry));
     return GuestApiDispatcherError::None;
+}
+    } catch (const std::bad_alloc&) {
+        return GuestApiDispatcherError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return GuestApiDispatcherError::OutOfMemory;
+    }
 }
 
 GuestApiDispatchResult GuestApiDispatcher::DispatchSoftwareInterrupt(
