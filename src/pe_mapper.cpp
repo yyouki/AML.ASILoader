@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <utility>
 
 namespace aml_asi {
@@ -516,6 +518,21 @@ PeMapError ReadTlsDirectory(PeMappedImage* image) {
 
 }  // namespace
 
+namespace {
+void ResetMappedImage(PeMappedImage* image) noexcept {
+    if (image == nullptr) {
+        return;
+    }
+    image->bytes.clear();
+    image->imports.clear();
+    image->exports.clear();
+    image->tls = PeTlsDirectoryInfo{};
+    image->info = PeImageInfo{};
+    image->guest_base = 0U;
+    image->entry_point = 0U;
+}
+}  // namespace
+
 PeMapError MapPe32Image(const std::uint8_t* file_data,
                         std::size_t file_size,
                         std::uint32_t guest_base,
@@ -524,88 +541,93 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
     if (out_parse_error != nullptr) {
         *out_parse_error = PeParseError::None;
     }
-    if (out_image == nullptr || file_data == nullptr || guest_base == 0) {
+    if (out_image == nullptr || file_data == nullptr || guest_base == 0U) {
         return PeMapError::InvalidArgument;
     }
-    out_image->bytes.clear();
-    out_image->imports.clear();
-    out_image->exports.clear();
-    out_image->tls = PeTlsDirectoryInfo{};
-    out_image->info = PeImageInfo{};
-    out_image->guest_base = 0;
-    out_image->entry_point = 0;
 
-    PeImageInfo info{};
-    const PeParseError parse_error = ParsePe32X86(file_data, file_size, &info);
-    if (out_parse_error != nullptr) {
-        *out_parse_error = parse_error;
-    }
-    if (parse_error != PeParseError::None) {
-        return PeMapError::PeParseFailed;
-    }
-
-    const std::uint64_t guest_end =
-        static_cast<std::uint64_t>(guest_base) + info.image_size;
-    if (guest_end > 0x100000000ULL) {
-        return PeMapError::GuestAddressOverflow;
-    }
-
-    out_image->bytes.assign(info.image_size, 0);
-    out_image->info = info;
-    out_image->guest_base = guest_base;
-
-    // Headers and all section contents live in the guest image buffer.
-    std::copy(file_data, file_data + info.headers_size, out_image->bytes.begin());
-    for (std::uint16_t index = 0; index < info.section_count; ++index) {
-        const std::size_t section_offset =
-            static_cast<std::size_t>(info.section_table_offset) +
-            static_cast<std::size_t>(index) * kSectionHeaderSize;
-        const std::uint32_t raw_size = ReadU32(file_data, section_offset + 16U);
-        const std::uint32_t raw_offset = ReadU32(file_data, section_offset + 20U);
-        const std::uint32_t virtual_address = ReadU32(file_data, section_offset + 12U);
-        if (raw_size == 0) {
-            continue;
+    ResetMappedImage(out_image);
+    try {
+        PeImageInfo info{};
+        const PeParseError parse_error = ParsePe32X86(file_data, file_size, &info);
+        if (out_parse_error != nullptr) {
+            *out_parse_error = parse_error;
+        }
+        if (parse_error != PeParseError::None) {
+            return PeMapError::PeParseFailed;
         }
 
-        std::copy(file_data + raw_offset,
-                  file_data + raw_offset + raw_size,
-                  out_image->bytes.begin() + virtual_address);
-    }
+        const std::uint64_t guest_end =
+            static_cast<std::uint64_t>(guest_base) + info.image_size;
+        if (guest_end > 0x100000000ULL) {
+            return PeMapError::GuestAddressOverflow;
+        }
 
-    const PeMapError relocation_error = ApplyRelocations(out_image);
-    if (relocation_error != PeMapError::None) {
-        out_image->bytes.clear();
-        return relocation_error;
-    }
+        out_image->bytes.assign(info.image_size, 0U);
+        out_image->info = info;
+        out_image->guest_base = guest_base;
 
-    const PeMapError tls_error = ReadTlsDirectory(out_image);
-    if (tls_error != PeMapError::None) {
-        out_image->bytes.clear();
-        out_image->tls = PeTlsDirectoryInfo{};
-        return tls_error;
-    }
+        // Headers and all section contents live in the guest image buffer.
+        std::copy(file_data, file_data + info.headers_size, out_image->bytes.begin());
+        for (std::uint16_t index = 0U; index < info.section_count; ++index) {
+            const std::size_t section_offset =
+                static_cast<std::size_t>(info.section_table_offset) +
+                static_cast<std::size_t>(index) * kSectionHeaderSize;
+            const std::uint32_t raw_size =
+                ReadU32(file_data, section_offset + 16U);
+            const std::uint32_t raw_offset =
+                ReadU32(file_data, section_offset + 20U);
+            const std::uint32_t virtual_address =
+                ReadU32(file_data, section_offset + 12U);
+            if (raw_size == 0U) {
+                continue;
+            }
 
-    const PeMapError export_error = ReadExports(out_image);
-    if (export_error != PeMapError::None) {
-        out_image->bytes.clear();
-        out_image->exports.clear();
-        out_image->tls = PeTlsDirectoryInfo{};
-        return export_error;
-    }
+            std::copy(file_data + raw_offset,
+                      file_data + raw_offset + raw_size,
+                      out_image->bytes.begin() + virtual_address);
+        }
 
-    const PeMapError import_error = ReadImports(out_image);
-    if (import_error != PeMapError::None) {
-        out_image->bytes.clear();
-        out_image->imports.clear();
-        out_image->exports.clear();
-        out_image->tls = PeTlsDirectoryInfo{};
-        return import_error;
-    }
+        const PeMapError relocation_error = ApplyRelocations(out_image);
+        if (relocation_error != PeMapError::None) {
+            out_image->bytes.clear();
+            return relocation_error;
+        }
 
-    if (info.entry_point_rva != 0) {
-        out_image->entry_point = guest_base + info.entry_point_rva;
+        const PeMapError tls_error = ReadTlsDirectory(out_image);
+        if (tls_error != PeMapError::None) {
+            out_image->bytes.clear();
+            out_image->tls = PeTlsDirectoryInfo{};
+            return tls_error;
+        }
+
+        const PeMapError export_error = ReadExports(out_image);
+        if (export_error != PeMapError::None) {
+            out_image->bytes.clear();
+            out_image->exports.clear();
+            out_image->tls = PeTlsDirectoryInfo{};
+            return export_error;
+        }
+
+        const PeMapError import_error = ReadImports(out_image);
+        if (import_error != PeMapError::None) {
+            out_image->bytes.clear();
+            out_image->imports.clear();
+            out_image->exports.clear();
+            out_image->tls = PeTlsDirectoryInfo{};
+            return import_error;
+        }
+
+        if (info.entry_point_rva != 0U) {
+            out_image->entry_point = guest_base + info.entry_point_rva;
+        }
+        return PeMapError::None;
+    } catch (const std::bad_alloc&) {
+        ResetMappedImage(out_image);
+        return PeMapError::OutOfMemory;
+    } catch (const std::length_error&) {
+        ResetMappedImage(out_image);
+        return PeMapError::OutOfMemory;
     }
-    return PeMapError::None;
 }
 
 PeMapError BindPe32Imports(PeMappedImage* image,
@@ -619,33 +641,39 @@ PeMapError BindPe32Imports(PeMappedImage* image,
     }
 
     struct PendingBinding {
-        std::uint32_t iat_rva = 0;
-        std::uint32_t guest_address = 0;
+        std::uint32_t iat_rva = 0U;
+        std::uint32_t guest_address = 0U;
     };
 
-    // Resolve and validate every import before modifying the guest IAT.
-    std::vector<PendingBinding> pending_bindings;
-    pending_bindings.reserve(image->imports.size());
-    for (const PeImportSymbol& symbol : image->imports) {
-        std::uint32_t guest_address = 0;
-        const bool resolved = resolver(symbol.library_name.c_str(),
-                                       symbol.by_ordinal,
-                                       symbol.ordinal,
-                                       symbol.function_name.c_str(),
-                                       &guest_address,
-                                       user_data);
-        if (!resolved || guest_address == 0 ||
-            !HasRange(image->bytes.size(), symbol.iat_rva, 4U)) {
-            return PeMapError::ImportResolutionFailed;
+    try {
+        // Resolve and validate every import before modifying the guest IAT.
+        std::vector<PendingBinding> pending_bindings;
+        pending_bindings.reserve(image->imports.size());
+        for (const PeImportSymbol& symbol : image->imports) {
+            std::uint32_t guest_address = 0U;
+            const bool resolved = resolver(symbol.library_name.c_str(),
+                                           symbol.by_ordinal,
+                                           symbol.ordinal,
+                                           symbol.function_name.c_str(),
+                                           &guest_address,
+                                           user_data);
+            if (!resolved || guest_address == 0U ||
+                !HasRange(image->bytes.size(), symbol.iat_rva, 4U)) {
+                return PeMapError::ImportResolutionFailed;
+            }
+            pending_bindings.push_back({symbol.iat_rva, guest_address});
         }
-        pending_bindings.push_back({symbol.iat_rva, guest_address});
-    }
 
-    // Commit only after the complete import set has been resolved successfully.
-    for (const PendingBinding& binding : pending_bindings) {
-        WriteU32(image->bytes.data(), binding.iat_rva, binding.guest_address);
+        // Commit only after the complete import set has been resolved successfully.
+        for (const PendingBinding& binding : pending_bindings) {
+            WriteU32(image->bytes.data(), binding.iat_rva, binding.guest_address);
+        }
+        return PeMapError::None;
+    } catch (const std::bad_alloc&) {
+        return PeMapError::OutOfMemory;
+    } catch (const std::length_error&) {
+        return PeMapError::OutOfMemory;
     }
-    return PeMapError::None;
 }
 
 const char* PeMapErrorName(PeMapError error) noexcept {
