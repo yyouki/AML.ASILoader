@@ -2,6 +2,7 @@
 #include "aml_asi/win32_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -753,6 +754,7 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
                                              X86GuestMemory* memory) {
     constexpr std::uint16_t kMachineI386 = 0x014c;
     constexpr std::size_t kSectionHeaderSize = 40U;
+    constexpr std::size_t kMaximumSectionCount = 96U;
     constexpr std::uint32_t kSectionMemExecute = 0x20000000U;
     constexpr std::uint32_t kSectionMemRead = 0x40000000U;
     constexpr std::uint32_t kSectionMemWrite = 0x80000000U;
@@ -767,7 +769,7 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
         image.info.headers_size == 0 ||
         image.info.headers_size > image.bytes.size() ||
         image.info.section_count == 0 ||
-        image.info.section_count > 96U) {
+        image.info.section_count > kMaximumSectionCount) {
         return GuestMemoryError::InvalidImage;
     }
 
@@ -785,13 +787,13 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
         return GuestMemoryError::InvalidImage;
     }
 
-    std::vector<std::uint32_t> mapped_bases;
-    mapped_bases.reserve(static_cast<std::size_t>(image.info.section_count) + 1U);
+    // A PE image has at most 96 sections plus its headers. Keep rollback
+    // bookkeeping allocation-free so OOM cannot interrupt cleanup.
+    std::array<std::uint32_t, kMaximumSectionCount + 1U> mapped_bases{};
+    std::size_t mapped_count = 0U;
     const auto rollback = [&]() {
-        for (auto iterator = mapped_bases.rbegin();
-             iterator != mapped_bases.rend();
-             ++iterator) {
-            memory->UnmapRegion(*iterator);
+        while (mapped_count > 0U) {
+            memory->UnmapRegion(mapped_bases[--mapped_count]);
         }
     };
 
@@ -804,7 +806,7 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
     if (map_error != GuestMemoryError::None) {
         return map_error;
     }
-    mapped_bases.push_back(image.guest_base);
+    mapped_bases[mapped_count++] = image.guest_base;
 
     for (std::uint16_t index = 0; index < image.info.section_count; ++index) {
         const std::size_t section_offset =
@@ -854,7 +856,7 @@ GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
             rollback();
             return map_error;
         }
-        mapped_bases.push_back(section_base);
+        mapped_bases[mapped_count++] = section_base;
     }
 
     return GuestMemoryError::None;
