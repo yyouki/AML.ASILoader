@@ -23,6 +23,7 @@ enum class GuestApiRegistryError : std::uint8_t {
     InvalidGuestAddress,
     DuplicateSymbol,
     CapacityExceeded,
+    OutOfMemory,
 };
 
 class GuestApiRegistry final {
@@ -95,6 +96,7 @@ enum class GuestApiThunkError : std::uint8_t {
     NotBuilt,
     MemoryMappingFailed,
     MemoryUnmappingFailed,
+    OutOfMemory,
 };
 
 struct GuestApiThunkInfo {
