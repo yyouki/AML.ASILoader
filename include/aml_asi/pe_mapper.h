@@ -28,6 +28,8 @@ enum class PeMapError : std::uint8_t {
     MalformedTlsDirectory,
     InvalidTlsAddress,
     TooManyTlsCallbacks,
+    // Appended to preserve existing result values.
+    OutOfMemory,
 };
 
 struct PeImportSymbol {
@@ -74,6 +76,7 @@ struct PeMappedImage {
 
 // Maps headers and sections, applies PE32 HIGHLOW relocations, and records
 // imported symbols. No guest or host code is executed by this function.
+// Returns OutOfMemory if internal storage allocation fails and clears out_image.
 PeMapError MapPe32Image(const std::uint8_t* file_data,
                         std::size_t file_size,
                         std::uint32_t guest_base,
@@ -81,7 +84,8 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
                         PeParseError* out_parse_error = nullptr);
 
 // The resolver must return a 32-bit guest address (for example, an emulator
-// thunk address), never a native ARM function pointer.
+// thunk address), never a native ARM function pointer. On OutOfMemory, the
+// guest image bytes remain unchanged.
 using PeImportResolver = bool (*)(const char* library_name,
                                   bool by_ordinal,
                                   std::uint16_t ordinal,
