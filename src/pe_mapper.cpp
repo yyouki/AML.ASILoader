@@ -541,11 +541,15 @@ PeMapError MapPe32Image(const std::uint8_t* file_data,
     if (out_parse_error != nullptr) {
         *out_parse_error = PeParseError::None;
     }
-    if (out_image == nullptr || file_data == nullptr || guest_base == 0U) {
+    if (out_image == nullptr) {
         return PeMapError::InvalidArgument;
     }
 
+    // Clear stale caller state before validating the remaining arguments.
     ResetMappedImage(out_image);
+    if (file_data == nullptr || guest_base == 0U) {
+        return PeMapError::InvalidArgument;
+    }
     try {
         PeImageInfo info{};
         const PeParseError parse_error = ParsePe32X86(file_data, file_size, &info);
