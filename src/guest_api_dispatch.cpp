@@ -173,7 +173,7 @@ GuestApiStringReadError ConvertGuestStringReadError(
         case GuestMemoryError::PermissionDenied:
             return GuestApiStringReadError::PermissionDenied;
         case GuestMemoryError::OutOfMemory:
-            return GuestApiStringReadError::InvalidArgument;
+            return GuestApiStringReadError::OutOfMemory;
         case GuestMemoryError::InvalidImage:
         case GuestMemoryError::Overlap:
             return GuestApiStringReadError::InvalidArgument;
