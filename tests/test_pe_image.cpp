@@ -3,9 +3,47 @@
 #include "aml_asi/guest_runtime.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace {
+bool g_fail_next_allocation = false;
+}
+
+void* operator new(std::size_t size) {
+    if (g_fail_next_allocation) {
+        g_fail_next_allocation = false;
+        throw std::bad_alloc();
+    }
+    if (void* allocation = std::malloc(size == 0U ? 1U : size)) {
+        return allocation;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* allocation) noexcept {
+    std::free(allocation);
+}
+
+void operator delete[](void* allocation) noexcept {
+    std::free(allocation);
+}
+
+void operator delete(void* allocation, std::size_t) noexcept {
+    std::free(allocation);
+}
+
+void operator delete[](void* allocation, std::size_t) noexcept {
+    std::free(allocation);
+}
 
 namespace {
 
@@ -584,6 +622,34 @@ bool ResolveTestImport(const char* library,
     return true;
 }
 
+bool TestMapperAllocationFailureClearsOutput() {
+    const auto file = MakeValidPe32();
+    aml_asi::PeMappedImage image{};
+    image.bytes.push_back(0x7fU);  // Ensure mapping requires a fresh allocation.
+    image.imports.push_back({});
+    image.exports.push_back({});
+    image.guest_base = 0x12340000U;
+    image.entry_point = 0x12341000U;
+    image.info.image_size = 0x4000U;
+    image.tls.callback_rvas.push_back(0x1000U);
+
+    aml_asi::PeParseError parse_error = aml_asi::PeParseError::InvalidDataDirectory;
+    g_fail_next_allocation = true;
+    const aml_asi::PeMapError error = aml_asi::MapPe32Image(
+        file.data(), file.size(), 0x00400000U, &image, &parse_error);
+    CHECK(!g_fail_next_allocation);
+    CHECK(error == aml_asi::PeMapError::OutOfMemory);
+    CHECK(parse_error == aml_asi::PeParseError::None);
+    CHECK(image.bytes.empty());
+    CHECK(image.imports.empty());
+    CHECK(image.exports.empty());
+    CHECK(image.tls.callback_rvas.empty());
+    CHECK(image.guest_base == 0U);
+    CHECK(image.entry_point == 0U);
+    CHECK(image.info.image_size == 0U);
+    return true;
+}
+
 bool TestImportBindingWritesGuestAddress() {
     const auto file = MakeValidPe32();
     aml_asi::PeMappedImage image{};
@@ -593,6 +659,24 @@ bool TestImportBindingWritesGuestAddress() {
     CHECK(aml_asi::BindPe32Imports(&image, ResolveTestImport, &stub_address) ==
           aml_asi::PeMapError::None);
     CHECK(ReadU32(image.bytes, 0x2080) == stub_address);
+    return true;
+}
+
+bool TestImportBindingAllocationFailurePreservesImageBytes() {
+    const auto file = MakeValidPe32();
+    aml_asi::PeMappedImage image{};
+    CHECK(aml_asi::MapPe32Image(file.data(), file.size(), 0x00400000U, &image) ==
+          aml_asi::PeMapError::None);
+    const std::vector<std::uint8_t> original_bytes = image.bytes;
+    std::uint32_t stub_address = 0x70001234U;
+
+    // Fail the pending-transaction allocation before any IAT writes occur.
+    g_fail_next_allocation = true;
+    const aml_asi::PeMapError error =
+        aml_asi::BindPe32Imports(&image, ResolveTestImport, &stub_address);
+    CHECK(!g_fail_next_allocation);
+    CHECK(error == aml_asi::PeMapError::OutOfMemory);
+    CHECK(image.bytes == original_bytes);
     return true;
 }
 
@@ -724,7 +808,9 @@ int main() {
         TestMapperRejectsUnsupportedRelocationType() &&
         TestMapperRejectsMalformedRelocationBlock() &&
         TestMapperRejectsGuestAddressOverflow() &&
+        TestMapperAllocationFailureClearsOutput() &&
         TestImportBindingWritesGuestAddress() &&
+        TestImportBindingAllocationFailurePreservesImageBytes() &&
         TestImportBindingFailsWhenUnresolved() &&
         TestMalformedImportDescriptorIsRejected() &&
         TestMapperEnumeratesNamedOrdinalAndForwardedExports() &&
@@ -737,6 +823,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All PE32 parser/mapper tests passed (35 cases).\n";
+    std::cout << "All PE32 parser/mapper tests passed (37 cases).\n";
     return 0;
 }
