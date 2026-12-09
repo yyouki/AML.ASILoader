@@ -445,6 +445,62 @@ bool TestGuestMemoryRegionMetadataIsExposedSafely() {
     return true;
 }
 
+bool TestGuestMemoryOutputsResetOnFailure() {
+    aml_asi::X86GuestMemory memory;
+
+    aml_asi::GuestMemoryRegionInfo info{};
+    info.base = 0xdeadbeefU;
+    info.size = 0x1234U;
+    info.permissions = 0xffU;
+    CHECK(!memory.GetRegionInfo(0U, &info));
+    CHECK(info.base == 0U && info.size == 0U && info.permissions == 0U);
+
+    const std::uint8_t bytes[] = {0x90U, 0xc3U};
+    CHECK(memory.MapRegion(0x1000U, bytes, sizeof(bytes),
+                           aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+
+    info.base = 0xdeadbeefU;
+    info.size = 0x1234U;
+    info.permissions = 0xffU;
+    CHECK(!memory.GetRegionInfo(1U, &info));
+    CHECK(info.base == 0U && info.size == 0U && info.permissions == 0U);
+    CHECK(memory.GetRegionInfo(0U, &info));
+    CHECK(info.base == 0x1000U && info.size == sizeof(bytes));
+    CHECK(info.permissions == aml_asi::kGuestMemoryRead);
+
+    aml_asi::GuestMemoryPermissions previous = 0xffU;
+    CHECK(memory.ProtectRange(0U, sizeof(bytes), aml_asi::kGuestMemoryRead,
+                              &previous) ==
+          aml_asi::GuestMemoryError::InvalidArgument);
+    CHECK(previous == 0U);
+
+    previous = 0xffU;
+    CHECK(memory.ProtectRange(0xfffffff0U, 32U, aml_asi::kGuestMemoryRead,
+                              &previous) ==
+          aml_asi::GuestMemoryError::AddressOverflow);
+    CHECK(previous == 0U);
+
+    previous = 0xffU;
+    CHECK(memory.ProtectRange(0x2000U, sizeof(bytes), aml_asi::kGuestMemoryRead,
+                              &previous) ==
+          aml_asi::GuestMemoryError::Unmapped);
+    CHECK(previous == 0U);
+
+    previous = 0xffU;
+    CHECK(memory.ProtectRange(
+              0x1000U, sizeof(bytes),
+              static_cast<aml_asi::GuestMemoryPermissions>(0x80U), &previous) ==
+          aml_asi::GuestMemoryError::InvalidArgument);
+    CHECK(previous == 0U);
+
+    previous = 0xffU;
+    CHECK(memory.ProtectRange(0x1000U, sizeof(bytes), aml_asi::kGuestMemoryWrite,
+                              &previous) == aml_asi::GuestMemoryError::None);
+    CHECK(previous == aml_asi::kGuestMemoryRead);
+    return true;
+}
+
 bool TestPageMapPlanPreservesExactGuestAccessBoundaries() {
     aml_asi::X86GuestMemory memory;
 
@@ -1648,6 +1704,7 @@ int main() {
         TestPeImageUnmappingPreflightsAllRegionsBeforeChangingMemory() &&
         TestGuestMemoryBoundariesAndPermissions() &&
         TestGuestMemoryRegionMetadataIsExposedSafely() &&
+        TestGuestMemoryOutputsResetOnFailure() &&
         TestPageMapPlanPreservesExactGuestAccessBoundaries() &&
         TestBackendRegionSnapshotIsBoundedAndPointerFree() &&
         TestBackendWritebackHonorsGuestPermissionsAndBounds() &&
@@ -1675,6 +1732,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All x86 guest runtime tests passed (27 cases).\n";
+    std::cout << "All x86 guest runtime tests passed (28 cases).\n";
     return 0;
 }
