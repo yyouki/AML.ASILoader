@@ -385,6 +385,23 @@ bool TestDispatcherRegistrationReportsAllocationFailures() {
     SetAllocationFailureCountdown(-1);
     CHECK(ordinal_result == aml_asi::GuestApiDispatcherError::OutOfMemory);
     CHECK(by_ordinal.GetHandlerCount() == 0U);
+
+    // Let the function-name allocation succeed, then fail vector growth.
+    aml_asi::GuestApiDispatcher vector_growth;
+    SetAllocationFailureCountdown(1);
+    const auto vector_result = vector_growth.AddHandlerByName(
+        "kernel32.dll", kLongFunctionName,
+        aml_asi::GuestApiCallingConvention::Stdcall, 4U,
+        &ConstantHandler);
+    SetAllocationFailureCountdown(-1);
+    CHECK(vector_result == aml_asi::GuestApiDispatcherError::OutOfMemory);
+    CHECK(vector_growth.GetHandlerCount() == 0U);
+    CHECK(vector_growth.AddHandlerByName(
+              "kernel32.dll", "Retry",
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U,
+              &ConstantHandler) == aml_asi::GuestApiDispatcherError::None);
+    CHECK(vector_growth.GetHandlerCount() == 1U);
+
     CHECK(std::string(aml_asi::GuestApiDispatcherErrorName(
         aml_asi::GuestApiDispatcherError::OutOfMemory)) ==
         "out of memory while registering guest API handler");
