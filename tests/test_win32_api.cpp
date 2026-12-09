@@ -1,12 +1,54 @@
 #include "aml_asi/win32_api.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <array>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
+
+namespace {
+std::ptrdiff_t g_allocation_failure_countdown = -1;
+}
+
+// Deterministic allocation fault injection for Win32 error-path tests.
+void* operator new(std::size_t size) {
+    if (g_allocation_failure_countdown == 0) {
+        g_allocation_failure_countdown = -1;
+        throw std::bad_alloc();
+    }
+    if (g_allocation_failure_countdown > 0) {
+        --g_allocation_failure_countdown;
+    }
+    if (void* memory = std::malloc(size == 0U ? 1U : size)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -17,6 +59,10 @@ namespace {
         return false; \
     } \
 } while (false)
+
+void SetAllocationFailureCountdown(std::ptrdiff_t successful_allocations) {
+    g_allocation_failure_countdown = successful_allocations;
+}
 
 void StoreU32(std::uint32_t value, std::uint8_t* output) {
     for (std::size_t index = 0U; index < sizeof(value); ++index) {
@@ -1406,6 +1452,9 @@ bool TestKernel32ModuleAndProcedureLookup() {
     constexpr std::uint32_t kSampleModuleNameAddress = 0x73004000U;
     constexpr std::uint32_t kPaintExportNameAddress = 0x73005000U;
     constexpr std::uint32_t kForwardedExportNameAddress = 0x73006000U;
+    constexpr std::uint32_t kAllocationFailureNameAddress = 0x73007000U;
+    constexpr char kLongProcedureName[] =
+        "LongProcedureNameForAllocationFailureTesting";
     const std::uint8_t sample_module_name[] = {
         'S', 'a', 'M', 'p', 'L', 'e', '.', 'D', 'l', 'L', 0U
     };
@@ -1455,6 +1504,11 @@ bool TestKernel32ModuleAndProcedureLookup() {
           aml_asi::GuestMemoryError::None);
     CHECK(memory.MapRegion(kForwardedExportNameAddress, forwarded_export_name,
               sizeof(forwarded_export_name), aml_asi::kGuestMemoryRead) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.MapRegion(
+              kAllocationFailureNameAddress,
+              reinterpret_cast<const std::uint8_t*>(kLongProcedureName),
+              sizeof(kLongProcedureName), aml_asi::kGuestMemoryRead) ==
           aml_asi::GuestMemoryError::None);
 
 
@@ -1838,6 +1892,27 @@ bool TestKernel32ModuleAndProcedureLookup() {
     };
     CHECK(invoke(15U, get_proc_args, 2U, get_last_error_thunk.guest_address));
 
+    // ReadGuestAnsiString allocation failure maps to ERROR_NOT_ENOUGH_MEMORY.
+    const std::uint32_t long_module_args[] = {kAllocationFailureNameAddress};
+    module_context.SetLastError(0x12345678U);
+    SetAllocationFailureCountdown(0);
+    const bool module_name_oom_dispatched =
+        invoke(14U, long_module_args, 1U, 0U);
+    SetAllocationFailureCountdown(-1);
+    CHECK(module_name_oom_dispatched);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorNotEnoughMemory);
+
+    const std::uint32_t long_proc_args[] = {
+        kThunkBase, kAllocationFailureNameAddress
+    };
+    module_context.SetLastError(0x23456789U);
+    SetAllocationFailureCountdown(0);
+    const bool procedure_name_oom_dispatched =
+        invoke(15U, long_proc_args, 2U, 0U);
+    SetAllocationFailureCountdown(-1);
+    CHECK(procedure_name_oom_dispatched);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorNotEnoughMemory);
+
 
     const std::uint32_t sample_module_args[] = {kSampleModuleNameAddress};
     CHECK(invoke(14U, sample_module_args, 1U, mapped_module.guest_base));
@@ -1862,6 +1937,17 @@ bool TestKernel32ModuleAndProcedureLookup() {
                  other_module.guest_base + 0x1500U));
 
     std::uint32_t forwarded_address = 0U;
+
+    // Internal name materialization failures must not be reported as missing exports.
+    module_context.SetLastError(0x3456789aU);
+    SetAllocationFailureCountdown(0);
+    const bool resolution_oom_succeeded = module_context.ResolveProcedureAddress(
+        kThunkBase, false, 0U, kLongProcedureName, &forwarded_address);
+    SetAllocationFailureCountdown(-1);
+    CHECK(!resolution_oom_succeeded);
+    CHECK(forwarded_address == 0U);
+    CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorNotEnoughMemory);
+
     CHECK(module_context.ResolveProcedureAddress(
               mapped_module.guest_base, true, 7U, nullptr,
               &forwarded_address));
@@ -1960,6 +2046,8 @@ bool TestKernel32ModuleAndProcedureLookup() {
     CHECK(module_context.GetModuleHandleA("sample.dll") == 0U);
     CHECK(thread_context.GetLastError() == aml_asi::kWin32ErrorModuleNotFound);
     CHECK(memory.UnmapRegion(kForwardedExportNameAddress) ==
+          aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kAllocationFailureNameAddress) ==
           aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kPaintExportNameAddress) ==
           aml_asi::GuestMemoryError::None);

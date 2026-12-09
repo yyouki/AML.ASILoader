@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -551,11 +553,13 @@ bool HandleGetModuleHandleA(const GuestApiCallContext& context,
     }
 
     std::string module_name;
-    if (context.ReadGuestAnsiString(module_name_address,
-                                    &module_name,
-                                    kMaximumGuestApiStringCodeUnits) !=
-        GuestApiStringReadError::None) {
-        modules->SetLastError(kWin32ErrorInvalidParameter);
+    const GuestApiStringReadError read_error = context.ReadGuestAnsiString(
+        module_name_address, &module_name, kMaximumGuestApiStringCodeUnits);
+    if (read_error != GuestApiStringReadError::None) {
+        modules->SetLastError(
+            read_error == GuestApiStringReadError::OutOfMemory
+                ? kWin32ErrorNotEnoughMemory
+                : kWin32ErrorInvalidParameter);
         *out_return_value = 0U;
         return true;
     }
@@ -589,11 +593,13 @@ bool HandleGetProcAddress(const GuestApiCallContext& context,
     }
 
     std::string function_name;
-    if (context.ReadGuestAnsiString(
-            procedure_identifier,
-            &function_name,
-            kMaximumGuestApiStringCodeUnits) != GuestApiStringReadError::None) {
-        modules->SetLastError(kWin32ErrorInvalidParameter);
+    const GuestApiStringReadError read_error = context.ReadGuestAnsiString(
+        procedure_identifier, &function_name, kMaximumGuestApiStringCodeUnits);
+    if (read_error != GuestApiStringReadError::None) {
+        modules->SetLastError(
+            read_error == GuestApiStringReadError::OutOfMemory
+                ? kWin32ErrorNotEnoughMemory
+                : kWin32ErrorInvalidParameter);
         return true;
     }
 
@@ -2069,6 +2075,18 @@ bool Win32ModuleContext::ResolveProcedureAddress(
             current_ordinal = forwarder.ordinal;
             current_name = forwarder.function_name;
         }
+    } catch (const std::bad_alloc&) {
+        *out_guest_address = 0U;
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorNotEnoughMemory);
+        }
+        return false;
+    } catch (const std::length_error&) {
+        *out_guest_address = 0U;
+        if (thread_context_ != nullptr) {
+            thread_context_->SetLastError(kWin32ErrorNotEnoughMemory);
+        }
+        return false;
     } catch (...) {
         return fail();
     }
