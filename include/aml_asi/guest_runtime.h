@@ -50,11 +50,13 @@ struct GuestMemoryPagePlanEntry {
 
 class X86GuestMemory final {
 public:
+    // Allocation failures return OutOfMemory without adding a partial region.
     GuestMemoryError MapRegion(std::uint32_t base,
                                const std::uint8_t* data,
                                std::size_t size,
                                GuestMemoryPermissions permissions);
 
+    // Allocation failures return OutOfMemory without adding a partial region.
     GuestMemoryError MapZeroed(std::uint32_t base,
                                std::size_t size,
                                GuestMemoryPermissions permissions);
@@ -82,6 +84,7 @@ public:
     // Builds a sorted 4 KiB page map. Page permissions are the union of the
     // guest regions intersecting each page; entries marked for access
     // validation require exact per-access checks against guest memory.
+    // Returns OutOfMemory without modifying out_pages if allocation fails.
     GuestMemoryError BuildPageMapPlan(
         std::vector<GuestMemoryPagePlanEntry>* out_pages) const;
 
