@@ -22,6 +22,7 @@ enum class GuestApiStringReadError : std::uint8_t {
     Unmapped,
     PermissionDenied,
     Unterminated,
+    OutOfMemory,
 };
 
 enum class GuestApiDispatchStatus : std::uint8_t {
@@ -110,6 +111,7 @@ enum class GuestApiDispatcherError : std::uint8_t {
     InvalidArgumentByteCount,
     DuplicateSymbol,
     CapacityExceeded,
+    OutOfMemory,
 };
 
 class GuestApiDispatcher final {

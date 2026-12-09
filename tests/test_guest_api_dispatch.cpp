@@ -1,10 +1,52 @@
 #include "aml_asi/guest_api_dispatch.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace {
+std::ptrdiff_t g_allocation_failure_countdown = -1;
+}
+
+// Deterministic allocation fault injection for dispatcher error-path tests.
+void* operator new(std::size_t size) {
+    if (g_allocation_failure_countdown == 0) {
+        g_allocation_failure_countdown = -1;
+        throw std::bad_alloc();
+    }
+    if (g_allocation_failure_countdown > 0) {
+        --g_allocation_failure_countdown;
+    }
+    if (void* memory = std::malloc(size == 0U ? 1U : size)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+
+void operator delete[](void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -15,6 +57,10 @@ namespace {
         return false; \
     } \
 } while (false)
+
+void SetAllocationFailureCountdown(std::ptrdiff_t successful_allocations) {
+    g_allocation_failure_countdown = successful_allocations;
+}
 
 struct SumState {
     std::uint32_t first = 0U;
@@ -307,6 +353,148 @@ bool TestDispatcherReportsMissingFailedAndThrowingHandlers() {
     CHECK(result.status == aml_asi::GuestApiDispatchStatus::HandlerException);
     CHECK(cpu.eax == 0U);
 
+    CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kCodeBase) == aml_asi::GuestMemoryError::None);
+    CHECK(thunks.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
+    return true;
+}
+
+
+bool TestDispatcherRegistrationReportsAllocationFailures() {
+    constexpr char kLongLibraryName[] =
+        "very_long_guest_api_library_name_for_allocation_testing.dll";
+    constexpr char kLongFunctionName[] =
+        "FunctionNameLongEnoughToRequireDynamicStorage";
+
+    aml_asi::GuestApiDispatcher by_name;
+    SetAllocationFailureCountdown(0);
+    const auto name_result = by_name.AddHandlerByName(
+        kLongLibraryName, kLongFunctionName,
+        aml_asi::GuestApiCallingConvention::Stdcall, 4U,
+        &ConstantHandler);
+    SetAllocationFailureCountdown(-1);
+    CHECK(name_result == aml_asi::GuestApiDispatcherError::OutOfMemory);
+    CHECK(by_name.GetHandlerCount() == 0U);
+
+    aml_asi::GuestApiDispatcher by_ordinal;
+    SetAllocationFailureCountdown(0);
+    const auto ordinal_result = by_ordinal.AddHandlerByOrdinal(
+        kLongLibraryName, 17U,
+        aml_asi::GuestApiCallingConvention::Stdcall, 4U,
+        &ConstantHandler);
+    SetAllocationFailureCountdown(-1);
+    CHECK(ordinal_result == aml_asi::GuestApiDispatcherError::OutOfMemory);
+    CHECK(by_ordinal.GetHandlerCount() == 0U);
+
+    // Let the function-name allocation succeed, then fail vector growth.
+    aml_asi::GuestApiDispatcher vector_growth;
+    SetAllocationFailureCountdown(1);
+    const auto vector_result = vector_growth.AddHandlerByName(
+        "kernel32.dll", kLongFunctionName,
+        aml_asi::GuestApiCallingConvention::Stdcall, 4U,
+        &ConstantHandler);
+    SetAllocationFailureCountdown(-1);
+    CHECK(vector_result == aml_asi::GuestApiDispatcherError::OutOfMemory);
+    CHECK(vector_growth.GetHandlerCount() == 0U);
+    CHECK(vector_growth.AddHandlerByName(
+              "kernel32.dll", "Retry",
+              aml_asi::GuestApiCallingConvention::Stdcall, 0U,
+              &ConstantHandler) == aml_asi::GuestApiDispatcherError::None);
+    CHECK(vector_growth.GetHandlerCount() == 1U);
+
+    CHECK(std::string(aml_asi::GuestApiDispatcherErrorName(
+        aml_asi::GuestApiDispatcherError::OutOfMemory)) ==
+        "out of memory while registering guest API handler");
+    return true;
+}
+
+struct StringAllocationState {
+    std::uint32_t address = 0U;
+    bool use_utf16 = false;
+    std::string ansi = "stale";
+    std::u16string utf16 = u"stale";
+    aml_asi::GuestApiStringReadError error =
+        aml_asi::GuestApiStringReadError::InvalidArgument;
+};
+
+bool StringAllocationHandler(const aml_asi::GuestApiCallContext& context,
+                             std::uint32_t* out_return_value,
+                             void* user_data) {
+    if (out_return_value == nullptr || user_data == nullptr) {
+        return false;
+    }
+    auto* state = static_cast<StringAllocationState*>(user_data);
+    state->error = state->use_utf16
+        ? context.ReadGuestUtf16String(state->address, &state->utf16, 200U)
+        : context.ReadGuestAnsiString(state->address, &state->ansi, 200U);
+    *out_return_value = static_cast<std::uint32_t>(state->error);
+    return true;
+}
+
+bool TestGuestStringReadersReportAllocationFailures() {
+    aml_asi::GuestApiThunkTable thunks;
+    CHECK(thunks.AddByName("kernel32.dll", "ReadAnsi",
+        aml_asi::GuestApiCallingConvention::Cdecl) ==
+        aml_asi::GuestApiThunkError::None);
+    CHECK(thunks.AddByName("kernel32.dll", "ReadUtf16",
+        aml_asi::GuestApiCallingConvention::Cdecl) ==
+        aml_asi::GuestApiThunkError::None);
+
+    aml_asi::X86GuestMemory memory;
+    constexpr std::uint32_t kThunkBase = 0x78600000U;
+    constexpr std::uint32_t kCodeBase = 0x00460000U;
+    constexpr std::uint32_t kStackBase = 0x78610000U;
+    constexpr std::uint32_t kStringBase = 0x78700000U;
+    const std::uint8_t ansi[] = {'o', 'k', 0U};
+    const std::uint8_t utf16[] = {'o', 0U, 'k', 0U, 0U, 0U};
+    CHECK(thunks.Build(&memory, kThunkBase) == aml_asi::GuestApiThunkError::None);
+    CHECK(MapReturnCode(&memory, kCodeBase));
+    CHECK(MapCallStack(&memory, kStackBase, kCodeBase));
+    CHECK(memory.MapRegion(kStringBase, ansi, sizeof(ansi),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+    constexpr std::uint32_t kUtf16Base = 0x78800000U;
+    CHECK(memory.MapRegion(kUtf16Base, utf16, sizeof(utf16),
+        aml_asi::kGuestMemoryRead) == aml_asi::GuestMemoryError::None);
+
+    StringAllocationState state{};
+    state.address = kStringBase;
+    aml_asi::GuestApiDispatcher dispatcher;
+    CHECK(dispatcher.AddHandlerByName("kernel32.dll", "ReadAnsi",
+        aml_asi::GuestApiCallingConvention::Cdecl, 0U,
+        &StringAllocationHandler, &state) ==
+        aml_asi::GuestApiDispatcherError::None);
+    CHECK(dispatcher.AddHandlerByName("kernel32.dll", "ReadUtf16",
+        aml_asi::GuestApiCallingConvention::Cdecl, 0U,
+        &StringAllocationHandler, &state) ==
+        aml_asi::GuestApiDispatcherError::None);
+
+    aml_asi::X86CpuState cpu{};
+    cpu.esp = kStackBase;
+    cpu.eip = kThunkBase + 2U;
+    SetAllocationFailureCountdown(0);
+    auto result = dispatcher.DispatchSoftwareInterrupt(
+        aml_asi::kGuestApiTrapVector, cpu.eip, &cpu, &memory, &thunks);
+    SetAllocationFailureCountdown(-1);
+    CHECK(result.status == aml_asi::GuestApiDispatchStatus::Dispatched);
+    CHECK(state.error == aml_asi::GuestApiStringReadError::OutOfMemory);
+    CHECK(state.ansi.empty());
+
+    state.address = kUtf16Base;
+    state.use_utf16 = true;
+    cpu.eip = kThunkBase + aml_asi::kGuestApiThunkSize + 2U;
+    SetAllocationFailureCountdown(0);
+    result = dispatcher.DispatchSoftwareInterrupt(
+        aml_asi::kGuestApiTrapVector, cpu.eip, &cpu, &memory, &thunks);
+    SetAllocationFailureCountdown(-1);
+    CHECK(result.status == aml_asi::GuestApiDispatchStatus::Dispatched);
+    CHECK(state.error == aml_asi::GuestApiStringReadError::OutOfMemory);
+    CHECK(state.utf16.empty());
+    CHECK(std::string(aml_asi::GuestApiStringReadErrorName(
+        aml_asi::GuestApiStringReadError::OutOfMemory)) ==
+        "out of memory while reading guest string");
+
+    CHECK(memory.UnmapRegion(kUtf16Base) == aml_asi::GuestMemoryError::None);
+    CHECK(memory.UnmapRegion(kStringBase) == aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kStackBase) == aml_asi::GuestMemoryError::None);
     CHECK(memory.UnmapRegion(kCodeBase) == aml_asi::GuestMemoryError::None);
     CHECK(thunks.Unmap(&memory) == aml_asi::GuestApiThunkError::None);
@@ -629,6 +817,8 @@ int main() {
         TestDispatcherRejectsNonThunkInterruptsAndEipMismatch() &&
         TestDispatcherValidatesGuestStackAndReturnAddress() &&
         TestDispatcherReportsMissingFailedAndThrowingHandlers() &&
+        TestDispatcherRegistrationReportsAllocationFailures() &&
+        TestGuestStringReadersReportAllocationFailures() &&
         TestDispatcherValidatesHandlerMetadataAndCapacity() &&
         TestCallContextBoundsGuestMemoryTransfers() &&
         TestRuntimeCallbackBridgesGuestApiDispatcher() &&
@@ -637,6 +827,6 @@ int main() {
     if (!passed) {
         return 1;
     }
-    std::cout << "All guest API dispatcher tests passed (8 cases).\n";
+    std::cout << "All guest API dispatcher tests passed (10 cases).\n";
     return 0;
 }
