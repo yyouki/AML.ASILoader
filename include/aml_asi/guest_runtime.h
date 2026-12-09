@@ -133,8 +133,9 @@ private:
 };
 
 // Maps the PE headers and section data into guest memory using the section's
-// IMAGE_SCN_MEM_READ/WRITE/EXECUTE flags. Existing mappings are rolled back
-// if any part of the image cannot be mapped.
+// IMAGE_SCN_MEM_READ/WRITE/EXECUTE flags. Rollback tracking is allocation-free
+// for the supported maximum of 96 sections; any mapping failure removes the
+// mappings created by this call.
 GuestMemoryError MapPe32ImageIntoGuestMemory(const PeMappedImage& image,
                                              X86GuestMemory* memory);
 
