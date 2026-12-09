@@ -1915,8 +1915,10 @@ bool TestKernel32ModuleAndProcedureLookup() {
 
 
     const std::uint32_t sample_module_args[] = {kSampleModuleNameAddress};
+    // Successful GetModuleHandleA calls must not overwrite the caller's last-error value.
+    module_context.SetLastError(0x456789abU);
     CHECK(invoke(14U, sample_module_args, 1U, mapped_module.guest_base));
-    CHECK(thread_context.GetLastError() == 0U);
+    CHECK(thread_context.GetLastError() == 0x456789abU);
 
     const std::uint32_t sample_export_args[] = {
         mapped_module.guest_base, kPaintExportNameAddress
