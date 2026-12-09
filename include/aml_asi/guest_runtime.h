@@ -72,9 +72,10 @@ public:
                                   GuestMemoryPermissions permissions,
                                   GuestMemoryPermissions* out_previous_permissions);
 
+    std::size_t GetRegionCount() const noexcept;
+
     // Exposes region metadata, never a native pointer to guest memory.
     // On failure with a non-null output, resets out_info to a zeroed structure.
-    std::size_t GetRegionCount() const noexcept;
     bool GetRegionInfo(std::size_t index,
                        GuestMemoryRegionInfo* out_info) const noexcept;
 
