@@ -187,7 +187,6 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
     std::uint32_t address,
     std::string* out_string,
     std::size_t maximum_code_units) const {
-    try {
     if (out_string == nullptr) {
         return GuestApiStringReadError::InvalidArgument;
     }
@@ -197,48 +196,45 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestAnsiString(
         return GuestApiStringReadError::InvalidArgument;
     }
 
-    out_string->reserve(std::min<std::size_t>(maximum_code_units - 1U, 128U));
-    for (std::size_t index = 0U; index < maximum_code_units; ++index) {
-        const std::uint64_t current_address =
-            static_cast<std::uint64_t>(address) + index;
-        if (current_address > std::numeric_limits<std::uint32_t>::max()) {
-            out_string->clear();
-            return GuestApiStringReadError::AddressOverflow;
-        }
+    try {
+        out_string->reserve(
+            std::min<std::size_t>(maximum_code_units - 1U, 128U));
+        for (std::size_t index = 0U; index < maximum_code_units; ++index) {
+            const std::uint64_t current_address =
+                static_cast<std::uint64_t>(address) + index;
+            if (current_address > std::numeric_limits<std::uint32_t>::max()) {
+                out_string->clear();
+                return GuestApiStringReadError::AddressOverflow;
+            }
 
-        std::uint8_t code_unit = 0U;
-        const GuestMemoryError read_error = memory_->ReadBytes(
-            static_cast<std::uint32_t>(current_address), &code_unit, 1U);
-        if (read_error != GuestMemoryError::None) {
-            out_string->clear();
-            return ConvertGuestStringReadError(read_error);
+            std::uint8_t code_unit = 0U;
+            const GuestMemoryError read_error = memory_->ReadBytes(
+                static_cast<std::uint32_t>(current_address), &code_unit, 1U);
+            if (read_error != GuestMemoryError::None) {
+                out_string->clear();
+                return ConvertGuestStringReadError(read_error);
+            }
+            if (code_unit == 0U) {
+                return GuestApiStringReadError::None;
+            }
+            out_string->push_back(static_cast<char>(code_unit));
         }
-        if (code_unit == 0U) {
-            return GuestApiStringReadError::None;
-        }
-        out_string->push_back(static_cast<char>(code_unit));
+    } catch (const std::bad_alloc&) {
+        out_string->clear();
+        return GuestApiStringReadError::OutOfMemory;
+    } catch (const std::length_error&) {
+        out_string->clear();
+        return GuestApiStringReadError::OutOfMemory;
     }
 
     out_string->clear();
     return GuestApiStringReadError::Unterminated;
-    } catch (const std::bad_alloc&) {
-        if (out_string != nullptr) {
-            out_string->clear();
-        }
-        return GuestApiStringReadError::OutOfMemory;
-    } catch (const std::length_error&) {
-        if (out_string != nullptr) {
-            out_string->clear();
-        }
-        return GuestApiStringReadError::OutOfMemory;
-    }
 }
 
 GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
     std::uint32_t address,
     std::u16string* out_string,
     std::size_t maximum_code_units) const {
-    try {
     if (out_string == nullptr) {
         return GuestApiStringReadError::InvalidArgument;
     }
@@ -248,45 +244,46 @@ GuestApiStringReadError GuestApiCallContext::ReadGuestUtf16String(
         return GuestApiStringReadError::InvalidArgument;
     }
 
-    out_string->reserve(std::min<std::size_t>(maximum_code_units - 1U, 128U));
-    for (std::size_t index = 0U; index < maximum_code_units; ++index) {
-        const std::uint64_t current_address =
-            static_cast<std::uint64_t>(address) + index * sizeof(std::uint16_t);
-        if (current_address >
-            static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) - 1U) {
-            out_string->clear();
-            return GuestApiStringReadError::AddressOverflow;
-        }
+    try {
+        out_string->reserve(
+            std::min<std::size_t>(maximum_code_units - 1U, 128U));
+        for (std::size_t index = 0U; index < maximum_code_units; ++index) {
+            const std::uint64_t current_address =
+                static_cast<std::uint64_t>(address) +
+                index * sizeof(std::uint16_t);
+            if (current_address >
+                static_cast<std::uint64_t>(
+                    std::numeric_limits<std::uint32_t>::max()) - 1U) {
+                out_string->clear();
+                return GuestApiStringReadError::AddressOverflow;
+            }
 
-        std::uint8_t bytes[sizeof(std::uint16_t)]{};
-        const GuestMemoryError read_error = memory_->ReadBytes(
-            static_cast<std::uint32_t>(current_address), bytes, sizeof(bytes));
-        if (read_error != GuestMemoryError::None) {
-            out_string->clear();
-            return ConvertGuestStringReadError(read_error);
+            std::uint8_t bytes[sizeof(std::uint16_t)]{};
+            const GuestMemoryError read_error = memory_->ReadBytes(
+                static_cast<std::uint32_t>(current_address),
+                bytes, sizeof(bytes));
+            if (read_error != GuestMemoryError::None) {
+                out_string->clear();
+                return ConvertGuestStringReadError(read_error);
+            }
+            const char16_t code_unit = static_cast<char16_t>(
+                static_cast<std::uint16_t>(bytes[0]) |
+                (static_cast<std::uint16_t>(bytes[1]) << 8U));
+            if (code_unit == u'\0') {
+                return GuestApiStringReadError::None;
+            }
+            out_string->push_back(code_unit);
         }
-        const char16_t code_unit = static_cast<char16_t>(
-            static_cast<std::uint16_t>(bytes[0]) |
-            (static_cast<std::uint16_t>(bytes[1]) << 8U));
-        if (code_unit == u'\0') {
-            return GuestApiStringReadError::None;
-        }
-        out_string->push_back(code_unit);
+    } catch (const std::bad_alloc&) {
+        out_string->clear();
+        return GuestApiStringReadError::OutOfMemory;
+    } catch (const std::length_error&) {
+        out_string->clear();
+        return GuestApiStringReadError::OutOfMemory;
     }
 
     out_string->clear();
     return GuestApiStringReadError::Unterminated;
-    } catch (const std::bad_alloc&) {
-        if (out_string != nullptr) {
-            out_string->clear();
-        }
-        return GuestApiStringReadError::OutOfMemory;
-    } catch (const std::length_error&) {
-        if (out_string != nullptr) {
-            out_string->clear();
-        }
-        return GuestApiStringReadError::OutOfMemory;
-    }
 }
 
 GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
@@ -296,7 +293,6 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
     std::uint16_t argument_bytes,
     GuestApiHandler handler,
     void* user_data) {
-    try {
     if (!IsValidLibraryName(library_name)) {
         return GuestApiDispatcherError::InvalidLibraryName;
     }
@@ -313,32 +309,34 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByName(
         return GuestApiDispatcherError::InvalidArgumentByteCount;
     }
 
-    const std::string normalized_library_name = NormalizeLibraryName(library_name);
-    for (const Entry& entry : entries_) {
-        if (!entry.by_ordinal &&
-            entry.normalized_library_name == normalized_library_name &&
-            entry.function_name == function_name) {
-            return entry.handler == handler && entry.user_data == user_data &&
-                           entry.calling_convention == calling_convention &&
-                           entry.argument_bytes == argument_bytes
-                       ? GuestApiDispatcherError::None
-                       : GuestApiDispatcherError::DuplicateSymbol;
+    try {
+        const std::string normalized_library_name =
+            NormalizeLibraryName(library_name);
+        for (const Entry& entry : entries_) {
+            if (!entry.by_ordinal &&
+                entry.normalized_library_name == normalized_library_name &&
+                entry.function_name == function_name) {
+                return entry.handler == handler && entry.user_data == user_data &&
+                               entry.calling_convention == calling_convention &&
+                               entry.argument_bytes == argument_bytes
+                           ? GuestApiDispatcherError::None
+                           : GuestApiDispatcherError::DuplicateSymbol;
+            }
         }
-    }
 
-    if (entries_.size() >= kMaximumGuestApiEntries) {
-        return GuestApiDispatcherError::CapacityExceeded;
-    }
+        if (entries_.size() >= kMaximumGuestApiEntries) {
+            return GuestApiDispatcherError::CapacityExceeded;
+        }
 
-    Entry entry{};
-    entry.normalized_library_name = normalized_library_name;
-    entry.function_name = function_name;
-    entry.argument_bytes = argument_bytes;
-    entry.calling_convention = calling_convention;
-    entry.handler = handler;
-    entry.user_data = user_data;
-    entries_.push_back(std::move(entry));
-    return GuestApiDispatcherError::None;
+        Entry entry{};
+        entry.normalized_library_name = normalized_library_name;
+        entry.function_name = function_name;
+        entry.argument_bytes = argument_bytes;
+        entry.calling_convention = calling_convention;
+        entry.handler = handler;
+        entry.user_data = user_data;
+        entries_.push_back(std::move(entry));
+        return GuestApiDispatcherError::None;
     } catch (const std::bad_alloc&) {
         return GuestApiDispatcherError::OutOfMemory;
     } catch (const std::length_error&) {
@@ -353,7 +351,6 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByOrdinal(
     std::uint16_t argument_bytes,
     GuestApiHandler handler,
     void* user_data) {
-    try {
     if (!IsValidLibraryName(library_name)) {
         return GuestApiDispatcherError::InvalidLibraryName;
     }
@@ -367,33 +364,35 @@ GuestApiDispatcherError GuestApiDispatcher::AddHandlerByOrdinal(
         return GuestApiDispatcherError::InvalidArgumentByteCount;
     }
 
-    const std::string normalized_library_name = NormalizeLibraryName(library_name);
-    for (const Entry& entry : entries_) {
-        if (entry.by_ordinal &&
-            entry.normalized_library_name == normalized_library_name &&
-            entry.ordinal == ordinal) {
-            return entry.handler == handler && entry.user_data == user_data &&
-                           entry.calling_convention == calling_convention &&
-                           entry.argument_bytes == argument_bytes
-                       ? GuestApiDispatcherError::None
-                       : GuestApiDispatcherError::DuplicateSymbol;
+    try {
+        const std::string normalized_library_name =
+            NormalizeLibraryName(library_name);
+        for (const Entry& entry : entries_) {
+            if (entry.by_ordinal &&
+                entry.normalized_library_name == normalized_library_name &&
+                entry.ordinal == ordinal) {
+                return entry.handler == handler && entry.user_data == user_data &&
+                               entry.calling_convention == calling_convention &&
+                               entry.argument_bytes == argument_bytes
+                           ? GuestApiDispatcherError::None
+                           : GuestApiDispatcherError::DuplicateSymbol;
+            }
         }
-    }
 
-    if (entries_.size() >= kMaximumGuestApiEntries) {
-        return GuestApiDispatcherError::CapacityExceeded;
-    }
+        if (entries_.size() >= kMaximumGuestApiEntries) {
+            return GuestApiDispatcherError::CapacityExceeded;
+        }
 
-    Entry entry{};
-    entry.normalized_library_name = normalized_library_name;
-    entry.ordinal = ordinal;
-    entry.argument_bytes = argument_bytes;
-    entry.calling_convention = calling_convention;
-    entry.handler = handler;
-    entry.user_data = user_data;
-    entry.by_ordinal = true;
-    entries_.push_back(std::move(entry));
-    return GuestApiDispatcherError::None;
+        Entry entry{};
+        entry.normalized_library_name = normalized_library_name;
+        entry.ordinal = ordinal;
+        entry.argument_bytes = argument_bytes;
+        entry.calling_convention = calling_convention;
+        entry.handler = handler;
+        entry.user_data = user_data;
+        entry.by_ordinal = true;
+        entries_.push_back(std::move(entry));
+        return GuestApiDispatcherError::None;
     } catch (const std::bad_alloc&) {
         return GuestApiDispatcherError::OutOfMemory;
     } catch (const std::length_error&) {
@@ -578,6 +577,7 @@ const char* GuestApiStringReadErrorName(GuestApiStringReadError error) noexcept 
         case GuestApiStringReadError::Unmapped: return "guest string points to unmapped memory";
         case GuestApiStringReadError::PermissionDenied: return "guest string memory is not readable";
         case GuestApiStringReadError::Unterminated: return "guest string has no NUL terminator within the limit";
+        case GuestApiStringReadError::OutOfMemory: return "out of memory while reading guest string";
     }
     return "unknown guest string read error";
 }
@@ -610,6 +610,7 @@ const char* GuestApiDispatcherErrorName(GuestApiDispatcherError error) noexcept 
         case GuestApiDispatcherError::InvalidArgumentByteCount: return "API handler argument size must be a multiple of four";
         case GuestApiDispatcherError::DuplicateSymbol: return "API handler symbol has conflicting metadata";
         case GuestApiDispatcherError::CapacityExceeded: return "API handler registry capacity exceeded";
+        case GuestApiDispatcherError::OutOfMemory: return "out of memory while registering guest API handler";
     }
     return "unknown guest API dispatcher error";
 }
