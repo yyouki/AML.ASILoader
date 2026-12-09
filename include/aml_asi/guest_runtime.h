@@ -66,12 +66,14 @@ public:
 
     // Changes permissions across a fully mapped range while preserving its bytes.
     // The output receives the permissions covering the first byte before the change.
+    // On failure with a non-null output, resets previous permissions to zero.
     GuestMemoryError ProtectRange(std::uint32_t base,
                                   std::size_t size,
                                   GuestMemoryPermissions permissions,
                                   GuestMemoryPermissions* out_previous_permissions);
 
     // Exposes region metadata, never a native pointer to guest memory.
+    // On failure with a non-null output, resets out_info to a zeroed structure.
     std::size_t GetRegionCount() const noexcept;
     bool GetRegionInfo(std::size_t index,
                        GuestMemoryRegionInfo* out_info) const noexcept;
